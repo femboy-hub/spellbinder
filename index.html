@@ -282,7 +282,29 @@
       <div id="lookup-panel" class="pick-panel" hidden></div>
       <div id="lookup-results" class="search-results"></div>
 
-      <div class="page-head" style="margin-top:28px;"><h2>Scan cards</h2></div>
+      <div class="page-head" style="margin-top:28px;"><h2>Add to collection</h2></div>
+      <p class="muted small">Everything in this section files into your Main Collection: add a whole
+        prebuilt deck at once, scan one card with the camera, or add one from a photo.</p>
+
+      <!-- Precon deck intake (Package v27): search the bundled MTGJSON
+           preconstructed-deck catalog, preview the exact printings, and
+           file the whole deck into Main Collection in one go. Nothing
+           files until "File this deck" is tapped. -->
+      <div class="live-box">
+        <div class="row wrap gap">
+          <button type="button" class="btn btn-accent" id="precon-toggle">📦 Add a whole precon deck</button>
+          <span class="muted small">Bought a preconstructed deck? File every card in it at once.</span>
+        </div>
+        <div id="precon-panel" hidden>
+          <form id="precon-form" class="search-row" style="margin-top:8px;">
+            <input id="precon-input" type="search" placeholder="Deck name, keyword, commander, or set — e.g. Wakanda" autocomplete="off">
+            <button class="btn btn-accent" type="submit">Search</button>
+          </form>
+          <p id="precon-status" class="muted small"></p>
+          <div id="precon-results" class="search-results"></div>
+          <div id="precon-preview" class="pick-panel" hidden></div>
+        </div>
+      </div>
 
       <!-- Live scanner: on-device fingerprint matching, single card,
            nothing uploaded, no website consulted. -->

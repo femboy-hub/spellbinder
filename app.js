@@ -3208,11 +3208,12 @@ function fpTieLine(source, d) {
 }
 
 const live = {
-  pack: null, packPromise: null,      // { view, count, meta } once loaded
+  pack: null, packPromise: null,      // { view, words, count, meta } once loaded
   stream: null, timer: null,
   busy: false,
-  canvas: null,
+  canvas: null, ctx: null,           // cached 2d context for canvas (reused per frame)
   burst: null,                        // { sum: Float32Array, n, w }
+  burstSum: null, avgBuf: null,       // reusable per-burst pixel buffers (same length check before reuse)
   recent: [],                         // last ≤5 samples' best printing ids
   stableId: '', stableN: 0,           // stability streak
   suppressId: '',                     // presented printing, until it leaves the frame
@@ -3284,7 +3285,17 @@ async function loadFingerprintPack() {
     if (magic !== 'SBPK' || count !== meta.length) {
       throw new Error('The card library looks damaged — reload the page to fetch a clean copy.');
     }
-    live.pack = { view, count, meta };
+    // Precompute the hash words once at load: fpSearch runs a full
+    // pack scan per sample, and reading each entry's two big-endian
+    // words through DataView on every scan is pure repeated work.
+    // A flat Uint32Array of the identical values (hi, lo per entry)
+    // turns each scan's reads into plain typed-array indexing.
+    const words = new Uint32Array(count * 2);
+    for (let i = 0, off = 12 + 16; i < count; i++, off += 24) {
+      words[i * 2] = view.getUint32(off, false) >>> 0;
+      words[i * 2 + 1] = view.getUint32(off + 4, false) >>> 0;
+    }
+    live.pack = { view, words, count, meta };
     return live.pack;
   })();
   try { return await live.packPromise; }
@@ -3305,19 +3316,32 @@ function fpPopcount(x) {
 // pack. A linear scan of all 120,045 entries measured ~5 ms in
 // validation — no index structure needed.
 function fpSearch(hi, lo, k) {
-  const { view, count } = live.pack;
+  const { words, count } = live.pack;
   const top = [];
   let bestD = Infinity, tieCount = 0;
-  for (let i = 0; i < count; i++) {
-    const off = 12 + i * 24 + 16;
-    const d = fpPopcount((view.getUint32(off, false) ^ hi) >>> 0) +
-              fpPopcount((view.getUint32(off + 4, false) ^ lo) >>> 0);
+  // The worst distance currently in `top`, cached in a plain local:
+  // the qualifying check below runs once per pack entry, and reading
+  // it as top[top.length - 1].d each time is a length lookup, an
+  // index, and a property load the scan does not need to repeat.
+  // `top` only changes at the insertion below, which refreshes it.
+  let worstD = Infinity;
+  // Hash words were precomputed into a flat Uint32Array at pack
+  // load (hi at 2i, lo at 2i+1 — the same big-endian values the
+  // DataView reads returned), so the scan index just advances by 2.
+  for (let i = 0, w = 0; i < count; i++, w += 2) {
+    const d = fpPopcount((words[w] ^ hi) >>> 0) +
+              fpPopcount((words[w + 1] ^ lo) >>> 0);
     if (d < bestD) { bestD = d; tieCount = 1; }
     else if (d === bestD) tieCount++;
-    if (top.length < k || d < top[top.length - 1].d) {
-      top.push({ i, d });
-      top.sort((a, b) => a.d - b.d);
+    // Keep `top` sorted by inserting each qualifying entry at its
+    // place (after any equal distances, matching the stable sort
+    // this replaces) instead of push + full sort + pop per entry.
+    if (top.length < k || d < worstD) {
+      let pos = top.length;
+      while (pos > 0 && top[pos - 1].d > d) pos--;
+      top.splice(pos, 0, { i, d });
       if (top.length > k) top.pop();
+      worstD = top[top.length - 1].d;
     }
   }
   return { top, tieCount };
@@ -3548,24 +3572,42 @@ function sampleLiveFrame() {
   try {
     const crop = liveGuideCrop(video, guide);
     if (!crop) { live.busy = false; return; }
-    if (!live.canvas) live.canvas = document.createElement('canvas');
+    if (!live.canvas) { live.canvas = document.createElement('canvas'); live.ctx = null; }
     const c = live.canvas;
     const W = Math.round(crop.sw), H = Math.round(crop.sh);
     if (c.width !== W || c.height !== H) { c.width = W; c.height = H; live.burst = null; }
-    const ctx = c.getContext('2d', { willReadFrequently: true });
+    // Reuse the cached context: getContext() returns the same object
+    // every call, so fetching it per frame is pure overhead.
+    if (!live.ctx) live.ctx = c.getContext('2d', { willReadFrequently: true });
+    const ctx = live.ctx;
     ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, W, H);
     const img = ctx.getImageData(0, 0, W, H);
     // Temporal denoise: accumulate FP_BURST consecutive crops and
     // hash their pixel average — sensor grain is per-frame noise, so
     // it cancels while the held-still card does not.
     if (!live.burst || live.burst.w !== W || live.burst.h !== H) {
-      live.burst = { sum: new Float32Array(img.data.length), n: 0, w: W, h: H };
+      // Reuse the accumulation buffer across bursts when the frame
+      // size is unchanged: it holds W*H*4 floats, so reallocating it
+      // every burst is pure overhead. fill(0) restores the exact
+      // all-zero state a fresh Float32Array starts in.
+      if (!live.burstSum || live.burstSum.length !== img.data.length) {
+        live.burstSum = new Float32Array(img.data.length);
+      } else {
+        live.burstSum.fill(0);
+      }
+      live.burst = { sum: live.burstSum, n: 0, w: W, h: H };
     }
     const sum = live.burst.sum, px = img.data;
     for (let j = 0; j < px.length; j++) sum[j] += px[j];
     live.burst.n++;
     if (live.burst.n < FP_BURST) { live.busy = false; return; }
-    const avg = new Uint8ClampedArray(sum.length);
+    // Same reuse for the averaged-pixel buffer: every element is
+    // overwritten by the loop below before use, and hashCardImage
+    // reads it synchronously without retaining it.
+    if (!live.avgBuf || live.avgBuf.length !== sum.length) {
+      live.avgBuf = new Uint8ClampedArray(sum.length);
+    }
+    const avg = live.avgBuf;
     for (let j = 0; j < sum.length; j++) avg[j] = sum[j] / live.burst.n;
     live.burst = null;
     const h = window.Fingerprint.hashCardImage(avg, W, H);
@@ -3795,6 +3837,291 @@ async function fileFpMatch() {
   }
 }
 
+/* ---------------- precon deck intake (Package v27) ----------------
+   Mirror of the Muse app's Precon Deck Intake, graduated at Jakson's
+   request ("Add it to spell binder", 2026-11-28). Search the bundled
+   MTGJSON preconstructed-deck catalog (3,144 decks, snapshot
+   2026-11-08), preview the deck's exact printings, then file the whole
+   deck into the member's Main Collection with one tap on "File this
+   deck" — nothing files before that tap.
+   Data: precon-index.json (~360 KB) loads lazily on first open; each
+   deck's lines live in one of 32 chunk files under precon/ (~300 KB
+   each), picked by the same FNV-1a hash the pack builder
+   (build-precon-web.py) used, so only the chosen deck's chunk is ever
+   fetched. Lines carry exact printings (Scryfall id + set + number +
+   finish) from MTGJSON; they resolve to full Scryfall cards through
+   the collection endpoint (75 ids per call) and file with the same
+   row shape and price chain (chainPriceClient) as fileCardIntoBinder.
+   Lines Scryfall cannot resolve are listed as excluded in the preview
+   and after filing — never silently dropped. Only the catalog's
+   preconstructed decks file this way; tokens/display boards are not
+   part of a deck's filable lines (main + commander + sideboard are). */
+let preconIndex;            // undefined = not loaded yet, null = failed
+let preconPreview = null;   // { meta, groups, resolved, excluded, filed, filing }
+const preconChunkCache = {};
+
+function preconChunkFor(fileName) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < fileName.length; i++) {
+    h ^= fileName.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h % 32;
+}
+
+async function preconLoadIndex() {
+  if (preconIndex !== undefined) return preconIndex;
+  try {
+    const r = await fetch('precon-index.json');
+    if (!r.ok) throw new Error('catalog HTTP ' + r.status);
+    const j = await r.json();
+    preconIndex = Array.isArray(j.decks) ? j.decks : [];
+  } catch { preconIndex = null; }
+  return preconIndex;
+}
+
+async function preconLoadDeck(fileName) {
+  const n = preconChunkFor(fileName);
+  if (!preconChunkCache[n]) {
+    const r = await fetch('precon/decks-' + String(n).padStart(2, '0') + '.json');
+    if (!r.ok) throw new Error('deck data HTTP ' + r.status);
+    preconChunkCache[n] = await r.json();
+  }
+  return preconChunkCache[n][fileName] || null;
+}
+
+async function togglePreconPanel() {
+  const panel = $('#precon-panel');
+  if (!panel.hidden) { panel.hidden = true; return; }
+  panel.hidden = false;
+  const status = $('#precon-status');
+  if (preconIndex === undefined) {
+    status.textContent = 'Loading the deck catalog…';
+    await preconLoadIndex();
+  }
+  if (preconIndex === null) {
+    status.textContent = 'The deck catalog could not be loaded — check your connection and try again.';
+    return;
+  }
+  status.textContent = 'Search ' + preconIndex.length.toLocaleString() + ' preconstructed decks by name, keyword, or set.';
+  renderPreconResults();
+  $('#precon-input').focus();
+}
+
+function renderPreconResults() {
+  const box = $('#precon-results');
+  const status = $('#precon-status');
+  if (!Array.isArray(preconIndex)) return;
+  const q = $('#precon-input').value.trim().toLowerCase();
+  box.innerHTML = '';
+  if (q.length < 2) {
+    status.textContent = 'Search ' + preconIndex.length.toLocaleString() + ' preconstructed decks by name, keyword, or set.';
+    return;
+  }
+  const hits = preconIndex.filter(d =>
+    d.n.toLowerCase().includes(q) || d.c.toLowerCase() === q || d.t.toLowerCase().includes(q));
+  if (!hits.length) { status.textContent = 'No decks match “' + $('#precon-input').value.trim() + '”.'; return; }
+  status.textContent = hits.length + (hits.length === 1 ? ' deck' : ' decks') + ' found.';
+  hits.slice(0, 30).forEach(d => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'search-hit';
+    btn.innerHTML = '<div><div class="hit-name">' + esc(d.n) + '</div>' +
+      '<div class="hit-sub">' + esc(d.t) + ' · ' + esc(d.c) + ' · ' + esc((d.d || '').slice(0, 4)) +
+      ' · ' + d.cards + ' cards</div></div>';
+    btn.addEventListener('click', () => openPreconPreview(d));
+    box.appendChild(btn);
+  });
+  appendTruncationNote(box, hits.length, 30);
+}
+
+/* Resolve a list of Scryfall ids to full card objects via the
+   collection endpoint. Returns a Map id -> card; ids Scryfall does
+   not know are simply absent from the map. */
+async function preconResolve(ids) {
+  const byId = new Map();
+  const uniq = [...new Set(ids)];
+  for (let i = 0; i < uniq.length; i += 75) {
+    const batch = uniq.slice(i, i + 75);
+    const r = await fetch('https://api.scryfall.com/cards/collection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ identifiers: batch.map(id => ({ id })) })
+    });
+    if (!r.ok) throw new Error('Scryfall lookup HTTP ' + r.status);
+    const j = await r.json();
+    (j.data || []).forEach(c => byId.set(c.id, c));
+  }
+  return byId;
+}
+
+const PRECON_BOARDS = [['c', 'Commander'], ['m', 'Main deck'], ['s', 'Sideboard']];
+
+async function openPreconPreview(meta) {
+  const panel = $('#precon-preview');
+  const status = $('#precon-status');
+  panel.hidden = false;
+  panel.innerHTML = '<p class="muted">Loading “' + esc(meta.n) + '”…</p>';
+  panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  try {
+    const boards = await preconLoadDeck(meta.f);
+    if (!boards) {
+      panel.innerHTML = '<p><strong>' + esc(meta.n) + '</strong></p>' +
+        '<p class="muted small">This product is only tokens — there is no deck to file.</p>';
+      preconPreview = null;
+      return;
+    }
+    const groups = [];
+    const ids = [];
+    PRECON_BOARDS.forEach(([key, label]) => {
+      const lines = boards[key] || [];
+      if (lines.length) { groups.push({ key, label, lines }); lines.forEach(ln => ids.push(ln[1])); }
+    });
+    status.textContent = 'Checking the exact printings…';
+    const resolved = await preconResolve(ids);
+    const excluded = [];
+    groups.forEach(g => g.lines.forEach(ln => { if (!resolved.has(ln[1])) excluded.push(ln); }));
+    preconPreview = { meta, groups, resolved, excluded, filed: false, filing: false };
+    status.textContent = '';
+    renderPreconPreview();
+  } catch (err) {
+    panel.innerHTML = '<p class="error">Could not load that deck: ' + esc(friendlyError(err)) + '</p>';
+  }
+}
+
+function preconLinePrice(card, finish) {
+  if (!card || !card.prices) return null;
+  const v = finish === 'nonfoil' ? card.prices.usd : card.prices.usd_foil;
+  return v ? Number(v) : null;
+}
+
+function renderPreconPreview() {
+  const p = preconPreview;
+  if (!p) return;
+  const panel = $('#precon-preview');
+  const totalCards = p.groups.reduce((n, g) => n + g.lines.reduce((m, ln) => m + ln[0], 0), 0);
+  let est = 0, unpriced = 0;
+  p.groups.forEach(g => g.lines.forEach(ln => {
+    const v = preconLinePrice(p.resolved.get(ln[1]), ln[2]);
+    if (v == null) unpriced += ln[0]; else est += v * ln[0];
+  }));
+  let html = '<p><strong>' + esc(p.meta.n) + '</strong> <span class="muted small">' +
+    esc(p.meta.t) + ' · ' + esc(p.meta.c) + ' · ' + esc((p.meta.d || '').slice(0, 4)) + '</span></p>' +
+    '<p class="muted small">' + totalCards + ' cards · estimated value ' + money(Math.round(est * 100) / 100) +
+    (unpriced ? ' (' + unpriced + ' without a listed price)' : '') +
+    '. Filing adds the whole deck to your Main Collection — copies stack onto ones you already own.</p>';
+  p.groups.forEach(g => {
+    html += '<h4 class="family-title">' + esc(g.label) + '</h4><div class="precon-lines">';
+    g.lines.forEach(ln => {
+      const card = p.resolved.get(ln[1]);
+      const v = preconLinePrice(card, ln[2]);
+      html += '<div class="precon-line"><span class="pl-name">×' + ln[0] + ' ' + esc(ln[5]) +
+        ' <span class="muted">— ' + esc((ln[3] || '').toUpperCase()) + ' #' + esc(ln[4]) +
+        (ln[2] === 'nonfoil' ? '' : ' · ' + esc(ln[2])) + '</span></span>' +
+        '<span class="pl-price">' + priceLabel(v) + '</span></div>';
+    });
+    html += '</div>';
+  });
+  if (p.excluded.length) {
+    html += '<h4 class="family-title">Could not be filed</h4><div class="precon-lines">';
+    p.excluded.forEach(ln => {
+      html += '<div class="precon-line"><span class="pl-name">×' + ln[0] + ' ' + esc(ln[5]) +
+        ' <span class="muted">— ' + esc((ln[3] || '').toUpperCase()) + ' #' + esc(ln[4]) +
+        '</span></span><span class="pl-price">not found</span></div>';
+    });
+    html += '</div><p class="muted small">These printings could not be matched, so they are left out — everything else still files.</p>';
+  }
+  html += '<p id="precon-file-status" class="muted small"></p>' +
+    '<div class="row wrap gap"><button type="button" class="btn btn-accent" id="precon-file"' +
+    (p.filed ? ' disabled' : '') + '>' + (p.filed ? 'Filed ✓' : 'File this deck') + '</button>' +
+    '<button type="button" class="btn btn-ghost" id="precon-close">Close</button></div>';
+  panel.innerHTML = html;
+  $('#precon-close').addEventListener('click', () => { panel.hidden = true; panel.innerHTML = ''; preconPreview = null; });
+  const fileBtn = $('#precon-file');
+  if (fileBtn && !p.filed) fileBtn.addEventListener('click', filePreconDeck);
+}
+
+/* File the previewed deck into the member's Main Collection. Same row
+   shape and price chain as fileCardIntoBinder, batched: one read of
+   the binder's existing rows for these printings, then one write per
+   line with quantities stacked. */
+async function filePreconDeck() {
+  const p = preconPreview;
+  if (!p || p.filed || p.filing) return;
+  const status = $('#precon-file-status');
+  const btn = $('#precon-file');
+  const binder = (state.binders || []).find(b => b.is_main) || (state.binders || [])[0];
+  if (!binder) { if (status) status.textContent = 'You have no Main Collection yet — create one on the home page first.'; return; }
+  p.filing = true;
+  if (btn) btn.disabled = true;
+  try {
+    const ids = [...p.resolved.keys()];
+    const { data: existingRows, error: exErr } = await sb.from('binder_cards')
+      .select('id, scryfall_id, is_foil, quantity')
+      .eq('binder_id', binder.id).in('scryfall_id', ids);
+    if (exErr) throw exErr;
+    const existing = new Map();
+    (existingRows || []).forEach(r => existing.set(r.scryfall_id + '|' + r.is_foil, r));
+    const chainById = new Map();
+    let filedCards = 0, doneLines = 0;
+    const allLines = [];
+    p.groups.forEach(g => g.lines.forEach(ln => allLines.push(ln)));
+    for (const ln of allLines) {
+      const card = p.resolved.get(ln[1]);
+      if (!card) continue; // excluded — already shown to the member
+      const qty = ln[0];
+      const isFoil = ln[2] !== 'nonfoil';
+      if (!chainById.has(card.id)) chainById.set(card.id, await chainPriceClient(card));
+      const chain = chainById.get(card.id);
+      const hit = existing.get(card.id + '|' + isFoil);
+      if (hit) {
+        const { error } = await sb.from('binder_cards')
+          .update({ quantity: (hit.quantity || 1) + qty }).eq('id', hit.id);
+        if (error) throw error;
+        hit.quantity = (hit.quantity || 1) + qty;
+      } else {
+        const { data: inserted, error } = await sb.from('binder_cards').insert({
+          binder_id: binder.id,
+          owner_id: state.user.id,
+          scryfall_id: card.id,
+          name: card.name,
+          printed_name: card.printed_name || null,
+          set_code: card.set || null,
+          set_name: card.set_name || null,
+          collector_number: card.collector_number || null,
+          lang: card.lang || 'en',
+          is_foil: isFoil,
+          quantity: qty,
+          rarity: card.rarity || null,
+          type_line: card.type_line || null,
+          image_uri: scryImage(card),
+          price_usd: chain.usd,
+          price_usd_foil: chain.usd_foil,
+          price_source: chain.source,
+          unit_price: isFoil ? chain.usd_foil : chain.usd
+        }).select('id, quantity').single();
+        if (error) throw error;
+        existing.set(card.id + '|' + isFoil, { id: inserted.id, scryfall_id: card.id, is_foil: isFoil, quantity: qty });
+      }
+      filedCards += qty;
+      doneLines++;
+      if (status) status.textContent = 'Filing… ' + doneLines + ' of ' + allLines.length + ' lines';
+    }
+    p.filed = true;
+    lookupOwnedCache = undefined; // v16: a filing changes the Look up owned lines
+    if (status) status.textContent = 'Filed ✓ ' + filedCards + ' cards into your Main Collection' +
+      (p.excluded.length ? ' — ' + p.excluded.length + ' line' + (p.excluded.length === 1 ? '' : 's') + ' could not be matched and were left out.' : '.');
+    if (btn) btn.textContent = 'Filed ✓';
+    showNotice('Filed ' + filedCards + ' cards from “' + p.meta.n + '” into your Main Collection');
+    loadMyBinders();
+  } catch (err) {
+    if (status) status.textContent = 'Filing stopped partway: ' + friendlyError(err) + ' — lines filed before the stop stay filed, so check your Main Collection before tapping again to avoid filing a line twice.';
+    if (btn) btn.disabled = false;
+  } finally {
+    p.filing = false;
+  }
+}
+
 /* ----- Photo: the same local match on a still image ----- */
 
 // Load a photo file into an image element (object URL — works in
@@ -3911,6 +4238,9 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('visibilitychange', () => { if (document.hidden) stopLive(); });
   $('#lookup-form').addEventListener('submit', searchLookup);
   $('#lookup-input').addEventListener('input', onLookupType);
+  $('#precon-toggle').addEventListener('click', togglePreconPanel);
+  $('#precon-form').addEventListener('submit', (e) => { e.preventDefault(); renderPreconResults(); });
+  $('#precon-input').addEventListener('input', renderPreconResults);
   $('#compose-send').addEventListener('click', sendProposal);
   $('#compose-give-search').addEventListener('input', renderComposeLists);
   $('#compose-get-search').addEventListener('input', renderComposeLists);
