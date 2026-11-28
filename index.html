@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Spellbinder — your Magic collection</title>
 <meta name="description" content="Spellbinder: keep your Magic: The Gathering collection in binders, show off your showcase, and browse other members' public binders.">
-<meta name="theme-color" content="#14141c">
+<meta name="theme-color" content="#0c0c0f">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <!-- iOS home-screen app behaviour -->
@@ -14,6 +14,13 @@
 <meta name="apple-mobile-web-app-title" content="Spellbinder">
 <link rel="apple-touch-icon" href="icon.svg">
 <link rel="stylesheet" href="styles.css">
+<!-- Package v28 design fonts: Playfair Display (headings) + Manrope
+     (body), the approved preview's pairing. Loaded like the preview
+     loads them; if Google Fonts is unreachable the stylesheet falls
+     back to Georgia / system sans, so nothing depends on this link. -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/dist/umd/supabase.js" integrity="sha384-uteMfOloLDGt042uDz+xHGF3ym63/WQ6rFq7murQRG8Ih7QrXGEGNtWd8688sb4O" crossorigin="anonymous"></script>
 <script src="config.js"></script>
 </head>
@@ -26,7 +33,7 @@
 <main id="view-auth" class="auth-wrap" hidden>
   <div class="auth-card">
     <div class="logo" aria-hidden="true">
-      <svg viewBox="0 0 512 512" width="72" height="72"><rect width="512" height="512" rx="96" fill="#1f1f2b"/><g fill="none" stroke="#8b7cf6" stroke-width="26" stroke-linecap="round"><path d="M256 120 C 210 88, 150 78, 96 92 L 96 392 C 150 378, 210 388, 256 420" fill="#262638"/><path d="M256 120 C 302 88, 362 78, 416 92 L 416 392 C 362 378, 302 388, 256 420" fill="#262638"/><path d="M256 120 L 256 420"/></g><path d="M256 176 l14 40 40 14 -40 14 -14 40 -14 -40 -40 -14 40 -14 z" fill="#f5c542"/></svg>
+      <svg viewBox="0 0 512 512" width="72" height="72"><rect width="512" height="512" rx="96" fill="#17171b"/><g fill="none" stroke="#c9a227" stroke-width="26" stroke-linecap="round"><path d="M256 120 C 210 88, 150 78, 96 92 L 96 392 C 150 378, 210 388, 256 420" fill="#232329"/><path d="M256 120 C 302 88, 362 78, 416 92 L 416 392 C 362 378, 302 388, 256 420" fill="#232329"/><path d="M256 120 L 256 420"/></g><path d="M256 176 l14 40 40 14 -40 14 -14 40 -14 -40 -40 -14 40 -14 z" fill="#e8c96a"/></svg>
     </div>
     <h1>Spellbinder</h1>
     <p class="tagline">Your Magic collection, in binders — and a showcase for the cards you're proud of.</p>
@@ -46,7 +53,7 @@
 <div id="view-app" hidden>
   <header class="app-header">
     <button class="brand" id="brand-home" type="button" aria-label="Spellbinder home">
-      <svg viewBox="0 0 512 512" width="30" height="30" aria-hidden="true"><rect width="512" height="512" rx="96" fill="#1f1f2b"/><g fill="none" stroke="#8b7cf6" stroke-width="30" stroke-linecap="round"><path d="M256 120 C 210 88, 150 78, 96 92 L 96 392 C 150 378, 210 388, 256 420"/><path d="M256 120 C 302 88, 362 78, 416 92 L 416 392 C 362 378, 302 388, 256 420"/><path d="M256 120 L 256 420"/></g><path d="M256 176 l14 40 40 14 -40 14 -14 40 -14 -40 -40 -14 40 -14 z" fill="#f5c542"/></svg>
+      <svg viewBox="0 0 512 512" width="30" height="30" aria-hidden="true"><rect width="512" height="512" rx="96" fill="#17171b"/><g fill="none" stroke="#c9a227" stroke-width="30" stroke-linecap="round"><path d="M256 120 C 210 88, 150 78, 96 92 L 96 392 C 150 378, 210 388, 256 420"/><path d="M256 120 C 302 88, 362 78, 416 92 L 416 392 C 362 378, 302 388, 256 420"/><path d="M256 120 L 256 420"/></g><path d="M256 176 l14 40 40 14 -40 14 -14 40 -14 -40 -40 -14 40 -14 z" fill="#e8c96a"/></svg>
       <span>Spellbinder</span>
     </button>
     <div class="header-user">
@@ -80,6 +87,13 @@
       <div class="page-head">
         <h2>My binders</h2>
         <button id="btn-new-binder" class="btn btn-accent" type="button">+ New binder</button>
+      </div>
+      <!-- Collection-value summary (v28): filled from the Main
+           Collection's stats by loadMyBinders; hidden until then. -->
+      <div id="home-summary" class="value-card" hidden>
+        <div class="vc-label">Collection value</div>
+        <div class="vc-amount" id="home-summary-amount"></div>
+        <div class="vc-sub" id="home-summary-sub"></div>
       </div>
       <div id="import-note"></div>
       <div id="binder-list" class="binder-list"></div>
@@ -400,8 +414,8 @@
             <span class="small muted">Background</span>
             <div id="theme-bg-palette" class="palette palette-sm"></div>
             <label class="row-gap small muted">Custom:
-              <input id="theme-bg-custom" type="color" value="#14141c">
-              <input id="theme-bg-hex" class="hex-input" type="text" value="#14141c" maxlength="7" spellcheck="false" aria-label="Background hex colour">
+              <input id="theme-bg-custom" type="color" value="#0c0c0f">
+              <input id="theme-bg-hex" class="hex-input" type="text" value="#0c0c0f" maxlength="7" spellcheck="false" aria-label="Background hex colour">
             </label>
           </div>
 
@@ -409,8 +423,8 @@
             <span class="small muted">Panels</span>
             <div id="theme-surface-palette" class="palette palette-sm"></div>
             <label class="row-gap small muted">Custom:
-              <input id="theme-surface-custom" type="color" value="#20202e">
-              <input id="theme-surface-hex" class="hex-input" type="text" value="#20202e" maxlength="7" spellcheck="false" aria-label="Panels hex colour">
+              <input id="theme-surface-custom" type="color" value="#1a1a1f">
+              <input id="theme-surface-hex" class="hex-input" type="text" value="#1a1a1f" maxlength="7" spellcheck="false" aria-label="Panels hex colour">
             </label>
           </div>
 
@@ -418,8 +432,8 @@
             <span class="small muted">Buttons &amp; accent</span>
             <div id="color-palette" class="palette"></div>
             <label class="row-gap small muted">Custom:
-              <input id="profile-color-custom" type="color" value="#8b7cf6">
-              <input id="theme-accent-hex" class="hex-input" type="text" value="#8b7cf6" maxlength="7" spellcheck="false" aria-label="Accent hex colour">
+              <input id="profile-color-custom" type="color" value="#c9a227">
+              <input id="theme-accent-hex" class="hex-input" type="text" value="#c9a227" maxlength="7" spellcheck="false" aria-label="Accent hex colour">
             </label>
           </div>
 
@@ -427,8 +441,8 @@
             <span class="small muted">Text</span>
             <div id="theme-text-palette" class="palette palette-sm"></div>
             <label class="row-gap small muted">Custom:
-              <input id="theme-text-custom" type="color" value="#f2f2f7">
-              <input id="theme-text-hex" class="hex-input" type="text" value="#f2f2f7" maxlength="7" spellcheck="false" aria-label="Text hex colour">
+              <input id="theme-text-custom" type="color" value="#f2ede1">
+              <input id="theme-text-hex" class="hex-input" type="text" value="#f2ede1" maxlength="7" spellcheck="false" aria-label="Text hex colour">
             </label>
           </div>
 

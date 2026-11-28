@@ -66,16 +66,19 @@ const initialsOf = (name) => {
   if (!parts.length) return '?';
   return (parts[0][0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
 };
-const DEFAULT_COLOR = '#8b7cf6';
+const DEFAULT_COLOR = '#c9a227';
 const PALETTE = ['#ef4444', '#f97316', '#f59e0b', '#84cc16', '#22c55e', '#14b8a6',
   '#06b6d4', '#3b82f6', '#6366f1', '#a855f7', '#ec4899', '#64748b'];
 /* Member themes (Package v17): four independent colours — background,
    panels, buttons/accent, text — stored as profiles.theme (jsonb, NULL =
    never picked, site default applies). The 'default' preset's values are
-   the stylesheet :root defaults; picking it clears the saved theme. */
-const SITE_DEFAULT_THEME = { bg: '#14141c', surface: '#20202e', accent: DEFAULT_COLOR, text: '#f2f2f7' };
+   the stylesheet :root defaults; picking it clears the saved theme.
+   Package v28 changed the site default to the dark premium look
+   (charcoal + gold); the preset and SITE_DEFAULT_THEME moved with it so
+   the editor's "Default" still means the real site default. */
+const SITE_DEFAULT_THEME = { bg: '#0c0c0f', surface: '#1a1a1f', accent: DEFAULT_COLOR, text: '#f2ede1' };
 const THEME_PRESETS = [
-  { id: 'default', name: 'Default', bg: '#14141c', surface: '#20202e', accent: '#8b7cf6', text: '#f2f2f7' },
+  { id: 'default', name: 'Default', bg: '#0c0c0f', surface: '#1a1a1f', accent: '#c9a227', text: '#f2ede1' },
   { id: 'midnight', name: 'Midnight', bg: '#0c1424', surface: '#16233c', accent: '#2f6bd8', text: '#e9effc' },
   { id: 'transpastel', name: 'Trans Pastel', bg: '#fdeef1', surface: '#ffffff', accent: '#5bcefa', text: '#3b2d5b' },
   { id: 'transpasteldark', name: 'Trans Pastel Dark', bg: '#201a38', surface: '#2d2450', accent: '#5bcefa', text: '#fdeef1' },
@@ -84,9 +87,9 @@ const THEME_PRESETS = [
   { id: 'mono', name: 'Mono', bg: '#101010', surface: '#1c1c1c', accent: '#d4d4d4', text: '#f5f5f5' }
 ];
 const THEME_SWATCHES = {
-  bg: ['#14141c', '#0c1424', '#201428', '#0f1f16', '#241118', '#101010', '#fdeef1', '#f4f4f8'],
-  surface: ['#20202e', '#16233c', '#2e1d3d', '#183324', '#331a22', '#1c1c1c', '#ffffff', '#ececf2'],
-  text: ['#f2f2f7', '#e9effc', '#f7e8f3', '#e6f4ec', '#fdeee6', '#f5f5f5', '#3b2d5b', '#1c1c26']
+  bg: ['#0c0c0f', '#14141c', '#0c1424', '#201428', '#0f1f16', '#241118', '#101010', '#fdeef1', '#f4f4f8'],
+  surface: ['#1a1a1f', '#20202e', '#16233c', '#2e1d3d', '#183324', '#331a22', '#1c1c1c', '#ffffff', '#ececf2'],
+  text: ['#f2ede1', '#f2f2f7', '#e9effc', '#f7e8f3', '#e6f4ec', '#fdeee6', '#f5f5f5', '#3b2d5b', '#1c1c26']
 };
 const LANG_NAMES = { en: 'EN', ja: 'JA', de: 'DE', fr: 'FR', es: 'ES', it: 'IT', pt: 'PT', ko: 'KO', ru: 'RU', zhs: 'ZH-S', zht: 'ZH-T', he: 'HE', la: 'LA', grc: 'GR', ar: 'AR', sa: 'SA', px: 'PX', qya: 'QYA', tlh: 'TLH' };
 
@@ -187,8 +190,8 @@ function contrastRatio(a, b) {
 }
 
 /* The inline custom properties a saved theme overrides. When no theme
-   applies they are all removed so the stylesheet defaults — including the
-   prefers-color-scheme light block — behave exactly as before themes. */
+   applies they are all removed so the stylesheet :root defaults (the
+   v28 dark premium look) apply exactly as before themes existed. */
 const THEME_VARS = ['--bg', '--bg-soft', '--surface', '--surface-2', '--border',
   '--text', '--muted', '--accent', '--on-accent'];
 
@@ -376,6 +379,23 @@ async function loadMyBinders() {
     renderBinderList($('#binder-list'), state.binders, stats, false);
     $('#home-empty').hidden = state.binders.length > 0;
 
+    // Collection-value summary card (v28): the Main Collection's totals,
+    // the same numbers its binder card shows — no new data, just the
+    // preview's hero stat. Hidden when there is no Main Collection.
+    const summaryEl = $('#home-summary');
+    if (summaryEl) {
+      const mainBinder = state.binders.find(b => b.is_main);
+      const ms = mainBinder ? stats[mainBinder.id] : null;
+      if (ms) {
+        $('#home-summary-amount').textContent = money(ms.value);
+        $('#home-summary-sub').innerHTML =
+          '<b>' + ms.qty + '</b> cards · <b>' + ms.distinct + '</b> printings in your Main Collection';
+        summaryEl.hidden = false;
+      } else {
+        summaryEl.hidden = true;
+      }
+    }
+
     // Auto set binders: group the Main Collection's cards by set.
     const main = state.binders.find(b => b.is_main);
     const setStats = {};
@@ -404,7 +424,7 @@ async function loadMyBinders() {
 function binderBadges(b) {
   let out = '';
   if (b.kind === 'showcase') out += ' <span class="badge badge-showcase">★ Showcase</span>';
-  if (b.is_main) out += ' <span class="badge">Main</span>';
+  if (b.is_main) out += ' <span class="badge badge-main">Main</span>';
   if (b.virtual) return out + ' <span class="badge">Auto · Main mirror</span>';
   out += b.is_public
     ? ' <span class="badge badge-public">Public</span>'
@@ -490,7 +510,10 @@ function renderBinderList(container, binders, stats, readonly) {
     const s = (stats && stats[b.id]) || { qty: 0, distinct: 0, value: 0 };
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'binder-card';
+    // v28: the member's own Main Collection leads the home list as the
+    // hero binder (the approved preview's treatment). Own lists only —
+    // member pages render readonly and keep the uniform cards.
+    btn.className = 'binder-card' + (b.is_main && !readonly ? ' binder-hero' : '');
     btn.innerHTML =
       '<h3>' + esc(b.name) + binderBadges(b) + '</h3>' +
       (b.description ? '<p class="stats">' + esc(b.description) + '</p>' : '') +
@@ -3890,6 +3913,201 @@ async function preconLoadDeck(fileName) {
   return preconChunkCache[n][fileName] || null;
 }
 
+/* ---------- precon search (Package v28) ----------
+   Port of the Muse app's fixed precon keyword search
+   (searchPreconPack + its tiered matcher), graduated the same day
+   under Jakson's rule that app fixes also ship to Spellbinder
+   (2026-11-28). The old website search only matched a deck-name
+   substring, an exact set code, or a type substring, so "fallout 4"
+   found nothing (no deck is NAMED that) and commander names were
+   unsearchable. Fields here, in priority order: deck name, commander
+   name(s), search tags (franchise aliases + derived numeral forms —
+   "fallout 4", "warhammer 40k", "ff7" — baked into precon-index.json
+   by build-precon-web.py), set code, deck type, and a combined entry
+   spanning name + commanders + set code + type + tags so a query
+   whose words split across fields ("fallout dogmeat") still matches.
+   Ranking is by match strength first (matcher tiers 0–2 strong,
+   tier 3 scattered words, tier 4 letter subsequence), then field
+   priority, then tier/span/start, then release date desc, then name.
+   When the full query matches nothing on a deck, trailing words are
+   dropped one at a time ("fallout 4" -> "fallout") and those partial
+   matches rank below every full match.
+   Two app fields are NOT ported: the set name (the website catalog
+   carries only set codes — the franchise tags cover the crossover
+   set names, which are the searches that motivated the fix) and the
+   per-card-name field (card names live in the per-deck chunks, not
+   the index, so a card in the 99 is not searchable here). */
+const MATCH_CHAR_EXPANSIONS = {
+  'æ': 'ae', 'Æ': 'ae', 'œ': 'oe', 'Œ': 'oe', 'ß': 'ss', 'ẞ': 'ss',
+  'ø': 'o', 'Ø': 'o', 'đ': 'd', 'Đ': 'd', 'ð': 'd', 'Ð': 'd',
+  'þ': 'th', 'Þ': 'th', 'ł': 'l', 'Ł': 'l', 'ħ': 'h', 'Ħ': 'h',
+  'ŋ': 'n', 'Ŋ': 'n', 'ı': 'i', 'ﬀ': 'ff', 'ﬁ': 'fi', 'ﬂ': 'fl',
+  'ﬃ': 'ffi', 'ﬄ': 'ffl'
+};
+function expandMatchChars(s) {
+  return s.replace(/[æÆœŒßẞøØđĐðÐþÞłŁħĦŋŊıﬀﬁﬂﬃﬄ]/g, ch => MATCH_CHAR_EXPANSIONS[ch] ?? ch);
+}
+function normalizeForMatch(s) {
+  return expandMatchChars(s.normalize('NFD'))
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function wordsForMatch(s) {
+  return normalizeForMatch(s).split(/[^a-z0-9]+/).filter(Boolean);
+}
+function compactForMatch(s) {
+  return normalizeForMatch(s).replace(/[^a-z0-9]/g, '');
+}
+function makeMatchQuery(raw) {
+  return { norm: normalizeForMatch(raw), tokens: wordsForMatch(raw), compact: compactForMatch(raw) };
+}
+function makeCatalogEntry(matchText) {
+  const words = wordsForMatch(matchText);
+  const wordStartOffsets = new Set();
+  let offset = 0;
+  for (const w of words) { wordStartOffsets.add(offset); offset += w.length; }
+  return { norm: normalizeForMatch(matchText), compact: compactForMatch(matchText), words, wordStartOffsets };
+}
+/* The tiered matcher, ported unchanged: tier 0 the text starts with
+   the query, tier 1 every query word starts a word in the text (in
+   order), tier 2 the text contains the query as-is, tier 3 every
+   query word appears in order, tier 4 the query's letters appear in
+   order skipping letters (span adjusted for word-boundary hits). */
+function scoreEntry(q, e) {
+  if (!q.compact) return null;
+  if (q.norm && e.norm.startsWith(q.norm)) return { tier: 0, span: q.compact.length, start: 0 };
+  if (q.tokens.length > 0) {
+    let wi = 0, firstW = -1, lastW = -1, ok = true;
+    for (const tok of q.tokens) {
+      let found = -1;
+      for (let j = wi; j < e.words.length; j++) {
+        if (e.words[j] && e.words[j].startsWith(tok)) { found = j; break; }
+      }
+      if (found < 0) { ok = false; break; }
+      if (firstW < 0) firstW = found;
+      lastW = found;
+      wi = found + 1;
+    }
+    if (ok) return { tier: 1, span: lastW - firstW, start: firstW };
+  }
+  if (q.norm) {
+    const idx = e.norm.indexOf(q.norm);
+    if (idx >= 0) return { tier: 2, span: q.compact.length, start: idx };
+  }
+  if (q.tokens.length > 0) {
+    let pos = 0, firstPos = -1, lastEnd = -1, ok = true;
+    for (const tok of q.tokens) {
+      const idx = e.norm.indexOf(tok, pos);
+      if (idx < 0) { ok = false; break; }
+      if (firstPos < 0) firstPos = idx;
+      lastEnd = idx + tok.length;
+      pos = lastEnd;
+    }
+    if (ok) return { tier: 3, span: lastEnd - firstPos, start: firstPos };
+  }
+  {
+    const positions = [];
+    let qi = 0;
+    for (let i = 0; i < e.compact.length && qi < q.compact.length; i++) {
+      if (e.compact.charAt(i) === q.compact.charAt(qi)) { positions.push(i); qi += 1; }
+    }
+    if (qi < q.compact.length || positions.length === 0) return null;
+    const first = positions[0] ?? 0;
+    const last = positions[positions.length - 1] ?? first;
+    let boundaryHits = 0, longestWordStartRun = 0;
+    for (let k = 0; k < positions.length; k++) {
+      const p = positions[k] ?? 0;
+      if (!e.wordStartOffsets.has(p)) continue;
+      boundaryHits += 1;
+      let run = 1;
+      while (k + run < positions.length && positions[k + run] === p + run) run += 1;
+      if (run > longestWordStartRun) longestWordStartRun = run;
+    }
+    const adjusted = last - first + 1 - boundaryHits * 2 - longestWordStartRun * 3 -
+      (e.wordStartOffsets.has(first) ? 4 : 0) + first;
+    return { tier: 4, span: adjusted, start: first };
+  }
+}
+
+let preconSearchIndex = null;   // built lazily from preconIndex on first search
+function preconBuildSearchIndex() {
+  if (preconSearchIndex || !Array.isArray(preconIndex)) return preconSearchIndex;
+  preconSearchIndex = preconIndex.map(d => {
+    const cmd = Array.isArray(d.cmd) ? d.cmd : [];
+    const tags = Array.isArray(d.tags) ? d.tags : [];
+    const combinedTexts = [
+      [d.n, ...cmd, d.c, d.t || '', ...tags],
+      [...tags, d.c, d.n, ...cmd, d.t || '']
+    ].map(parts => parts.filter(Boolean).join(' '));
+    return {
+      meta: d,
+      nameEntry: makeCatalogEntry(d.n),
+      commanderEntries: cmd.map(n => ({ name: n, entry: makeCatalogEntry(n) })),
+      tagEntries: tags.map(t => ({ tag: t, entry: makeCatalogEntry(t) })),
+      setCodeEntry: makeCatalogEntry(d.c),
+      typeEntry: d.t ? makeCatalogEntry(d.t) : null,
+      combinedEntries: [...new Set(combinedTexts)].map(t => makeCatalogEntry(t))
+    };
+  });
+  return preconSearchIndex;
+}
+
+function searchPrecons(rawQuery) {
+  const decks = preconBuildSearchIndex();
+  if (!decks) return { hits: [], total: 0 };
+  const fullQuery = makeMatchQuery(rawQuery);
+  if (!fullQuery.compact) return { hits: [], total: 0 };
+  const attempts = [fullQuery];
+  for (let n = fullQuery.tokens.length - 1; n >= 1; n--) {
+    const sub = makeMatchQuery(fullQuery.tokens.slice(0, n).join(' '));
+    if (sub.compact.length >= 3) attempts.push(sub);
+  }
+  const bandOf = m => (m.tier <= 2 ? 0 : m.tier === 3 ? 1 : 2);
+  const ranked = [];
+  for (const d of decks) {
+    let best = null;
+    for (let ai = 0; ai < attempts.length; ai++) {
+      const q = attempts[ai];
+      let attemptBest = null;
+      const consider = (field, m, hint) => {
+        if (!m) return;
+        const band = bandOf(m);
+        if (!attemptBest || band < attemptBest.band ||
+          (band === attemptBest.band && (field < attemptBest.field ||
+            (field === attemptBest.field && (m.tier < attemptBest.match.tier ||
+              (m.tier === attemptBest.match.tier && (m.span < attemptBest.match.span ||
+                (m.span === attemptBest.match.span && m.start < attemptBest.match.start)))))))) {
+          attemptBest = { partial: ai, band, field, match: m, hint };
+        }
+      };
+      consider(0, scoreEntry(q, d.nameEntry), null);
+      for (const c of d.commanderEntries) consider(1, scoreEntry(q, c.entry), 'Commander: ' + c.name);
+      for (const t of d.tagEntries) consider(2, scoreEntry(q, t.entry), 'Tag: ' + t.tag);
+      consider(3, scoreEntry(q, d.setCodeEntry), 'Set code: ' + d.meta.c);
+      if (d.typeEntry) consider(4, scoreEntry(q, d.typeEntry), 'Type: ' + d.meta.t);
+      for (const entry of d.combinedEntries) {
+        // Tier 4 (letter subsequence) is not scored on the combined
+        // entry: over a string that long, scattered letters match by
+        // accident and only add noise. Tiers 0–3 all require the
+        // query's actual words to appear, which is what a cross-field
+        // match means.
+        const m = scoreEntry(q, entry);
+        consider(5, m && m.tier <= 3 ? m : null, 'Matched across name, commander & set');
+      }
+      if (attemptBest) { best = attemptBest; break; }
+    }
+    if (best) ranked.push({ d, ...best });
+  }
+  ranked.sort((a, b) =>
+    a.partial - b.partial || a.band - b.band || a.field - b.field ||
+    a.match.tier - b.match.tier || a.match.span - b.match.span || a.match.start - b.match.start ||
+    String(b.d.meta.d || '').localeCompare(String(a.d.meta.d || '')) ||
+    a.d.meta.n.localeCompare(b.d.meta.n) || a.d.meta.f.localeCompare(b.d.meta.f));
+  return { hits: ranked, total: ranked.length };
+}
+
 async function togglePreconPanel() {
   const panel = $('#precon-panel');
   if (!panel.hidden) { panel.hidden = true; return; }
@@ -3903,7 +4121,7 @@ async function togglePreconPanel() {
     status.textContent = 'The deck catalog could not be loaded — check your connection and try again.';
     return;
   }
-  status.textContent = 'Search ' + preconIndex.length.toLocaleString() + ' preconstructed decks by name, keyword, or set.';
+  status.textContent = 'Search ' + preconIndex.length.toLocaleString() + ' preconstructed decks by name, commander, franchise, or set.';
   renderPreconResults();
   $('#precon-input').focus();
 }
@@ -3912,27 +4130,28 @@ function renderPreconResults() {
   const box = $('#precon-results');
   const status = $('#precon-status');
   if (!Array.isArray(preconIndex)) return;
-  const q = $('#precon-input').value.trim().toLowerCase();
+  const raw = $('#precon-input').value.trim();
   box.innerHTML = '';
-  if (q.length < 2) {
-    status.textContent = 'Search ' + preconIndex.length.toLocaleString() + ' preconstructed decks by name, keyword, or set.';
+  if (raw.length < 2) {
+    status.textContent = 'Search ' + preconIndex.length.toLocaleString() + ' preconstructed decks by name, commander, franchise, or set.';
     return;
   }
-  const hits = preconIndex.filter(d =>
-    d.n.toLowerCase().includes(q) || d.c.toLowerCase() === q || d.t.toLowerCase().includes(q));
-  if (!hits.length) { status.textContent = 'No decks match “' + $('#precon-input').value.trim() + '”.'; return; }
-  status.textContent = hits.length + (hits.length === 1 ? ' deck' : ' decks') + ' found.';
-  hits.slice(0, 30).forEach(d => {
+  const { hits, total } = searchPrecons(raw);
+  if (!total) { status.textContent = 'No decks match “' + raw + '”.'; return; }
+  status.textContent = total + (total === 1 ? ' deck' : ' decks') + ' found.';
+  hits.slice(0, 30).forEach(h => {
+    const d = h.d.meta;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'search-hit';
     btn.innerHTML = '<div><div class="hit-name">' + esc(d.n) + '</div>' +
       '<div class="hit-sub">' + esc(d.t) + ' · ' + esc(d.c) + ' · ' + esc((d.d || '').slice(0, 4)) +
-      ' · ' + d.cards + ' cards</div></div>';
+      ' · ' + d.cards + ' cards</div>' +
+      (h.hint ? '<div class="hit-sub">' + esc(h.hint) + '</div>' : '') + '</div>';
     btn.addEventListener('click', () => openPreconPreview(d));
     box.appendChild(btn);
   });
-  appendTruncationNote(box, hits.length, 30);
+  appendTruncationNote(box, total, 30);
 }
 
 /* Resolve a list of Scryfall ids to full card objects via the

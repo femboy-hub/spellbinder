@@ -1,5 +1,13 @@
-/* Spellbinder — clean, modern, dark-first design.
-   The signed-in user's profile colour drives --accent. */
+/* Spellbinder — dark, premium card-shop design (Package v28).
+   The DEFAULT look (no saved member theme, and the sign-in screen) is
+   the charcoal + gold direction Jakson approved on 2026-11-28 from the
+   design preview. A member's saved theme (Package v17) still overrides
+   --bg / --surface / --accent / --text (and the derived tones) via
+   inline custom properties, exactly as before — the structural tokens
+   (radii, shadows, fonts) are not theme-controlled, so themed views
+   gain the softer shapes too. The old prefers-color-scheme light block
+   is gone: the default is dark by design now, and members who want a
+   light look can pick one in Profile → My theme (e.g. Trans Pastel). */
 
 /* The hidden attribute must always win over component display styles.
    (.auth-wrap sets display:grid, which otherwise kept the sign-in screen
@@ -7,20 +15,27 @@
 [hidden] { display: none !important; }
 
 :root {
-  --accent: #8b7cf6;
-  --on-accent: #fff;
-  --bg: #14141c;
-  --bg-soft: #1a1a24;
-  --surface: #20202e;
-  --surface-2: #2a2a3c;
-  --border: #34344a;
-  --text: #f2f2f7;
-  --muted: #a5a5b8;
+  --accent: #c9a227;
+  --on-accent: #171410;
+  --bg: #0c0c0f;
+  --bg-soft: #141419;
+  --surface: #1a1a1f;
+  --surface-2: #212127;
+  --border: #2c2c34;
+  --text: #f2ede1;
+  --muted: #a49e90;
   --danger: #e5534b;
-  --ok: #3fb68b;
-  --gold: #f5c542;
-  --radius: 14px;
-  --shadow: 0 6px 24px rgba(0, 0, 0, .35);
+  --ok: #7fc97f;
+  --gold: #e8c96a;
+  --gold-deep: #8a6d1f;
+  --gold-grad: linear-gradient(135deg, #eed488 0%, #c9a227 55%, #9a7a1c 100%);
+  --radius: 18px;
+  --radius-sm: 12px;
+  --radius-lg: 24px;
+  --shadow: 0 12px 32px rgba(0, 0, 0, .5);
+  --shadow-card: 0 10px 24px rgba(0, 0, 0, .4);
+  --font-display: "Playfair Display", Georgia, "Times New Roman", serif;
+  --font-body: "Manrope", system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   /* Single source for the sticky tab bar's offset (A-10): the tab
      bar sits exactly under the header; if the header height ever
      changes, change it here only. */
@@ -28,28 +43,19 @@
   color-scheme: dark;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f4f4f8;
-    --bg-soft: #ececf2;
-    --surface: #ffffff;
-    --surface-2: #f0f0f6;
-    --border: #d9d9e4;
-    --text: #1c1c26;
-    --muted: #5f5f72;
-    --shadow: 0 6px 24px rgba(30, 30, 60, .12);
-    color-scheme: light;
-  }
-}
-
 * { box-sizing: border-box; }
 
 html, body { margin: 0; padding: 0; }
 
 body {
-  background: var(--bg);
+  background-color: var(--bg);
+  /* A faint glow of the accent colour above the fold (the preview's
+     gold halo). color-mix keeps it following member themes; engines
+     without color-mix simply skip the image and keep the flat colour. */
+  background-image: radial-gradient(900px 480px at 50% -120px, color-mix(in srgb, var(--accent) 13%, transparent), transparent 65%);
+  background-repeat: no-repeat;
   color: var(--text);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: var(--font-body);
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   /* The site must fit the phone, never stretch sideways (Jakson's rule):
@@ -61,9 +67,9 @@ body {
 }
 img, video, canvas, svg { max-width: 100%; }
 
-h1, h2, h3 { line-height: 1.2; margin: 0 0 .4em; }
-h2 { font-size: 1.35rem; }
-h3 { font-size: 1.05rem; }
+h1, h2, h3 { line-height: 1.2; margin: 0 0 .4em; font-family: var(--font-display); font-weight: 600; letter-spacing: .01em; }
+h2 { font-size: 1.5rem; }
+h3 { font-size: 1.08rem; }
 p { margin: 0 0 .6em; }
 .muted { color: var(--muted); }
 .small { font-size: .85rem; }
@@ -73,20 +79,39 @@ button { font: inherit; cursor: pointer; }
 input, select { font: inherit; color: var(--text); }
 img { max-width: 100%; }
 
+/* One focus treatment for every field on the site (v28): accent ring,
+   no browser outline. Inputs already carry their own borders from the
+   section rules below; this only paints the focused state. */
+input:focus, select:focus, textarea:focus {
+  border-color: var(--accent); outline: none;
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, .2);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
 /* ---------- buttons ---------- */
 .btn {
   background: var(--surface-2);
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: .42rem .72rem;
+  border-radius: var(--radius-sm);
+  padding: .48rem .8rem;
   font-size: .93rem;
   font-weight: 600;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
 }
 .btn:hover { border-color: var(--accent); }
-.btn-accent { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.btn-accent:hover { filter: brightness(1.1); }
-.btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn-accent {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, .35);
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--accent) 32%, transparent), inset 0 1px 0 rgba(255, 255, 255, .35);
+}
+.btn-accent:hover { filter: brightness(1.08); }
+/* The default (gold) accent gets the preview's gradient CTA treatment.
+   Whenever --accent is set inline instead (a saved member theme, or a
+   profile colour via the pre-theme fallback) this rule stops matching,
+   leaving those buttons the flat accent above. */
+:root:not([style*="--accent"]) .btn-accent { background: var(--gold-grad); border-color: transparent; }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--muted); box-shadow: none; }
 .btn-ghost:hover { color: var(--text); border-color: var(--border); }
 .btn-danger { color: var(--danger); }
 .btn-google {
@@ -109,10 +134,14 @@ img { max-width: 100%; }
 /* ---------- auth screen ---------- */
 .auth-wrap { min-height: 100dvh; display: grid; place-items: center; padding: 1.5rem 1rem; }
 .auth-card {
-  background: var(--bg-soft); border: 1px solid var(--border); border-radius: 20px;
-  padding: 2.2rem 1.8rem; max-width: 420px; width: 100%; text-align: center; box-shadow: var(--shadow);
+  background: linear-gradient(165deg, var(--surface) 0%, var(--bg-soft) 78%);
+  border: 1px solid var(--border);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: var(--radius-lg);
+  padding: 2.4rem 1.9rem; max-width: 420px; width: 100%; text-align: center; box-shadow: var(--shadow);
 }
-.auth-card h1 { font-size: 2rem; margin-bottom: .2em; }
+.auth-card h1 { font-size: 2.3rem; font-weight: 700; margin-bottom: .2em; }
+.auth-card .logo svg { filter: drop-shadow(0 10px 22px rgba(0, 0, 0, .5)); }
 .tagline { color: var(--muted); margin-bottom: 1.4rem; }
 .auth-note { color: var(--muted); font-size: .85rem; margin-top: 1.2rem; }
 
@@ -121,29 +150,38 @@ img { max-width: 100%; }
   position: sticky; top: 0; left: 0; right: 0; width: 100%; z-index: 40;
   display: flex; align-items: center; justify-content: space-between; gap: .6rem;
   padding: .55rem max(.9rem, env(safe-area-inset-right)) .55rem max(.9rem, env(safe-area-inset-left));
-  background: var(--bg-soft); border-bottom: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--surface) 0%, var(--bg-soft) 100%);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .35);
 }
-.brand { display: flex; align-items: center; gap: .5rem; background: none; border: 0; color: var(--text); font-weight: 800; font-size: 1.05rem; }
+.brand { display: flex; align-items: center; gap: .55rem; background: none; border: 0; color: var(--text); font-family: var(--font-display); font-weight: 700; font-size: 1.18rem; letter-spacing: .01em; }
+.brand svg { filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .45)); }
 .header-user { display: flex; align-items: center; gap: .55rem; min-width: 0; }
 .header-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 38vw; }
 
 .tabbar {
   position: sticky; top: var(--header-h); left: 0; right: 0; width: 100%; z-index: 39;
-  display: flex; flex-wrap: wrap; gap: .3rem;
-  padding: .45rem max(.7rem, env(safe-area-inset-right)) .45rem max(.7rem, env(safe-area-inset-left));
-  background: var(--bg); border-bottom: 1px solid var(--border);
+  display: flex; flex-wrap: wrap; gap: .35rem;
+  padding: .5rem max(.7rem, env(safe-area-inset-right)) .5rem max(.7rem, env(safe-area-inset-left));
+  background: var(--bg-soft); border-bottom: 1px solid var(--border);
+  box-shadow: 0 12px 26px rgba(0, 0, 0, .28);
 }
 .tab {
   background: var(--surface); color: var(--muted); border: 1px solid var(--border);
-  border-radius: 999px; padding: .3rem .62rem; font-weight: 600; font-size: .86rem;
+  border-radius: 999px; padding: .34rem .7rem; font-weight: 600; font-size: .86rem;
   white-space: nowrap;
 }
-.tab.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.tab.active {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, .3);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+:root:not([style*="--accent"]) .tab.active { background: var(--gold-grad); border-color: transparent; }
 .tab-menu-wrap { position: relative; margin-left: auto; }
 .tab-menu {
   position: absolute; right: 0; top: calc(100% + .45rem); z-index: 50;
   display: flex; flex-direction: column; gap: .3rem; min-width: 176px;
-  background: var(--bg-soft); border: 1px solid var(--border); border-radius: 12px;
+  background: var(--bg-soft); border: 1px solid var(--border); border-radius: var(--radius);
   padding: .45rem; box-shadow: var(--shadow);
 }
 .tab-menu[hidden] { display: none; }
@@ -179,7 +217,7 @@ img { max-width: 100%; }
   .header-user .avatar { width: 28px; height: 28px; }
 }
 
-.content { max-width: 1060px; margin: 0 auto; padding: 1rem .9rem 4rem; }
+.content { max-width: 1060px; margin: 0 auto; padding: 1.2rem .95rem 4rem; }
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: .8rem; margin-bottom: .9rem; flex-wrap: wrap; }
 .back-btn { margin-bottom: .6rem; padding-left: 0; }
 
@@ -194,15 +232,50 @@ img { max-width: 100%; }
 .avatar-lg { width: 64px; height: 64px; font-size: 1.5rem; }
 
 /* ---------- binder list ---------- */
-.binder-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: .8rem; }
+/* Collection-value summary card (v28): the preview's hero stat card,
+   filled from the Main Collection's stats by loadMyBinders. */
+.value-card {
+  border-radius: var(--radius-lg);
+  padding: 1.25rem 1.3rem 1.1rem;
+  margin-bottom: 1.1rem;
+  background:
+    radial-gradient(340px 150px at 88% -30px, color-mix(in srgb, var(--accent) 22%, transparent), transparent 65%),
+    linear-gradient(150deg, var(--surface-2), var(--surface));
+  border: 1px solid var(--border);
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--border));
+  box-shadow: var(--shadow);
+}
+.value-card .vc-label { font-size: .7rem; font-weight: 800; letter-spacing: .18em; text-transform: uppercase; color: var(--gold); }
+.value-card .vc-amount { font-family: var(--font-display); font-size: 2.3rem; font-weight: 700; line-height: 1.15; margin: .3rem 0 .15rem; font-variant-numeric: tabular-nums; }
+.value-card .vc-sub { color: var(--muted); font-size: .88rem; }
+.value-card .vc-sub b { color: var(--text); font-weight: 700; }
+
+.binder-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: .9rem; }
 .binder-card {
   text-align: left; background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 1rem; color: var(--text); width: 100%;
+  border-radius: var(--radius); padding: 1.05rem 1.1rem; color: var(--text); width: 100%;
+  box-shadow: var(--shadow-card);
 }
 .binder-card:hover { border-color: var(--accent); }
-.binder-card h3 { margin-bottom: .25rem; display: flex; align-items: center; gap: .45rem; }
+.binder-card h3 { margin-bottom: .25rem; display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
 .binder-card .stats { color: var(--muted); font-size: .9rem; }
-.binder-card .value { font-weight: 700; color: var(--ok); }
+.binder-card .value { font-weight: 700; color: var(--gold); font-size: 1.02rem; font-variant-numeric: tabular-nums; }
+/* Hero treatment for the Main Collection on the home list (v28): the
+   preview leads with Main as the hero binder. Full-width, gradient
+   panel, gold-tinted edge, larger name. */
+.binder-card.binder-hero {
+  grid-column: 1 / -1;
+  padding: 1.3rem 1.35rem;
+  background: linear-gradient(150deg, var(--surface-2), var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  box-shadow: var(--shadow);
+}
+.binder-card.binder-hero h3 { font-size: 1.45rem; font-weight: 700; }
+.binder-card.binder-hero .value { font-size: 1.2rem; }
+.binder-card.binder-hero .badge-main {
+  background: var(--gold-grad); border-color: transparent; color: #171410;
+  text-transform: uppercase; letter-spacing: .08em;
+}
 .badge {
   display: inline-block; font-size: .7rem; font-weight: 700; letter-spacing: .02em;
   padding: .12rem .5rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted);
@@ -216,41 +289,52 @@ img { max-width: 100%; }
 .control { display: flex; flex-direction: column; gap: .25rem; font-size: .85rem; color: var(--muted); }
 .control.check { flex-direction: row; align-items: center; gap: .45rem; color: var(--text); font-size: .95rem; padding-bottom: .35rem; }
 .control select, .field input, .field select, .search-row input {
-  background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: .45rem .6rem;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .5rem .65rem;
 }
-.add-card-box { background: var(--bg-soft); border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem; margin-bottom: 1.2rem; }
+.add-card-box { background: var(--bg-soft); border: 1px solid var(--border); border-radius: var(--radius); padding: 1.1rem; margin-bottom: 1.2rem; box-shadow: var(--shadow-card); }
 .search-row { display: flex; gap: .5rem; }
 .search-row input { flex: 1; min-width: 0; }
 .search-results { display: grid; gap: .45rem; margin-top: .7rem; }
 .search-hit {
   display: flex; gap: .7rem; align-items: center; text-align: left; width: 100%;
-  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: .45rem .6rem; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .5rem .65rem; color: var(--text);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .22);
 }
 .search-hit:hover { border-color: var(--accent); }
-.search-hit img { width: 42px; height: 58px; object-fit: cover; border-radius: 5px; background: var(--surface-2); }
+.search-hit img { width: 42px; height: 58px; object-fit: cover; border-radius: 6px; background: var(--surface-2); }
 .search-hit .hit-name { font-weight: 600; }
 .search-hit .hit-sub { color: var(--muted); font-size: .83rem; }
 .search-hit .hit-owned { color: var(--accent); font-size: .83rem; font-weight: 600; }
-.pick-panel { margin-top: .8rem; background: var(--surface); border: 1px solid var(--accent); border-radius: 10px; padding: .8rem; }
+.pick-panel { margin-top: .8rem; background: var(--surface); border: 1px solid var(--accent); border-radius: var(--radius); padding: .9rem; box-shadow: var(--shadow-card); }
 .pick-panel .pick-row { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; }
 
 /* ---------- card grid ---------- */
-.set-group-title { margin: 1.3rem 0 .6rem; font-size: 1rem; color: var(--muted); border-bottom: 1px solid var(--border); padding-bottom: .3rem; }
-.card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr)); gap: .8rem; }
+.set-group-title { margin: 1.3rem 0 .6rem; font-size: 1.05rem; color: var(--muted); border-bottom: 1px solid var(--border); padding-bottom: .3rem; }
+.card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr)); gap: .9rem; }
 @media (min-width: 720px) { .card-grid { grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); } }
 .search-hit .hit-name, .search-hit .hit-sub { overflow-wrap: anywhere; }
-.card-tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; cursor: pointer; }
-.card-tile img.card-img { width: 100%; aspect-ratio: 488 / 680; object-fit: cover; background: var(--surface-2); display: block; }
-.card-body { padding: .55rem .65rem .7rem; display: flex; flex-direction: column; gap: .25rem; flex: 1; }
-.card-name { font-weight: 600; font-size: .92rem; }
+/* v28 tile: the preview's soft tile — panel padding, the card art inset
+   with its own radius and shadow, price in gold. */
+.card-tile {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  overflow: hidden; display: flex; flex-direction: column; cursor: pointer;
+  padding: .55rem .55rem 0; box-shadow: var(--shadow-card);
+}
+.card-tile img.card-img {
+  width: 100%; aspect-ratio: 488 / 680; object-fit: cover; background: var(--surface-2); display: block;
+  border-radius: var(--radius-sm); box-shadow: 0 6px 16px rgba(0, 0, 0, .5);
+}
+.card-body { padding: .6rem .15rem .7rem; display: flex; flex-direction: column; gap: .25rem; flex: 1; }
+.card-name { font-weight: 700; font-size: .92rem; }
 .card-sub { color: var(--muted); font-size: .78rem; }
 .card-tags { display: flex; gap: .3rem; flex-wrap: wrap; }
 .tag { font-size: .68rem; font-weight: 700; padding: .08rem .45rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
 .tag-foil { color: var(--gold); border-color: var(--gold); }
-.card-price { font-size: .85rem; }
+.card-price { font-size: .9rem; }
+.card-price .cp-val { color: var(--gold); font-weight: 700; font-variant-numeric: tabular-nums; }
 .card-price .src { color: var(--muted); font-size: .72rem; }
 .qty-row { margin-top: auto; display: flex; align-items: center; gap: .5rem; }
-.qty-btn { width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-weight: 800; }
+.qty-btn { width: 30px; height: 30px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-weight: 800; }
 .qty-btn:hover { border-color: var(--accent); }
 .qty-num { font-weight: 700; min-width: 2.2em; text-align: center; }
 
@@ -259,7 +343,7 @@ img { max-width: 100%; }
 .member-card {
   display: flex; align-items: center; gap: .7rem; text-align: left; width: 100%;
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: .8rem; color: var(--text); font-weight: 600;
+  padding: .85rem; color: var(--text); font-weight: 600; box-shadow: var(--shadow-card);
 }
 .member-card:hover { border-color: var(--accent); }
 .member-hero { display: flex; align-items: center; gap: .9rem; margin-bottom: 1rem; }
@@ -288,18 +372,52 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 .theme-warning { color: var(--gold); font-size: .9rem; margin: 0; }
 
 /* ---------- dialog ---------- */
-.dialog { background: var(--bg-soft); color: var(--text); border: 1px solid var(--border); border-radius: 16px; padding: 1.2rem; width: min(440px, 92vw); }
-.dialog::backdrop { background: rgba(0, 0, 0, .6); }
+.dialog {
+  background: linear-gradient(180deg, var(--surface) 0%, var(--bg-soft) 100%);
+  color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  padding: 1.3rem; width: min(440px, 92vw); box-shadow: var(--shadow);
+}
+.dialog::backdrop { background: rgba(4, 4, 6, .62); backdrop-filter: blur(2.5px); }
 .dialog form { display: flex; flex-direction: column; gap: .9rem; }
 .dialog-actions { justify-content: flex-end; margin-top: .2rem; }
 
 /* ---------- card detail (v20) ---------- */
-.card-dialog { width: min(480px, 94vw); max-height: 92vh; overflow-y: auto; }
-.card-detail-img { width: 100%; max-height: 60vh; object-fit: contain; border-radius: 10px; background: var(--surface-2); display: block; }
-.card-detail h3 { margin: .8rem 0 .15rem; overflow-wrap: anywhere; }
+/* v28: the enlarged card view presents as the preview's sheet — a
+   panel lifting over the dimmed page. On phone widths it docks to the
+   bottom edge with a rounded top and a grab handle; on wider screens
+   it keeps the centred-dialog shape with the same sheet styling. */
+.card-dialog {
+  width: min(480px, 94vw); max-height: 92dvh; overflow-y: auto;
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+.card-dialog .card-detail::before {
+  content: ""; display: block; width: 42px; height: 4.5px; border-radius: 3px;
+  background: color-mix(in srgb, var(--text) 24%, transparent); margin: 0 auto .9rem;
+}
+@media (max-width: 560px) {
+  .card-dialog {
+    width: 100%; max-width: 100%; margin-bottom: 0;
+    border-radius: 26px 26px 0 0; border-bottom: none;
+    max-height: 94dvh;
+  }
+}
+.card-detail-img {
+  width: 100%; max-height: 60vh; object-fit: contain; display: block;
+  border-radius: var(--radius-sm); background: var(--surface-2);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, .55), 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.card-detail h3 { margin: .85rem 0 .15rem; overflow-wrap: anywhere; font-size: 1.55rem; font-weight: 700; }
 .cd-rows { display: flex; flex-direction: column; gap: .35rem; }
-.cd-section { margin-top: 1rem; }
-.cd-section h4 { margin: 0 0 .45rem; font-size: .78rem; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); border-bottom: 2px solid var(--border); padding-bottom: .3rem; }
+.cd-section { margin-top: 1.05rem; }
+.cd-section h4 {
+  margin: 0 0 .5rem; font-size: .74rem; font-weight: 800; text-transform: uppercase; letter-spacing: .16em;
+  color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: .35rem;
+  display: flex; align-items: center; gap: .6rem;
+}
+.cd-section h4::after {
+  content: ""; flex: 1 1 auto; height: 1px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 40%, transparent), transparent);
+}
 .cd-row { display: flex; justify-content: space-between; gap: 1rem; border-bottom: 1px solid var(--border); padding-bottom: .3rem; }
 .cd-k { color: var(--muted); flex-shrink: 0; }
 .cd-v { font-weight: 600; text-align: right; overflow-wrap: anywhere; }
@@ -314,16 +432,16 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 .family-title { margin: 1.1rem 0 .45rem; font-size: 1.02rem; }
 
 /* Phase 2 — trades, spares & wants, member search */
-.search-input { width: 100%; padding: .55rem .7rem; margin-bottom: .8rem; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+.search-input { width: 100%; padding: .55rem .7rem; margin-bottom: .8rem; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface); color: var(--text); }
 .member-actions { margin: .6rem 0 1rem; }
 .mini-list { display: flex; flex-direction: column; gap: .4rem; }
-.mini-row { display: flex; align-items: center; gap: .6rem; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: .45rem .6rem; }
-.mini-row img { width: 34px; height: 48px; object-fit: cover; border-radius: 4px; }
+.mini-row { display: flex; align-items: center; gap: .6rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .5rem .65rem; }
+.mini-row img { width: 34px; height: 48px; object-fit: cover; border-radius: 5px; }
 .mini-row .grow { flex: 1; min-width: 0; }
 .mini-row .nm { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-row .sub { color: var(--muted); font-size: .8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .flag-want { color: var(--gold); font-weight: 700; }
-.trade-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: .8rem .9rem; margin-bottom: .7rem; }
+.trade-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: .9rem 1rem; margin-bottom: .8rem; box-shadow: var(--shadow-card); }
 .trade-head { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 .trade-head .avatar { width: 34px; height: 34px; }
 .trade-sides { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; margin-top: .6rem; }
@@ -333,9 +451,9 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 .chip-open { color: var(--gold); border-color: var(--gold); }
 .chip-done { color: var(--ok); border-color: var(--ok); }
 .trade-chat-wrap { margin-top: .6rem; }
-.trade-chat { margin-top: .5rem; border: 1px solid var(--border); border-radius: 10px; padding: .6rem; background: var(--surface); }
+.trade-chat { margin-top: .5rem; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .6rem; background: var(--surface); }
 .chat-log { max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: .45rem; }
-.chat-msg { background: var(--surface-2); border-radius: 8px; padding: .4rem .55rem; max-width: 88%; align-self: flex-start; overflow-wrap: break-word; }
+.chat-msg { background: var(--surface-2); border-radius: 10px; padding: .4rem .55rem; max-width: 88%; align-self: flex-start; overflow-wrap: break-word; }
 .chat-msg.chat-mine { align-self: flex-end; border: 1px solid var(--accent); }
 .chat-meta { color: var(--muted); font-size: .75rem; margin-bottom: .15rem; }
 .chat-form { display: flex; gap: .5rem; margin-top: .55rem; }
@@ -344,16 +462,16 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 @media (max-width: 760px) { .compose-grid { grid-template-columns: 1fr; } }
 .compose-balance { font-size: 1rem; }
 .pick-list { display: flex; flex-direction: column; gap: .35rem; max-height: 55vh; overflow-y: auto; padding-right: .2rem; }
-.pick-item { display: flex; align-items: center; gap: .55rem; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: .35rem .5rem; }
+.pick-item { display: flex; align-items: center; gap: .55rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .4rem .55rem; }
 .pick-item.picked { border-color: var(--accent); }
-.pick-item img { width: 30px; height: 42px; object-fit: cover; border-radius: 4px; }
+.pick-item img { width: 30px; height: 42px; object-fit: cover; border-radius: 5px; }
 .pick-item .grow { flex: 1; min-width: 0; }
 .pick-item .nm { font-weight: 600; font-size: .9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pick-item .sub { color: var(--muted); font-size: .76rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Phase 4 — decks */
-.mini-row select { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: .3rem .4rem; }
-.dialog textarea { width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: .55rem .7rem; font-family: inherit; }
+.mini-row select { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: .3rem .4rem; }
+.dialog textarea { width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .55rem .7rem; font-family: inherit; }
 
 /* Phase 7c — live scanner: camera stage + card-frame guide. Everything is
    fluid-width so the no-horizontal-scroll rule holds at any phone size. */
@@ -393,6 +511,7 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 .notify-status { margin: 0; font-weight: 400; }
 .notify-strip {
   display: flex; align-items: center; justify-content: space-between; gap: .6rem;
-  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-  padding: .5rem .7rem; margin-bottom: .8rem; font-size: .93rem; font-weight: 600;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: .55rem .75rem; margin-bottom: .8rem; font-size: .93rem; font-weight: 600;
+  box-shadow: var(--shadow-card);
 }
