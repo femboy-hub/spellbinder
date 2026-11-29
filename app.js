@@ -1045,6 +1045,38 @@ function scryImage(card) {
   return null;
 }
 
+/* ---------------- finishes with per-finish prices (v29) ----------------
+   One builder for every finish picker on the site (binder Add, Look up,
+   Deck Add, the scanner's presented-match panel): the options come from
+   the printing's REAL Scryfall finish list, so non-foil, foil and
+   etched (the special-foil finish) appear as separate options only
+   when the printing actually comes in them — a finish the printing
+   doesn't have is never offered. Each option is labelled with that
+   finish's own Scryfall price (usd / usd_foil / usd_etched); a finish
+   with no listed price reads "No price", never $0. Option values are
+   the Scryfall finish names. Storage everywhere is still the single
+   binder_cards / deck_cards is_foil flag, so an 'etched' pick files
+   as foil (is_foil = true) — the same convention as the Muse app. */
+const FINISH_LABELS = { nonfoil: 'Non-foil', foil: 'Foil', etched: 'Etched foil' };
+function finishPrice(card, finish) {
+  const p = (card && card.prices) || {};
+  const v = finish === 'foil' ? p.usd_foil : finish === 'etched' ? p.usd_etched : p.usd;
+  return v != null && v !== '' && isFinite(Number(v)) ? Number(v) : null;
+}
+function finishOptionLabel(card, finish) {
+  const price = finishPrice(card, finish);
+  return (FINISH_LABELS[finish] || finish) + (price != null ? ' · ' + money(price) : ' · No price');
+}
+function finishOptionsHtml(card, selected) {
+  const finishes = (card && Array.isArray(card.finishes) && card.finishes.length)
+    ? card.finishes : ['nonfoil'];
+  const sel = selected && finishes.includes(selected) ? selected
+    : (finishes.includes('nonfoil') ? 'nonfoil' : finishes[0]);
+  return finishes.map(f =>
+    '<option value="' + esc(f) + '"' + (f === sel ? ' selected' : '') + '>' +
+    esc(finishOptionLabel(card, f)) + '</option>').join('');
+}
+
 function searchHit(card) {
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -1061,20 +1093,13 @@ function searchHit(card) {
 
 function showPickPanel(card) {
   const panel = $('#pick-panel');
-  const finishes = card.finishes || ['nonfoil'];
-  const canFoil = finishes.includes('foil') || finishes.includes('etched');
-  const canNonfoil = finishes.includes('nonfoil');
-  const defaultFoil = canFoil && !canNonfoil;
   const prices = card.prices || {};
   panel.innerHTML =
     '<div class="pick-row">' +
       '<strong>' + esc(card.name) + '</strong>' +
       '<span class="muted">' + esc(card.set_name || '') + ' #' + esc(card.collector_number || '') + '</span>' +
       '<label>Finish ' +
-        '<select id="pick-finish">' +
-          (canNonfoil ? '<option value="nonfoil"' + (!defaultFoil ? ' selected' : '') + '>Non-foil' + (prices.usd ? ' · ' + money(prices.usd) : '') + '</option>' : '') +
-          (canFoil ? '<option value="foil"' + (defaultFoil ? ' selected' : '') + '>Foil' + (prices.usd_foil ? ' · ' + money(prices.usd_foil) : '') + '</option>' : '') +
-        '</select></label>' +
+        '<select id="pick-finish">' + finishOptionsHtml(card) + '</select></label>' +
       '<button type="button" class="btn btn-accent" id="pick-add">Add to binder</button>' +
       '<button type="button" class="btn btn-ghost" id="pick-cancel">Cancel</button>' +
     '</div>';
@@ -1088,7 +1113,9 @@ function showPickPanel(card) {
    The same chain as Card Binders: Scryfall first (its USD price is the
    TCGplayer market price) → Cardmarket EUR converted at the live rate →
    the same set's English printing as a stand-in for foreign printings.
-   Returns { usd, usd_foil, source } with numbers or nulls. */
+   Returns { usd, usd_foil, usd_etched, source } with numbers or nulls
+   (v29: usd_etched rides along so an etched pick can be priced as
+   etched at filing time, even though it stores as is_foil). */
 let fxEurUsdCache;
 async function fxEurUsd() {
   if (fxEurUsdCache !== undefined) return fxEurUsdCache;
@@ -1104,13 +1131,15 @@ async function chainPriceClient(card) {
   const p = card.prices || {};
   const usd = p.usd ? Number(p.usd) : null;
   const usdFoil = p.usd_foil ? Number(p.usd_foil) : null;
-  if (usd != null || usdFoil != null) return { usd, usd_foil: usdFoil, source: 'Scryfall' };
+  const usdEtched = p.usd_etched ? Number(p.usd_etched) : null;
+  if (usd != null || usdFoil != null || usdEtched != null) return { usd, usd_foil: usdFoil, usd_etched: usdEtched, source: 'Scryfall' };
   const r2 = (n) => Math.round(n * 100) / 100;
   const eur = p.eur ? Number(p.eur) : null;
   const eurFoil = p.eur_foil ? Number(p.eur_foil) : null;
-  if (eur != null || eurFoil != null) {
+  const eurEtched = p.eur_etched ? Number(p.eur_etched) : null;
+  if (eur != null || eurFoil != null || eurEtched != null) {
     const rate = await fxEurUsd();
-    if (rate) return { usd: eur != null ? r2(eur * rate) : null, usd_foil: eurFoil != null ? r2(eurFoil * rate) : null, source: 'cardmarket' };
+    if (rate) return { usd: eur != null ? r2(eur * rate) : null, usd_foil: eurFoil != null ? r2(eurFoil * rate) : null, usd_etched: eurEtched != null ? r2(eurEtched * rate) : null, source: 'cardmarket' };
   }
   if (card.lang && card.lang !== 'en' && card.set && card.collector_number) {
     try {
@@ -1120,26 +1149,37 @@ async function chainPriceClient(card) {
         const ep = en.prices || {};
         const eUsd = ep.usd ? Number(ep.usd) : null;
         const eFoil = ep.usd_foil ? Number(ep.usd_foil) : null;
-        if (eUsd != null || eFoil != null) return { usd: eUsd, usd_foil: eFoil, source: 'english_printing' };
+        const eEtched = ep.usd_etched ? Number(ep.usd_etched) : null;
+        if (eUsd != null || eFoil != null || eEtched != null) return { usd: eUsd, usd_foil: eFoil, usd_etched: eEtched, source: 'english_printing' };
         const eEur = ep.eur ? Number(ep.eur) : null;
         const eEurFoil = ep.eur_foil ? Number(ep.eur_foil) : null;
-        if (eEur != null || eEurFoil != null) {
+        const eEurEtched = ep.eur_etched ? Number(ep.eur_etched) : null;
+        if (eEur != null || eEurFoil != null || eEurEtched != null) {
           const rate = await fxEurUsd();
-          if (rate) return { usd: eEur != null ? r2(eEur * rate) : null, usd_foil: eEurFoil != null ? r2(eEurFoil * rate) : null, source: 'english_printing' };
+          if (rate) return { usd: eEur != null ? r2(eEur * rate) : null, usd_foil: eEurFoil != null ? r2(eEurFoil * rate) : null, usd_etched: eEurEtched != null ? r2(eEurEtched * rate) : null, source: 'english_printing' };
         }
       }
     } catch { /* fall through to unpriced */ }
   }
-  return { usd: null, usd_foil: null, source: null };
+  return { usd: null, usd_foil: null, usd_etched: null, source: null };
 }
 
 /* File one copy of a Scryfall card into a binder at the chosen finish,
    chain-priced. Shared by the binder page's Add flow and the Look up page.
-   Throws on failure; callers handle their own notices. */
-async function fileCardIntoBinder(card, binder, isFoil) {
+   Throws on failure; callers handle their own notices.
+   v29: `finish` is the Scryfall finish name ('nonfoil' / 'foil' /
+   'etched'). binder_cards has a single is_foil flag, so an etched copy
+   files as foil (is_foil = true) — but its unit_price is the etched
+   price when the chain has one, so the filed copy is priced as the
+   finish it actually is. Callers that pass no finish keep the old
+   isFoil-only behaviour. */
+async function fileCardIntoBinder(card, binder, isFoil, finish) {
   const chain = await chainPriceClient(card);
   const priceUsd = chain.usd;
   const priceFoil = chain.usd_foil;
+  const unitPrice = finish === 'etched'
+    ? (chain.usd_etched != null ? chain.usd_etched : priceFoil)
+    : (isFoil ? priceFoil : priceUsd);
   // One row per (binder, printing, finish): increment if already present.
   const { data: existing, error: exErr } = await sb.from('binder_cards')
     .select('id, quantity')
@@ -1169,7 +1209,7 @@ async function fileCardIntoBinder(card, binder, isFoil) {
       price_usd: priceUsd,
       price_usd_foil: priceFoil,
       price_source: chain.source,
-      unit_price: isFoil ? priceFoil : priceUsd
+      unit_price: unitPrice
     });
     if (error) throw error;
   }
@@ -1179,11 +1219,12 @@ async function fileCardIntoBinder(card, binder, isFoil) {
 async function addScryfallCard(card) {
   const binder = state.currentBinder;
   if (!binder) return;
-  const isFoil = $('#pick-finish').value === 'foil';
+  const finish = $('#pick-finish').value;
+  const isFoil = finish !== 'nonfoil'; // etched files as foil (single flag)
   try {
-    await fileCardIntoBinder(card, binder, isFoil);
+    await fileCardIntoBinder(card, binder, isFoil, finish);
     $('#pick-panel').hidden = true;
-    showNotice('Added ' + card.name + ' (' + (isFoil ? 'foil' : 'non-foil') + ')');
+    showNotice('Added ' + card.name + ' (' + (FINISH_LABELS[finish] || finish).toLowerCase() + ')');
     await loadBinderCards();
     loadMyBinders();
   } catch (err) {
@@ -1391,11 +1432,6 @@ async function lookupOwnedLine(card) {
 
 async function showLookupPanel(card) {
   const panel = $('#lookup-panel');
-  const finishes = card.finishes || ['nonfoil'];
-  const canFoil = finishes.includes('foil') || finishes.includes('etched');
-  const canNonfoil = finishes.includes('nonfoil');
-  const defaultFoil = canFoil && !canNonfoil;
-  const prices = card.prices || {};
   const img = scryImage(card);
   const { data: binders } = await sb.from('binders')
     .select('id, name, is_main').eq('owner_id', state.user.id).order('created_at');
@@ -1413,10 +1449,7 @@ async function showLookupPanel(card) {
         ' · ' + esc(card.rarity || '') + (card.lang && card.lang !== 'en' ? ' · ' + esc(card.lang.toUpperCase()) : '') + '</span>' +
       '<span class="muted" data-lookup-owned>Checking your binders…</span>' +
       '<label>Finish ' +
-        '<select id="lookup-finish">' +
-          (canNonfoil ? '<option value="nonfoil"' + (!defaultFoil ? ' selected' : '') + '>Non-foil' + (prices.usd ? ' · ' + money(prices.usd) : '') + '</option>' : '') +
-          (canFoil ? '<option value="foil"' + (defaultFoil ? ' selected' : '') + '>Foil' + (prices.usd_foil ? ' · ' + money(prices.usd_foil) : '') + '</option>' : '') +
-        '</select></label>' +
+        '<select id="lookup-finish">' + finishOptionsHtml(card) + '</select></label>' +
       '<label>Add to ' +
         '<select id="lookup-binder">' + binderOptions + '</select></label>' +
       '<span class="muted" data-lookup-hint></span>' +
@@ -1441,10 +1474,11 @@ async function showLookupPanel(card) {
   $('#lookup-add').addEventListener('click', async () => {
     const binder = binderList.find(b => b.id === $('#lookup-binder').value);
     if (!binder) { showNotice('Pick a binder first.', 4000); return; }
-    const isFoil = $('#lookup-finish').value === 'foil';
+    const finish = $('#lookup-finish').value;
+    const isFoil = finish !== 'nonfoil'; // etched files as foil (single flag)
     try {
-      await fileCardIntoBinder(card, binder, isFoil);
-      showNotice('Added ' + card.name + ' (' + (isFoil ? 'foil' : 'non-foil') + ') to ' + binder.name);
+      await fileCardIntoBinder(card, binder, isFoil, finish);
+      showNotice('Added ' + card.name + ' (' + (FINISH_LABELS[finish] || finish).toLowerCase() + ') to ' + binder.name);
       ownedEl.textContent = await lookupOwnedLine(card);
     } catch (err) {
       showNotice('Could not add card: ' + friendlyError(err), 6000);
@@ -3026,8 +3060,14 @@ async function removeDeckCard(c) {
   }
 }
 
-function deckSnapshotFromScryfall(card, isFoil) {
+function deckSnapshotFromScryfall(card, isFoil, finish) {
   const prices = card.prices || {};
+  // v29: an etched pick prices as etched (usd_etched, falling back to
+  // the foil price) while still storing is_foil — deck_cards has the
+  // same single finish flag as binder_cards.
+  const raw = finish === 'etched'
+    ? (prices.usd_etched != null ? prices.usd_etched : prices.usd_foil)
+    : (isFoil ? prices.usd_foil : prices.usd);
   return {
     scryfall_id: card.id,
     name: card.name,
@@ -3037,8 +3077,7 @@ function deckSnapshotFromScryfall(card, isFoil) {
     collector_number: card.collector_number || null,
     lang: card.lang || 'en',
     is_foil: !!isFoil,
-    unit_price: (isFoil ? prices.usd_foil : prices.usd) != null
-      ? Number(isFoil ? prices.usd_foil : prices.usd) : null,
+    unit_price: raw != null ? Number(raw) : null,
     price_source: 'Scryfall',
     image_uri: scryImage(card),
     rarity: card.rarity || null,
@@ -3092,26 +3131,23 @@ async function searchDeckCards(ev) {
       // built from card.finishes like the binder panel — a foil-only
       // printing gets foil alone (locked in), a nonfoil-only printing
       // gets no foil option, both finishes keep the normal choice.
-      const finishes = card.finishes || ['nonfoil'];
-      const canFoil = finishes.includes('foil') || finishes.includes('etched');
-      const canNonfoil = finishes.includes('nonfoil');
-      const defaultFoil = canFoil && !canNonfoil;
+      // v29: the shared builder also splits etched out as its own
+      // option and labels every finish with its own price.
+      const finishes = (card.finishes && card.finishes.length) ? card.finishes : ['nonfoil'];
       row.innerHTML =
         (img ? '<img src="' + esc(img) + '" alt="">' : '') +
         '<span class="grow"><span class="nm">' + esc(card.name) + '</span><br>' +
         '<span class="sub">' + esc(card.set_name || '') + ' · #' + esc(card.collector_number || '') + '</span></span>' +
         '<select class="deck-add-board"><option value="main">Main</option><option value="commander">Commander</option><option value="sideboard">Sideboard</option></select>' +
-        '<select class="deck-add-finish">' +
-          (canNonfoil ? '<option value="n"' + (!defaultFoil ? ' selected' : '') + '>Non-foil</option>' : '') +
-          (canFoil ? '<option value="f"' + (defaultFoil ? ' selected' : '') + '>Foil</option>' : '') +
-        '</select>' +
-        (canFoil && canNonfoil ? '' : '<span class="sub">' + (defaultFoil ? 'Foil only' : 'Non-foil only') + '</span>') +
+        '<select class="deck-add-finish">' + finishOptionsHtml(card) + '</select>' +
+        (finishes.length === 1 ? '<span class="sub">' + esc(FINISH_LABELS[finishes[0]] || finishes[0]) + ' only</span>' : '') +
         '<button type="button" class="btn btn-accent">Add</button>';
       $('button', row).addEventListener('click', async () => {
         try {
           const board = $('.deck-add-board', row).value;
-          const isFoil = $('.deck-add-finish', row).value === 'f';
-          await addDeckSnapshot(deckSnapshotFromScryfall(card, isFoil), board, 1);
+          const finish = $('.deck-add-finish', row).value;
+          const isFoil = finish !== 'nonfoil'; // etched files as foil (single flag)
+          await addDeckSnapshot(deckSnapshotFromScryfall(card, isFoil, finish), board, 1);
           showNotice('Added to deck: ' + card.name);
           await loadDeckCards();
         } catch (err) {
@@ -3199,10 +3235,19 @@ async function importDecklist() {
      3-sample stability streak — or when the member taps a candidate.
    - Photo: one card per photo; the same hash + pack scan on a still.
    A presented match is filed straight from its panel (finish, qty,
-   binder) — no review flow, nothing uploaded. Prices arrive from
-   the nightly refresh; filing never waits on a live source. Foil is
-   invisible to fingerprints, so the finish pick stays manual (the
-   pack meta carries no finish list, so both finishes are offered).
+   binder) — no review flow, and the scan itself uploads nothing.
+   Prices arrive from the nightly refresh; filing never waits on a
+   live source. Foil is invisible to fingerprints, so the finish pick
+   stays manual. v29: the pack meta carries no finish list, so once a
+   printing is presented its full Scryfall record is fetched by id
+   (the match itself stays on-device) and the panel offers that
+   printing's real finishes — non-foil / foil / etched — each with
+   its own price; and on ties or close matches a number-and-symbol
+   check step surfaces the set / collector number / rarity that
+   separate look-alike printings. The AUTOMATIC fine-print read the
+   Muse app performs needs a server-side reader and is deliberately
+   NOT replicated here: the website scanner stays fully local, so
+   the member's own eyes do that check, guided by the panel.
    Card art is display only: Scryfall's CDN serves every printing's
    image at a deterministic id-based address — the same URLs the
    rest of the app stores as image_uri. */
@@ -3228,6 +3273,51 @@ function fpTieLine(source, d) {
   const td = source === 'live' ? live.tieD : photoTieD;
   if (!n || n < 2 || td !== d) return '';
   return n + ' printings tie at distance ' + td + ' — pick the one that matches';
+}
+
+/* ----- fine-print check (v29) -----
+   The Muse app's second scanner stage reads the bottom-left
+   collector number / set code and the set-symbol colour with a
+   server-side reader and resolves the art-match shortlist itself.
+   The website scanner is fully local by Jakson's standing direction
+   — no server upload path is added — so that automatic read cannot
+   honestly happen here. What CAN happen client-side, and does: when
+   art matches tie or come close, the candidate rows surface the
+   details that actually separate the printings (set, collector
+   number, rarity — the pack meta carries no rarity, so it is fetched
+   per candidate from Scryfall, by id, only when the member opens the
+   check), and an explicit number-and-symbol check step walks the
+   member through comparing the physical card's bottom-left number
+   and the colour of its set symbol (orange = mythic, gold = rare,
+   silver = uncommon, black = common) against each candidate. The
+   member's tap stays the decider; nothing is auto-picked. The same
+   per-id fetch decorates a presented match with its real finishes
+   and per-finish prices (see presentFpMatch). */
+const fpCardCache = {};   // scryfall id -> card object | 'err'
+const fpCheckOpen = { live: false, photo: false };
+async function fpFetchCard(id) {
+  if (fpCardCache[id]) return fpCardCache[id] === 'err' ? null : fpCardCache[id];
+  try {
+    const r = await fetch('https://api.scryfall.com/cards/' + encodeURIComponent(id),
+      { headers: { 'Accept': 'application/json' } });
+    if (!r.ok) throw new Error('Scryfall ' + r.status);
+    fpCardCache[id] = await r.json();
+  } catch (e) { fpCardCache[id] = 'err'; }
+  return fpCardCache[id] === 'err' ? null : fpCardCache[id];
+}
+function fpCachedCard(id) {
+  return fpCardCache[id] && fpCardCache[id] !== 'err' ? fpCardCache[id] : null;
+}
+function fpRarityWord(card) {
+  const r = card && card.rarity;
+  return r ? r.charAt(0).toUpperCase() + r.slice(1) : '';
+}
+const FP_RARITY_COLOUR = { mythic: 'orange', rare: 'gold', uncommon: 'silver', common: 'black' };
+function fpCandidatesClose(source) {
+  const list = source === 'live' ? live.candidates : photoCandidates;
+  if (!list.length) return false;
+  const tieN = source === 'live' ? live.tieCount : photoTieCount;
+  return tieN >= 2 || list[0].d > FP_STRONG_D;
 }
 
 const live = {
@@ -3326,12 +3416,17 @@ async function loadFingerprintPack() {
 }
 
 const FP_PCT = (() => {
-  const t = new Uint8Array(256);
-  for (let i = 1; i < 256; i++) t[i] = t[i >> 1] + (i & 1);
+  // 16-bit table instead of 8-bit: fpPopcount is called twice per
+  // pack entry (240,090 times per fpSearch scan), and a 16-bit
+  // table halves it to two lookups per call. Same recurrence, so
+  // every entry is the exact popcount the 8-bit table summed to;
+  // the one-time build is ~1-2 ms and the table is 64 KB.
+  const t = new Uint8Array(65536);
+  for (let i = 1; i < 65536; i++) t[i] = t[i >> 1] + (i & 1);
   return t;
 })();
 function fpPopcount(x) {
-  return FP_PCT[x & 255] + FP_PCT[(x >>> 8) & 255] + FP_PCT[(x >>> 16) & 255] + FP_PCT[x >>> 24];
+  return FP_PCT[x & 65535] + FP_PCT[x >>> 16];
 }
 
 // Top-k matches for a query hash, ascending by Hamming distance, plus
@@ -3508,6 +3603,7 @@ async function startLive() {
   $('#live-panel').hidden = false;
   $('#live-toggle').disabled = true;
   dismissFpPresent('photo');
+  fpCheckOpen.live = false; // v29: a fresh scan closes the fine-print check
   if (!window.Fingerprint) {
     liveSetStatus('The fingerprint reader did not load — reload the page, or use Photo below.');
     $('#live-toggle').disabled = false;
@@ -3621,17 +3717,33 @@ function sampleLiveFrame() {
       live.burst = { sum: live.burstSum, n: 0, w: W, h: H };
     }
     const sum = live.burst.sum, px = img.data;
-    for (let j = 0; j < px.length; j++) sum[j] += px[j];
+    // Only the R, G and B bytes are accumulated: the hash pipeline
+    // never reads the alpha byte (fillGray in fingerprint.js uses
+    // only the first three channels of each pixel), so adding —
+    // and below, averaging — every fourth byte was a quarter of
+    // these full-frame loops spent on values nothing consumes.
+    // The buffers keep their RGBA layout; the alpha slots are
+    // simply never written and stay 0. px.length is W*H*4, always
+    // a multiple of 4, so j+2 is always in bounds.
+    for (let j = 0; j < px.length; j += 4) {
+      sum[j] += px[j]; sum[j + 1] += px[j + 1]; sum[j + 2] += px[j + 2];
+    }
     live.burst.n++;
     if (live.burst.n < FP_BURST) { live.busy = false; return; }
-    // Same reuse for the averaged-pixel buffer: every element is
-    // overwritten by the loop below before use, and hashCardImage
-    // reads it synchronously without retaining it.
+    // Same reuse for the averaged-pixel buffer: every R, G and B
+    // element is overwritten by the loop below before use (the
+    // alpha slots are never written and never read — see the
+    // accumulation loop above), and hashCardImage reads it
+    // synchronously without retaining it.
     if (!live.avgBuf || live.avgBuf.length !== sum.length) {
       live.avgBuf = new Uint8ClampedArray(sum.length);
     }
     const avg = live.avgBuf;
-    for (let j = 0; j < sum.length; j++) avg[j] = sum[j] / live.burst.n;
+    for (let j = 0; j < sum.length; j += 4) {
+      avg[j] = sum[j] / live.burst.n;
+      avg[j + 1] = sum[j + 1] / live.burst.n;
+      avg[j + 2] = sum[j + 2] / live.burst.n;
+    }
     live.burst = null;
     const h = window.Fingerprint.hashCardImage(avg, W, H);
     handleLiveSample(fpSearch(h.hi, h.lo, 10));
@@ -3701,6 +3813,7 @@ function paintFpCandidates(source) {
   list.forEach((entry) => {
     const m = meta[entry.i];
     if (!m) return;
+    const cached = fpCachedCard(m.id);
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'search-hit';
@@ -3708,6 +3821,7 @@ function paintFpCandidates(source) {
       '<span><span class="hit-name">' + esc(m.name) + '</span>' +
       '<span class="hit-sub" style="display:block">' + esc(String(m.set).toUpperCase()) + ' · #' + esc(m.cn) +
       (m.lang && m.lang !== 'en' ? ' · ' + esc(String(m.lang).toUpperCase()) : '') +
+      (cached ? ' · ' + esc(fpRarityWord(cached)) : '') +
       ' · ' + fpStrengthWord(entry.d) + ' match · distance ' + entry.d + '</span></span>';
     b.addEventListener('click', () => presentFpMatch(entry, source));
     wrap.appendChild(b);
@@ -3720,16 +3834,73 @@ function paintFpCandidates(source) {
     note.textContent = tie;
     wrap.appendChild(note);
   }
+  // Fine-print check step (v29): on a tie or a merely-close match,
+  // offer the explicit number-and-symbol check. Candidate rarities
+  // load from Scryfall (by id) only when the member opens it.
+  if (list.length && fpCandidatesClose(source)) {
+    const box = document.createElement('div');
+    box.className = 'muted small';
+    box.style.marginTop = '.45rem';
+    if (!fpCheckOpen[source]) {
+      box.innerHTML = 'Look-alike printings? <button type="button" class="btn btn-ghost" data-fp-check>Check the number &amp; symbol</button>';
+      box.querySelector('[data-fp-check]').addEventListener('click', async (ev) => {
+        ev.target.disabled = true;
+        ev.target.textContent = 'Loading details…';
+        await Promise.all(list.map(e => { const mm = meta[e.i]; return mm ? fpFetchCard(mm.id) : null; }));
+        fpCheckOpen[source] = true;
+        paintFpCandidates(source);
+      });
+    } else {
+      let html = '<strong>Number &amp; symbol check:</strong> compare the number printed at the ' +
+        'bottom-left of your card, and the colour of the set symbol beside its type line, ' +
+        'with each printing:<br>';
+      list.forEach(e => {
+        const mm = meta[e.i];
+        if (!mm) return;
+        const card = fpCachedCard(mm.id);
+        const rar = card ? fpRarityWord(card) : '';
+        const col = card && FP_RARITY_COLOUR[card.rarity] ? ' · symbol is ' + FP_RARITY_COLOUR[card.rarity] : '';
+        html += '· ' + esc(String(mm.set).toUpperCase()) + ' #' + esc(mm.cn) +
+          (rar ? ' · ' + esc(rar) + esc(col) : ' · (details unavailable)') + '<br>';
+      });
+      html += 'Tap the printing whose number and symbol colour match your card.';
+      box.innerHTML = html;
+    }
+    wrap.appendChild(box);
+  }
 }
 
 async function presentFpMatch(entry, source) {
   const m = live.pack.meta[entry.i];
-  fpPresent = { source, i: entry.i, d: entry.d, filed: false };
+  fpPresent = { source, i: entry.i, d: entry.d, filed: false, card: null, sel: null };
   // From the camera, a presented printing is suppressed until it
   // leaves the frame — filed or dismissed alike.
   if (source === 'live') live.suppressId = m.id;
   if (!state.binders.length) { try { await loadMyBinders(); } catch (e) { /* the panel explains instead */ } }
   renderFpPresent();
+  // v29: fetch the presented printing's full Scryfall record (by id)
+  // so the panel can offer its REAL finishes with per-finish prices
+  // and state the number-and-symbol check for this exact printing.
+  // The match itself was made on-device; this only decorates the
+  // presentation, and filing never waits on it.
+  fpFetchCard(m.id).then(card => {
+    if (!card || !fpPresent || fpPresent.i !== entry.i ||
+        fpPresent.source !== source || fpPresent.filed) return;
+    // Preserve whatever the member already picked while it loaded.
+    const wrap0 = fpPresentWrap();
+    if (wrap0) {
+      const f = wrap0.querySelector('[data-fp-finish]');
+      const q = wrap0.querySelector('[data-fp-qty]');
+      const b = wrap0.querySelector('[data-fp-binder]');
+      fpPresent.sel = {
+        finish: f ? f.value : null,
+        qty: q ? q.value : null,
+        binder: b ? b.value : null
+      };
+    }
+    fpPresent.card = card;
+    renderFpPresent();
+  });
 }
 
 function fpPresentWrap() {
@@ -3741,9 +3912,27 @@ function renderFpPresent() {
   const wrap = fpPresentWrap();
   if (!wrap || !fpPresent) return;
   const m = live.pack.meta[fpPresent.i];
+  const card = fpPresent.card || null;
+  const sel = fpPresent.sel || {};
   wrap.hidden = false;
   const binderOpts = state.binders.map((b) =>
-    '<option value="' + esc(b.id) + '"' + (b.is_main ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('');
+    '<option value="' + esc(b.id) + '"' + ((sel.binder ? b.id === sel.binder : b.is_main) ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('');
+  // v29: with the printing's Scryfall record loaded, the finish pick
+  // offers its real finishes with per-finish prices; before that (or
+  // if the fetch failed) the plain pair stands, exactly as before.
+  const finishOpts = card ? finishOptionsHtml(card, sel.finish)
+    : '<option value="nonfoil"' + (sel.finish === 'nonfoil' ? ' selected' : '') + '>Non-foil</option>' +
+      '<option value="foil"' + (sel.finish === 'foil' ? ' selected' : '') + '>Foil</option>';
+  // Number-and-symbol check for THIS printing (v29): stated when the
+  // match needed it — a tie at this distance or a merely-close one.
+  let checkLine = '';
+  if (card && (fpTieLine(fpPresent.source, fpPresent.d) || fpPresent.d > FP_STRONG_D)) {
+    const col = FP_RARITY_COLOUR[card.rarity];
+    checkLine = '<div class="muted small">Number &amp; symbol check: your card\'s bottom-left should read ' +
+      esc(String(m.set).toUpperCase()) + ' · #' + esc(m.cn) +
+      (col ? '; its set symbol is coloured ' + col + ' for ' + esc(fpRarityWord(card).toLowerCase()) + '.'
+           : '; compare its set symbol with the ' + esc(card.set_name || '') + ' symbol.') + '</div>';
+  }
   wrap.innerHTML =
     '<div class="pick-panel">' +
       '<div class="pick-row">' +
@@ -3752,19 +3941,22 @@ function renderFpPresent() {
           '<div class="hit-name">' + esc(m.name) + '</div>' +
           '<div class="muted small">' + esc(String(m.set).toUpperCase()) + ' · #' + esc(m.cn) +
             (m.lang && m.lang !== 'en' ? ' · ' + esc(String(m.lang).toUpperCase()) : '') +
+            (card ? ' · ' + esc(fpRarityWord(card)) : '') +
             ' · ' + fpStrengthWord(fpPresent.d) + ' match · distance ' + fpPresent.d + '</div>' +
-          '<div class="muted small">On-device match — no internet used</div>' +
+          '<div class="muted small">' + (card ? 'Matched on this device · finishes &amp; prices from Scryfall' : 'On-device match — no internet used') + '</div>' +
           (fpTieLine(fpPresent.source, fpPresent.d)
             ? '<div class="muted small">' + esc(fpTieLine(fpPresent.source, fpPresent.d)) + '</div>' : '') +
+          checkLine +
         '</div>' +
       '</div>' +
       '<div class="row wrap gap" style="margin-top:.6rem">' +
         '<label class="field inline"><span>Finish</span><select data-fp-finish>' +
-          '<option value="nonfoil">Non-foil</option><option value="foil">Foil</option>' +
+          finishOpts +
         '</select></label>' +
-        '<label class="field inline"><span>Qty</span><input type="number" min="1" max="99" value="1" data-fp-qty style="width:70px"></label>' +
+        '<label class="field inline"><span>Qty</span><input type="number" min="1" max="99" value="' + esc(sel.qty || '1') + '" data-fp-qty style="width:70px"></label>' +
         '<label class="field inline"><span>Binder</span><select data-fp-binder>' + binderOpts + '</select></label>' +
       '</div>' +
+      (card ? '' : '<p class="muted small" style="margin:.45rem 0 0">Loading this printing\'s finishes &amp; prices…</p>') +
       '<p class="muted small" data-fp-hint style="margin:.45rem 0 0"></p>' +
       '<div class="row wrap gap" style="margin-top:.6rem">' +
         (fpPresent.filed
@@ -3815,7 +4007,12 @@ async function fileFpMatch() {
   if (!binder) { showErr('You have no binder yet — create one on the home page first.'); return; }
   const finishSel = wrap.querySelector('[data-fp-finish]');
   const qtyEl = wrap.querySelector('[data-fp-qty]');
-  const isFoil = finishSel ? finishSel.value === 'foil' : false;
+  // v29: the select carries Scryfall finish names; binder_cards has a
+  // single is_foil flag, so an etched pick files as foil (the Muse
+  // app's convention). Prices stay null either way — the nightly
+  // refresh prices the row from its stored finish flag.
+  const finishVal = finishSel ? finishSel.value : 'nonfoil';
+  const isFoil = finishVal !== 'nonfoil';
   const qty = Math.max(1, Math.min(99, Number(qtyEl && qtyEl.value) || 1));
   try {
     const { data: existing, error: exErr } = await sb.from('binder_cards')
@@ -3835,13 +4032,16 @@ async function fileFpMatch() {
         name: m.name,
         printed_name: null,
         set_code: m.set || null,
-        set_name: null,
+        // v29: when the presentation fetched the printing's Scryfall
+        // record (finishes/prices), its set name / rarity / type line
+        // ride along; otherwise null, exactly as before.
+        set_name: fpPresent.card ? (fpPresent.card.set_name || null) : null,
         collector_number: m.cn || null,
         lang: m.lang || 'en',
         is_foil: isFoil,
         quantity: qty,
-        rarity: null,
-        type_line: null,
+        rarity: fpPresent.card ? (fpPresent.card.rarity || null) : null,
+        type_line: fpPresent.card ? (fpPresent.card.type_line || null) : null,
         image_uri: fpImageUri(m.id),
         price_usd: null,
         price_usd_foil: null,
@@ -4210,7 +4410,11 @@ async function openPreconPreview(meta) {
 
 function preconLinePrice(card, finish) {
   if (!card || !card.prices) return null;
-  const v = finish === 'nonfoil' ? card.prices.usd : card.prices.usd_foil;
+  // v29: an etched line prices as etched (usd_etched) when Scryfall
+  // lists one, instead of silently borrowing the foil price.
+  const v = finish === 'nonfoil' ? card.prices.usd
+    : finish === 'etched' ? (card.prices.usd_etched != null ? card.prices.usd_etched : card.prices.usd_foil)
+    : card.prices.usd_foil;
   return v ? Number(v) : null;
 }
 
@@ -4360,6 +4564,7 @@ function loadPhotoImage(file) {
 async function onPhotoFile(file) {
   if (!file) return;
   dismissFpPresent('photo');
+  fpCheckOpen.photo = false; // v29: a fresh photo closes the fine-print check
   if (live.stream) stopLive();
   if (!window.Fingerprint) { photoSetStatus('The fingerprint reader did not load — reload the page.'); return; }
   photoSetStatus('Preparing the on-device card library…');
