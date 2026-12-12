@@ -527,3 +527,6 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
   padding: .55rem .75rem; margin-bottom: .8rem; font-size: .93rem; font-weight: 600;
   box-shadow: var(--shadow-card);
 }
+
+.add-card-box summary { cursor: pointer; font-weight: 600; }
+.add-card-box[open] summary { margin-bottom: .8rem; }

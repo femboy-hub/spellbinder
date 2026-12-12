@@ -122,6 +122,8 @@
         </div>
       </div>
 
+      <input id="binder-filter" class="search-input" type="search" placeholder="Search in this binder…" autocomplete="off">
+
       <div id="binder-controls" class="controls">
         <label class="control">
           <span>Sort</span>
@@ -137,8 +139,8 @@
         </label>
       </div>
 
-      <div id="add-card-box" class="add-card-box">
-        <h3>Add a card</h3>
+      <details id="add-card-box" class="add-card-box">
+        <summary>Add a card manually</summary>
         <form id="search-form" class="search-row">
           <input id="search-input" type="search" placeholder="Search Scryfall — e.g. Smaug" autocomplete="off">
           <button class="btn btn-accent" type="submit">Search</button>
@@ -146,7 +148,7 @@
         <p id="search-status" class="muted"></p>
         <div id="search-results" class="search-results"></div>
         <div id="pick-panel" class="pick-panel" hidden></div>
-      </div>
+      </details>
 
       <div id="card-area"></div>
       <p id="binder-loading" class="muted">Loading cards…</p>

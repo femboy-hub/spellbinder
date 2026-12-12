@@ -606,6 +606,10 @@ function openBinder(binder, readonly) {
   paintBinderHead();
   $('#binder-owner-actions').hidden = !!readonly;
   $('#add-card-box').hidden = !!readonly;
+  $('#add-card-box').open = false;
+  const bf = $('#binder-filter');
+  bf.value = '';
+  bf.placeholder = 'Search in ' + (binder.name || 'this binder') + '…';
   $('#search-results').innerHTML = '';
   $('#search-status').textContent = '';
   $('#pick-panel').hidden = true;
@@ -690,11 +694,31 @@ function sortedCards() {
   return cards;
 }
 
+/* v33 (Jakson, 2026-12-12): the search bar at the top of a binder
+   filters the cards IN that binder (he expected it to search his Main
+   Collection; the old bar was the add-a-card Scryfall search, now
+   tucked behind "Add a card manually"). */
+function binderFilterQuery() {
+  const el = $('#binder-filter');
+  return el ? el.value.trim().toLowerCase() : '';
+}
+
+function cardMatchesFilter(c, q) {
+  if (!q) return true;
+  const hay = [c.name, c.printed_name, c.set_name, c.set_code,
+    c.collector_number ? '#' + c.collector_number : '']
+    .filter(Boolean).join(' ').toLowerCase();
+  return q.split(/\s+/).every(word => hay.includes(word));
+}
+
 function renderCards() {
   const area = $('#card-area');
-  const cards = sortedCards();
+  const q = binderFilterQuery();
+  const cards = sortedCards().filter(c => cardMatchesFilter(c, q));
   if (!cards.length) {
-    area.innerHTML = '<p class="empty">No cards in this binder yet.</p>';
+    area.innerHTML = q
+      ? '<p class="empty">No cards in this binder match "' + esc(q) + '".</p>'
+      : '<p class="empty">No cards in this binder yet.</p>';
     return;
   }
   if ($('#group-set-toggle').checked) {
@@ -6176,6 +6200,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('#sort-select').addEventListener('change', renderCards);
   $('#group-set-toggle').addEventListener('change', renderCards);
+  $('#binder-filter').addEventListener('input', renderCards);
   $('#search-form').addEventListener('submit', searchScryfall);
 
   $('#profile-form').addEventListener('submit', saveProfile);
