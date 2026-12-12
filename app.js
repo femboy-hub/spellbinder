@@ -1334,15 +1334,16 @@ async function ensureLookupOwned() {
       try { await loadMyBinders(); } catch (e) { /* rows just render without the line */ }
     }
     const { data, error } = await sb.from('binder_cards')
-      .select('binder_id, scryfall_id, quantity').eq('owner_id', state.user.id);
+      .select('binder_id, scryfall_id, quantity, is_foil').eq('owner_id', state.user.id);
     if (error) throw error;
     const byPrinting = new Map();
     (data || []).forEach(c => {
       if (!c.scryfall_id) return;
       let e = byPrinting.get(c.scryfall_id);
-      if (!e) { e = { total: 0, byBinder: new Map() }; byPrinting.set(c.scryfall_id, e); }
+      if (!e) { e = { total: 0, byBinder: new Map(), byFinish: { foil: 0, nonfoil: 0 } }; byPrinting.set(c.scryfall_id, e); }
       const qty = c.quantity || 1;
       e.total += qty;
+      e.byFinish[c.is_foil ? 'foil' : 'nonfoil'] += qty;
       e.byBinder.set(c.binder_id, (e.byBinder.get(c.binder_id) || 0) + qty);
     });
     lookupOwnedCache = byPrinting;
@@ -1374,6 +1375,19 @@ function lookupOwnedText(card) {
   const others = e.byBinder.size - 1;
   return 'Owned — ×' + e.total + (primary ? ' in ' + primary : '') +
     ' + ' + others + ' other binder' + (others === 1 ? '' : 's');
+}
+
+/* Duplicate-scan guard (v31): exact printing + finish quantity the
+   member already owns, from the same cached binder_cards read as the
+   Look up owned lines. Etched files as foil (single is_foil flag),
+   so it counts against the foil quantity. Returns 0 when the cache
+   is unavailable — the banner simply doesn't show, filing is never
+   blocked either way. */
+function scanOwnedQty(scryfallId, finish) {
+  if (!scryfallId || !lookupOwnedCache) return 0;
+  const e = lookupOwnedCache.get(scryfallId);
+  if (!e || !e.byFinish) return 0;
+  return finish === 'nonfoil' ? e.byFinish.nonfoil : e.byFinish.foil;
 }
 
 async function runLookupQuery(q) {
@@ -4717,6 +4731,7 @@ function renderFpPresent() {
           checkLine +
         '</div>' +
       '</div>' +
+      '<div class="fp-owned-banner" data-fp-owned hidden></div>' +
       '<div class="row wrap gap" style="margin-top:.6rem">' +
         '<label class="field inline"><span>Finish</span><select data-fp-finish>' +
           finishOpts +
@@ -4764,6 +4779,29 @@ function renderFpPresent() {
   };
   if (fpBinderSel) fpBinderSel.addEventListener('change', paintFpHint);
   paintFpHint();
+  // Duplicate-scan guard (v31): if this exact printing in the chosen
+  // finish is already in the collection, say so before filing — a
+  // banner, never a block; a legitimate second copy files in the
+  // same one tap. Re-paints when the finish pick changes.
+  const fpOwnedEl = wrap.querySelector('[data-fp-owned]');
+  const fpFinishSel = wrap.querySelector('[data-fp-finish]');
+  const paintFpOwned = () => {
+    if (!fpOwnedEl || !fpFinishSel) return;
+    const qty = scanOwnedQty(m.id, fpFinishSel.value);
+    if (qty > 0) {
+      fpOwnedEl.textContent = 'Already in your collection — filing this adds another copy ' +
+        '(you have ×' + qty + ' of this printing in ' +
+        (fpFinishSel.value === 'nonfoil' ? 'non-foil' : 'foil') + ').';
+      fpOwnedEl.hidden = false;
+    } else {
+      fpOwnedEl.hidden = true;
+    }
+  };
+  if (fpFinishSel) fpFinishSel.addEventListener('change', paintFpOwned);
+  ensureLookupOwned().then(() => {
+    // Only paint if this presentation is still the one on screen.
+    if (fpPresent === present) paintFpOwned();
+  });
 }
 
 function dismissFpPresent(source) {
