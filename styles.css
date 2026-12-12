@@ -497,6 +497,17 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
   border: 2.5px solid var(--accent); border-radius: 10px;
   box-shadow: 0 0 0 999px rgba(0, 0, 0, .38);
 }
+/* v32 card-tracking: once the camera finds the card the guide box
+   leaves the centre and wraps the card itself (script sets
+   left/top/width/height in % of the stage). The short transition
+   smooths the ~6/s detection updates into a glide; the green
+   border + lighter dim say "locked on" vs the centre fallback. */
+.live-guide { transition: left .14s linear, top .14s linear, width .14s linear, height .14s linear; }
+.live-guide.tracking {
+  aspect-ratio: auto;
+  border-color: #35d07f;
+  box-shadow: 0 0 0 999px rgba(0, 0, 0, .22), 0 0 14px rgba(53, 208, 127, .55);
+}
 /* Refreshed scanner (v14): candidate picks + in-panel presentation.
    The preview is capped at 42dvh by the video's CSS height, so
    stage + status + picks + presentation fit one phone screen. The

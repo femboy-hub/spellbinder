@@ -3388,7 +3388,11 @@ const live = {
   suppressId: '',                     // presented printing, until it leaves the frame
   candidates: [],                     // latest top matches [{ i, d }]
   tieCount: 0, tieD: 0,               // printings tied at the best distance (whole pack)
-  torchOn: false
+  torchOn: false,
+  detectTimer: null,                  // card-tracking detection loop (v32)
+  detectCanvas: null, detectCtx: null, detectGray: null,
+  trackBox: null,                     // smoothed card box, visible-frame fractions
+  trackHits: 0, trackMiss: 0, trackLocked: false
 };
 
 let photoCandidates = [];             // photo path's latest top matches
@@ -3592,6 +3596,424 @@ function fpSearch(hi, lo, k) {
   const top = [];
   for (let s = 0; s < topI.length; s++) top.push({ i: topI[s], d: topD[s] });
   return { top, tieCount };
+}
+
+/* ----- card-tracking guide (v32) -----
+   Jakson's hand shakes, so holding a card inside a fixed centre
+   square is the hard part of scanning. Instead the camera looks
+   for the card: a downscaled copy of the visible frame is checked
+   a few times a second for the dominant card-shaped rectangle
+   (long straight edges on all four sides, card aspect 63:88), the
+   guide box moves to wrap that rectangle, and the fingerprint crop
+   is taken from the detected box — warped into a fixed-size canvas
+   so the 3 burst frames line up even while the hand moves. When no
+   card is confidently found the guide falls back to the old fixed
+   centre square and sampling is exactly the pre-v32 path. The
+   presentation rules are untouched: unique best match, consensus
+   and stability streak still decide, look-alikes are never
+   auto-filed. */
+const FP_DETECT_MS = 160;    // detection cadence (~6/s, tiny frames)
+const FP_TRACK_W = 504;      // tracked crop is warped to this size…
+const FP_TRACK_H = 704;      // …so burst frames align under shake
+
+// Pure detection on a grayscale plane -> { x, y, w, h, score } in
+// frame fractions, or null. Edge-projection method: vertical-edge
+// strength is summed per column and horizontal-edge strength per
+// row; a card shows up as two strong columns and two strong rows
+// whose spacing matches the card aspect, with edge support along
+// most of each side. Interior art/text edges are short and broken,
+// so the side-support test is what separates a card outline from
+// clutter. Kept dependency-free and side-effect-free so the test
+// harness can run it on synthetic frames.
+function detectCardRect(gray, w, h) {
+  if (!gray || w < 40 || h < 40) return null;
+  const edgeV = new Float32Array(w * h); // |d/dx| where it dominates
+  const edgeH = new Float32Array(w * h); // |d/dy| where it dominates
+  const colScore = new Float32Array(w);
+  const rowScore = new Float32Array(h);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      const gx = Math.abs(gray[i + 1] - gray[i - 1]);
+      const gy = Math.abs(gray[i + w] - gray[i - w]);
+      if (gx > 26 && gx > gy * 1.25) {
+        edgeV[i] = gx;
+        colScore[x] += Math.min(gx, 90);
+      } else if (gy > 26 && gy > gx * 1.25) {
+        edgeH[i] = gy;
+        rowScore[y] += Math.min(gy, 90);
+      }
+    }
+  }
+  // Candidate edge lines: smoothed local maxima, strongest first,
+  // kept a few pixels apart so one thick edge yields one candidate.
+  function peaks(score, n, minSep, maxN) {
+    const sm = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      sm[i] = (score[Math.max(0, i - 1)] + score[i] * 2 + score[Math.min(n - 1, i + 1)]) / 4;
+    }
+    const order = [];
+    for (let i = 2; i < n - 2; i++) {
+      if (sm[i] >= sm[i - 1] && sm[i] >= sm[i + 1] && sm[i] > 0) order.push(i);
+    }
+    order.sort((a, b) => sm[b] - sm[a]);
+    const picked = [];
+    for (const i of order) {
+      if (picked.length >= maxN) break;
+      if (picked.every((p) => Math.abs(p - i) >= minSep)) picked.push(i);
+    }
+    return picked;
+  }
+  const cols = peaks(colScore, w, 5, 13);
+  const rows = peaks(rowScore, h, 5, 13);
+  if (cols.length < 2 || rows.length < 2) return null;
+  // Fraction of a side's length that has a real edge within ±2 px,
+  // via per-line prefix sums so each candidate side is O(1) — this
+  // is the hot loop of detection and must stay cheap on a phone.
+  const colPrefix = new Map(), rowPrefix = new Map();
+  function prefixFor(vertical, fixed) {
+    const cache = vertical ? colPrefix : rowPrefix;
+    let pre = cache.get(fixed);
+    if (pre) return pre;
+    const n = vertical ? h : w;
+    pre = new Float32Array(n + 1);
+    for (let sIdx = 0; sIdx < n; sIdx++) {
+      let ok = 0;
+      for (let o = -2; o <= 2 && !ok; o++) {
+        const pIdx = fixed + o;
+        if (vertical) {
+          if (pIdx >= 0 && pIdx < w && edgeV[sIdx * w + pIdx] > 30) ok = 1;
+        } else if (pIdx >= 0 && pIdx < h && edgeH[pIdx * w + sIdx] > 30) ok = 1;
+      }
+      pre[sIdx + 1] = pre[sIdx] + ok;
+    }
+    cache.set(fixed, pre);
+    return pre;
+  }
+  function sideSupport(vertical, fixed, from, to) {
+    const pre = prefixFor(vertical, fixed);
+    const a = Math.max(0, from), b = Math.min(pre.length - 2, to);
+    if (b < a) return 0;
+    return (pre[b + 1] - pre[a]) / (b - a + 1);
+  }
+  let best = null;
+  for (const l of cols) for (const r of cols) {
+    const bw = r - l;
+    if (bw < w * 0.20 || bw > w * 0.99) continue;
+    for (const t of rows) for (const b of rows) {
+      const bh = b - t;
+      if (bh < h * 0.24 || bh > h * 0.99) continue;
+      const aspect = bw / bh;
+      // Card aspect is 63/88 = 0.716; a slightly rotated card's
+      // bounding box runs wider, so allow up to ~0.86.
+      if (aspect < 0.58 || aspect > 0.88) continue;
+      const areaFrac = (bw * bh) / (w * h);
+      if (areaFrac > 0.85) continue;
+      const sL = sideSupport(true, l, t, b);
+      const sR = sideSupport(true, r, t, b);
+      if (sL < 0.48 || sR < 0.48) continue;
+      const sT = sideSupport(false, t, l, r);
+      const sB = sideSupport(false, b, l, r);
+      const avg = (sL + sR + sT + sB) / 4;
+      const minSide = Math.min(sL, sR, sT, sB);
+      if (avg < 0.58 || minSide < 0.32) continue;
+      const aspectFit = 1 - Math.min(1, Math.abs(aspect - 0.716) / 0.18);
+      // Size keeps counting past the saturation point: a slightly
+      // rotated card's true outline is a wide bounding box whose
+      // diagonal sides score lower support than the crisp inner
+      // frame lines, and without a real area term the detector
+      // locks onto that inner rectangle and crops the card short.
+      const sizeFit = Math.min(1, areaFrac / 0.55);
+      const score = avg * 0.54 + minSide * 0.16 + aspectFit * 0.10 + sizeFit * 0.20;
+      if (!best || score > best.score) {
+        best = { x: l / w, y: t / h, w: bw / w, h: bh / h, score };
+      }
+    }
+  }
+  // Upright cards score 0.84+ here; a tilted card's axis-aligned
+  // outline is weak (~0.75), so only then pay for the tilted search.
+  if (best && best.score >= 0.82) return best;
+  const tilted = detectTiltedCard(gray, w, h);
+  if (tilted && (!best || tilted.score > best.score + 0.05)) return tilted;
+  return best && best.score >= 0.55 ? best : null;
+}
+
+// Tilted-card refinement: a card held a few degrees off upright has
+// no axis-aligned outline — the axis detector locks onto an inner
+// frame rectangle and crops the card short. This scans candidate
+// tilt angles, projects strong edge points onto the tilted axes,
+// and looks for the same four-sided card rectangle there. It only
+// runs when the axis-aligned result is weak, so the common upright
+// case pays nothing. Returns the axis-aligned bounding box (for the
+// overlay) plus angle/centre/card size (for the deskewed crop).
+function detectTiltedCard(gray, w, h) {
+  const pts = [];
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      const gx = gray[i + 1] - gray[i - 1];
+      const gy = gray[i + w] - gray[i - w];
+      if (Math.abs(gx) + Math.abs(gy) > 64) pts.push(x, y, gx, gy);
+    }
+  }
+  if (pts.length < 400) return null;
+  let best = null;
+  for (let ai = -4; ai <= 4; ai++) {
+    if (ai === 0) continue;
+    const a = ai * 0.045; // ±10 degrees in ~2.6-degree steps
+    const cos = Math.cos(a), sin = Math.sin(a);
+    const uMin = Math.min(0, w * cos, h * sin, w * cos + h * sin);
+    const vMin = Math.min(0, -w * sin, h * cos, -w * sin + h * cos);
+    const uBins = Math.ceil((Math.abs(w * cos) + Math.abs(h * sin)) / 2) + 2;
+    const vBins = Math.ceil((Math.abs(w * sin) + Math.abs(h * cos)) / 2) + 2;
+    const uHist = new Float32Array(uBins);
+    const vHist = new Float32Array(vBins);
+    for (let k = 0; k < pts.length; k += 4) {
+      const x = pts[k], y = pts[k + 1], gx = pts[k + 2], gy = pts[k + 3];
+      const u = x * cos + y * sin, v = -x * sin + y * cos;
+      const gu = gx * cos - gy * sin, gv = gx * sin + gy * cos;
+      if (Math.abs(gu) > 30 && Math.abs(gu) > Math.abs(gv) * 1.25) {
+        const b = Math.floor((u - uMin) / 2);
+        if (b >= 0 && b < uBins) uHist[b] += Math.min(Math.abs(gu), 90);
+      } else if (Math.abs(gv) > 30 && Math.abs(gv) > Math.abs(gu) * 1.25) {
+        const b = Math.floor((v - vMin) / 2);
+        if (b >= 0 && b < vBins) vHist[b] += Math.min(Math.abs(gv), 90);
+      }
+    }
+    function histPeaks(hist, min, maxN) {
+      const order = [];
+      for (let i = 1; i < hist.length - 1; i++) {
+        if (hist[i] >= hist[i - 1] && hist[i] >= hist[i + 1] && hist[i] > 0) order.push(i);
+      }
+      order.sort((p, q) => hist[q] - hist[p]);
+      const picked = [];
+      for (const i of order) {
+        if (picked.length >= maxN) break;
+        if (picked.every((p) => Math.abs(p.pos - (min + i * 2 + 1)) >= 6)) {
+          // Mass in the peak's 3 bins ~ edge strength along the line.
+          picked.push({ pos: min + i * 2 + 1, mass: hist[i - 1] + hist[i] + hist[i + 1] });
+        }
+      }
+      return picked;
+    }
+    // Side support from histogram mass: a full-length card edge
+    // contributes roughly 40 strength units per pixel of length.
+    function massSupport(line, span) {
+      return Math.min(1, line.mass / Math.max(1, span * 40));
+    }
+    const uLines = histPeaks(uHist, uMin, 10);
+    const vLines = histPeaks(vHist, vMin, 10);
+    for (const lLine of uLines) for (const rLine of uLines) {
+      const l = lLine.pos, r = rLine.pos;
+      const bw = r - l;
+      if (bw < w * 0.20 || bw > w * 1.05) continue;
+      for (const tLine of vLines) for (const bLine of vLines) {
+        const t = tLine.pos, b = bLine.pos;
+        const bh = b - t;
+        if (bh < h * 0.24 || bh > h * 1.05) continue;
+        const aspect = bw / bh;
+        if (aspect < 0.62 || aspect > 0.83) continue;
+        const areaFrac = (bw * bh) / (w * h);
+        if (areaFrac > 0.85 || areaFrac < 0.16) continue;
+        const sL = massSupport(lLine, bh);
+        const sR = massSupport(rLine, bh);
+        if (sL < 0.45 || sR < 0.45) continue;
+        const sT = massSupport(tLine, bw);
+        const sB = massSupport(bLine, bw);
+        const avg = (sL + sR + sT + sB) / 4;
+        const minSide = Math.min(sL, sR, sT, sB);
+        if (avg < 0.55 || minSide < 0.30) continue;
+        const aspectFit = 1 - Math.min(1, Math.abs(aspect - 0.716) / 0.18);
+        const sizeFit = Math.min(1, areaFrac / 0.55);
+        const score = avg * 0.54 + minSide * 0.16 + aspectFit * 0.10 + sizeFit * 0.20;
+        if (!best || score > best.score) {
+          const cu = (l + r) / 2, cv = (t + b) / 2;
+          // Centre back in screen pixels: [u;v] = M [x;y] with
+          // M = [[cos,sin],[-sin,cos]], so [x;y] = M^T [u;v].
+          const cx = cu * cos - cv * sin;
+          const cy = cu * sin + cv * cos;
+          const bboxW = bw * Math.abs(cos) + bh * Math.abs(sin);
+          const bboxH = bw * Math.abs(sin) + bh * Math.abs(cos);
+          if (cx - bboxW / 2 < -w * 0.03 || cy - bboxH / 2 < -h * 0.03 ||
+              cx + bboxW / 2 > w * 1.03 || cy + bboxH / 2 > h * 1.03) continue;
+          best = {
+            x: (cx - bboxW / 2) / w, y: (cy - bboxH / 2) / h,
+            w: bboxW / w, h: bboxH / h, score,
+            angle: a, cx: cx / w, cy: cy / h, cw: bw / w, ch: bh / h
+          };
+        }
+      }
+    }
+  }
+  return best && best.score >= 0.82 ? best : null;
+}
+
+// Exponential smoothing so the box glides with the card instead of
+// jittering frame to frame; size moves slower than position.
+function smoothTrackBox(prev, next) {
+  if (!prev) return Object.assign({}, next);
+  const a = 0.5, s = 0.38;
+  const out = {
+    x: prev.x + (next.x - prev.x) * a,
+    y: prev.y + (next.y - prev.y) * a,
+    w: prev.w + (next.w - prev.w) * s,
+    h: prev.h + (next.h - prev.h) * s
+  };
+  if (next.angle !== undefined && prev.angle !== undefined) {
+    out.angle = prev.angle + (next.angle - prev.angle) * a;
+    out.cx = prev.cx + (next.cx - prev.cx) * a;
+    out.cy = prev.cy + (next.cy - prev.cy) * a;
+    out.cw = prev.cw + (next.cw - prev.cw) * s;
+    out.ch = prev.ch + (next.ch - prev.ch) * s;
+  } else if (next.angle !== undefined) {
+    out.angle = next.angle; out.cx = next.cx; out.cy = next.cy;
+    out.cw = next.cw; out.ch = next.ch;
+  }
+  return out;
+}
+if (typeof window !== 'undefined') {
+  window.SpellbinderScanner = { detectCardRect, smoothTrackBox };
+}
+
+// The slice of the stream actually visible in the preview element
+// (object-fit: cover crops the rest), in source pixels. Detection
+// runs on this slice and the overlay is positioned in fractions of
+// it, so box, preview and crop always agree.
+function liveVisibleRect(video) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const vr = video.getBoundingClientRect();
+  if (!vr.width || !vr.height) return null;
+  const scale = Math.max(vr.width / vw, vr.height / vh);
+  const w = Math.min(vw, vr.width / scale);
+  const h = Math.min(vh, vr.height / scale);
+  return { sx: (vw - w) / 2, sy: (vh - h) / 2, sw: w, sh: h };
+}
+
+function paintTrackGuide() {
+  if (!live.guideEl) live.guideEl = $('#live-guide');
+  const guide = live.guideEl;
+  if (!guide) return;
+  const box = live.trackLocked ? live.trackBox : null;
+  if (box) {
+    guide.style.left = (box.x * 100).toFixed(2) + '%';
+    guide.style.top = (box.y * 100).toFixed(2) + '%';
+    guide.style.width = (box.w * 100).toFixed(2) + '%';
+    guide.style.height = (box.h * 100).toFixed(2) + '%';
+    guide.style.transform = 'none';
+    guide.classList.add('tracking');
+  } else {
+    guide.style.left = ''; guide.style.top = '';
+    guide.style.width = ''; guide.style.height = '';
+    guide.style.transform = '';
+    guide.classList.remove('tracking');
+  }
+}
+
+function resetTracking() {
+  const wasLocked = live.trackLocked;
+  live.trackBox = null; live.trackHits = 0; live.trackMiss = 0;
+  live.trackLocked = false;
+  if (wasLocked) live.burst = null;
+  paintTrackGuide();
+}
+
+// One detection pass on a 160px-wide copy of the visible frame —
+// a few tens of thousands of pixels, ~6 times a second, so it
+// costs the phone almost nothing next to the fingerprint bursts.
+// Two agreeing detections lock the box on; four misses in a row
+// release it back to the centre guide (brief occlusions and shake
+// ride through on the last known box).
+function detectLiveCard() {
+  if (!live.stream) return;
+  const present = fpPresent;
+  if (present && present.source === 'live') return;
+  if (!live.videoEl) live.videoEl = $('#live-video');
+  const video = live.videoEl;
+  if (!video || !video.videoWidth || video.readyState < 2) return;
+  try {
+    const vis = liveVisibleRect(video);
+    if (!vis) return;
+    const W = 160;
+    const H = Math.max(90, Math.min(240, Math.round(W * vis.sh / vis.sw)));
+    if (!live.detectCanvas) {
+      live.detectCanvas = document.createElement('canvas');
+      live.detectCtx = null;
+    }
+    const c = live.detectCanvas;
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; live.detectCtx = null; }
+    if (!live.detectCtx) live.detectCtx = c.getContext('2d', { willReadFrequently: true });
+    const ctx = live.detectCtx;
+    ctx.drawImage(video, vis.sx, vis.sy, vis.sw, vis.sh, 0, 0, W, H);
+    const px = ctx.getImageData(0, 0, W, H).data;
+    if (!live.detectGray || live.detectGray.length !== W * H) {
+      live.detectGray = new Float32Array(W * H);
+    }
+    const gray = live.detectGray;
+    for (let i = 0, j = 0; j < gray.length; i += 4, j++) {
+      gray[j] = (px[i] * 19595 + px[i + 1] * 38470 + px[i + 2] * 7471) >> 16;
+    }
+    const det = detectCardRect(gray, W, H);
+    if (det) {
+      const prev = live.trackBox;
+      const near = prev &&
+        Math.abs((det.x + det.w / 2) - (prev.x + prev.w / 2)) < 0.18 &&
+        Math.abs((det.y + det.h / 2) - (prev.y + prev.h / 2)) < 0.18;
+      live.trackBox = near ? smoothTrackBox(prev, det) : det;
+      live.trackHits = near ? live.trackHits + 1 : 1;
+      live.trackMiss = 0;
+      if (!live.trackLocked && live.trackHits >= 2) {
+        live.trackLocked = true;
+        live.burst = null; // crop source changed — start a clean burst
+      }
+    } else {
+      live.trackMiss++;
+      if (live.trackMiss >= 4 && (live.trackLocked || live.trackBox)) {
+        resetTracking();
+        return;
+      }
+    }
+    paintTrackGuide();
+  } catch (e) { /* detection must never break the scanner */ }
+}
+
+// Fingerprint crop for this sample: the tracked card box when
+// locked (warped to a fixed size), else the measured centre guide
+// exactly as before v32.
+function liveSampleCrop(video, guide) {
+  if (live.trackLocked && live.trackBox) {
+    const vis = liveVisibleRect(video);
+    if (vis) {
+      const b = live.trackBox;
+      const insetX = b.w * 0.004, insetY = b.h * 0.004;
+      const crop = {
+        sx: vis.sx + (b.x + insetX) * vis.sw,
+        sy: vis.sy + (b.y + insetY) * vis.sh,
+        sw: (b.w - insetX * 2) * vis.sw,
+        sh: (b.h - insetY * 2) * vis.sh,
+        outW: FP_TRACK_W, outH: FP_TRACK_H, tracked: true
+      };
+      if (b.angle !== undefined && Math.abs(b.angle) > 0.02) {
+        // Deskew: rotate the frame back by the card's tilt so the
+        // art window lands where the fingerprint expects it.
+        crop.deskew = {
+          angle: b.angle,
+          cx: vis.sx + b.cx * vis.sw,
+          cy: vis.sy + b.cy * vis.sh,
+          cardW: b.cw * vis.sw * 0.992
+        };
+      }
+      return crop;
+    }
+  }
+  const crop = liveGuideCrop(video, guide);
+  if (!crop) return null;
+  crop.outW = Math.round(crop.sw);
+  crop.outH = Math.round(crop.sh);
+  crop.tracked = false;
+  return crop;
 }
 
 // The sampled crop is MEASURED, not assumed (ported from the Muse
@@ -3913,8 +4335,10 @@ async function startLive() {
   // the preview height — the Muse app's layout), and the sampler
   // measures its real on-screen rect on every sample, so there is
   // no guide geometry left to paint or keep in sync here.
-  liveSetStatus('Point at one card — hold it in the frame…');
+  resetTracking();
+  liveSetStatus('Hold one card up — the box will find it…');
   live.timer = setInterval(sampleLiveFrame, FP_SAMPLE_MS);
+  live.detectTimer = setInterval(detectLiveCard, FP_DETECT_MS);
 }
 
 function stopLive() {
@@ -3930,6 +4354,8 @@ function stopLive() {
   // in toggleLiveTorch.
   const timer = live.timer;
   if (timer) { clearInterval(timer); live.timer = null; }
+  if (live.detectTimer) { clearInterval(live.detectTimer); live.detectTimer = null; }
+  resetTracking();
   const stream = live.stream;
   if (stream) { stream.getTracks().forEach(t => t.stop()); live.stream = null; }
   live.torchOn = false;
@@ -3982,7 +4408,7 @@ function sampleLiveFrame() {
   if (!guide) return;
   live.busy = true;
   try {
-    const crop = liveGuideCrop(video, guide);
+    const crop = liveSampleCrop(video, guide);
     if (!crop) { live.busy = false; return; }
     if (!live.canvas) { live.canvas = document.createElement('canvas'); live.ctx = null; }
     const c = live.canvas;
@@ -3992,13 +4418,27 @@ function sampleLiveFrame() {
     // liveGuideCrop and nothing between here and the draw mutates
     // it, so the locals hold exactly what the repeated reads returned.
     const cropSw = crop.sw, cropSh = crop.sh;
-    const W = Math.round(cropSw), H = Math.round(cropSh);
+    // Tracked crops warp to a fixed size so burst frames align
+    // under hand shake; the centre-guide fallback keeps its native
+    // crop size exactly as before v32.
+    const W = crop.outW, H = crop.outH;
     if (c.width !== W || c.height !== H) { c.width = W; c.height = H; live.burst = null; }
     // Reuse the cached context: getContext() returns the same object
     // every call, so fetching it per frame is pure overhead.
     if (!live.ctx) live.ctx = c.getContext('2d', { willReadFrequently: true });
     const ctx = live.ctx;
-    ctx.drawImage(video, crop.sx, crop.sy, cropSw, cropSh, 0, 0, W, H);
+    if (crop.deskew) {
+      const d = crop.deskew;
+      const scale = W / d.cardW;
+      ctx.save();
+      ctx.translate(W / 2, H / 2);
+      ctx.rotate(-d.angle);
+      ctx.scale(scale, scale);
+      ctx.drawImage(video, -d.cx, -d.cy);
+      ctx.restore();
+    } else {
+      ctx.drawImage(video, crop.sx, crop.sy, cropSw, cropSh, 0, 0, W, H);
+    }
     const img = ctx.getImageData(0, 0, W, H);
     // The frame's pixel array is read once here and reused for the
     // burst-buffer sizing below and the accumulation loop: the old
@@ -4012,7 +4452,7 @@ function sampleLiveFrame() {
     // Temporal denoise: accumulate FP_BURST consecutive crops and
     // hash their pixel average — sensor grain is per-frame noise, so
     // it cancels while the held-still card does not.
-    if (!live.burst || live.burst.w !== W || live.burst.h !== H) {
+    if (!live.burst || live.burst.w !== W || live.burst.h !== H || live.burst.tracked !== crop.tracked) {
       // Reuse the accumulation buffer across bursts when the frame
       // size is unchanged: it holds W*H*4 floats, so reallocating it
       // every burst is pure overhead. fill(0) restores the exact
@@ -4022,7 +4462,7 @@ function sampleLiveFrame() {
       } else {
         live.burstSum.fill(0);
       }
-      live.burst = { sum: live.burstSum, n: 0, w: W, h: H };
+      live.burst = { sum: live.burstSum, n: 0, w: W, h: H, tracked: crop.tracked };
     }
     // The burst object is held in a local for the rest of the
     // frame: the old code re-read live.burst for the sum, the
@@ -4170,7 +4610,7 @@ function handleLiveSample(res) {
     live.candidates = [];
     live.tieCount = 0; live.tieD = 0;
     paintFpCandidates('live');
-    liveSetStatus('Looking… fill the frame with one card, flat and out of glare.');
+    liveSetStatus('Looking… hold one card up, flat and out of glare — the box will find it.');
     return;
   }
   if (bestId === suppressId) {
