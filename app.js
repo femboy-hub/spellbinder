@@ -6,9 +6,19 @@
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+// Single-pass escape: the old form ran five chained replace passes
+// over the whole string (five scans and four intermediate strings
+// per call), and esc is called for every field of every candidate
+// row and presentation the scanner paints, per burst rebuild. One
+// regex pass with a per-match lookup produces the identical output:
+// each original character maps independently to the same entity —
+// the sequential passes never re-processed an inserted entity
+// (the & pass ran first, and no later pass matches characters an
+// entity contains), and a single pass over the original string
+// likewise never sees its own replacements.
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (s) => String(s == null ? '' : s)
-  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  .replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
 /* Price display market (v21 — Jakson's Nov 10 idea, ported from the Card
    Binders app): profiles.price_market picks which market's money prices
    are shown in. Stored prices stay USD; EUR/JPY display converts at the
@@ -3269,8 +3279,15 @@ function fpStrengthWord(d) {
   return 'Weak';
 }
 function fpTieLine(source, d) {
-  const n = source === 'live' ? live.tieCount : photoTieCount;
-  const td = source === 'live' ? live.tieD : photoTieD;
+  // The source test is evaluated once here and reused for both
+  // tie values: the old code ran source === 'live' in both
+  // ternaries on every call (once per renderFpPresent render).
+  // source is a plain string argument nothing mutates during
+  // this synchronous call, so the local holds exactly the
+  // result each ternary re-derived.
+  const isLive = source === 'live';
+  const n = isLive ? live.tieCount : photoTieCount;
+  const td = isLive ? live.tieD : photoTieD;
   if (!n || n < 2 || td !== d) return '';
   return n + ' printings tie at distance ' + td + ' — pick the one that matches';
 }
@@ -3296,17 +3313,33 @@ function fpTieLine(source, d) {
 const fpCardCache = {};   // scryfall id -> card object | 'err'
 const fpCheckOpen = { live: false, photo: false };
 async function fpFetchCard(id) {
-  if (fpCardCache[id]) return fpCardCache[id] === 'err' ? null : fpCardCache[id];
+  // The cached value is read once per check and reused: the old
+  // code re-read fpCardCache[id] for the 'err' test and again for
+  // the returned value on both the hit path and the post-fetch
+  // path. Both segments are synchronous with no await between the
+  // reads (the post-fetch read follows the cache assignment in the
+  // same synchronous segment), so each local holds exactly what
+  // each repeated read returned.
+  const hit = fpCardCache[id];
+  if (hit) return hit === 'err' ? null : hit;
   try {
     const r = await fetch('https://api.scryfall.com/cards/' + encodeURIComponent(id),
       { headers: { 'Accept': 'application/json' } });
     if (!r.ok) throw new Error('Scryfall ' + r.status);
     fpCardCache[id] = await r.json();
   } catch (e) { fpCardCache[id] = 'err'; }
-  return fpCardCache[id] === 'err' ? null : fpCardCache[id];
+  const cached = fpCardCache[id];
+  return cached === 'err' ? null : cached;
 }
 function fpCachedCard(id) {
-  return fpCardCache[id] && fpCardCache[id] !== 'err' ? fpCardCache[id] : null;
+  // The cached value is read once and reused: the old code read
+  // fpCardCache[id] up to three times per call (truthiness test,
+  // 'err' test, returned value), and this runs once per candidate
+  // on every paintFpCandidates paint. The function is synchronous
+  // with no await, so the local holds exactly what each repeated
+  // read returned.
+  const cached = fpCardCache[id];
+  return cached && cached !== 'err' ? cached : null;
 }
 function fpRarityWord(card) {
   const r = card && card.rarity;
@@ -3325,6 +3358,15 @@ const live = {
   stream: null, timer: null,
   busy: false,
   canvas: null, ctx: null,           // cached 2d context for canvas (reused per frame)
+  videoEl: null, guideEl: null,      // cached #live-video / #live-guide elements (static in index.html, reused per frame)
+  statusEl: null,                    // cached #live-status element (static in index.html, reused per status update)
+  candidatesEl: null,                // cached #live-candidates element (static in index.html, reused per paint)
+  presentEl: null,                   // cached #live-present element (static in index.html, reused per presentation)
+  torchEl: null,                     // cached #live-torch element (static in index.html, reused per start/stop/toggle)
+  stageEl: null, stopEl: null,       // cached #live-stage / #live-stop elements (static in index.html, reused per start/stop)
+  toggleEl: null,                    // cached #live-toggle element (static in index.html, reused per start/stop)
+  panelEl: null,                     // cached #live-panel element (static in index.html, reused per start)
+  lookupPageEl: null,                // cached #page-lookup element (static in index.html, reused per startLive navigation check)
   burst: null,                        // { sum: Float32Array, n, w }
   burstSum: null, avgBuf: null,       // reusable per-burst pixel buffers (same length check before reuse)
   recent: [],                         // last ≤5 samples' best printing ids
@@ -3336,21 +3378,56 @@ const live = {
 };
 
 let photoCandidates = [];             // photo path's latest top matches
+let photoCandidatesEl = null;         // cached #photo-candidates element (static in index.html, reused per paint)
+let photoStatusEl = null;             // cached #photo-status element (static in index.html, reused per status update)
+let photoPresentEl = null;            // cached #photo-present element (static in index.html, reused per presentation)
+let photoCanvas = null, photoCtx = null; // reused canvas + 2d context for the photo path (see onPhotoFile)
+let photoPreviewEl = null;            // cached #photo-preview element (static in index.html, reused per photo)
 let photoTieCount = 0, photoTieD = 0; // printings tied at the best distance (whole pack)
+const fpCandidatesSig = { live: null, photo: null }; // signature of each source's last candidate paint (see paintFpCandidates)
 // The one presentation on screen (from either source), or null:
 // { source: 'live' | 'photo', i, d, filed }
 let fpPresent = null;
 
 function liveSetStatus(msg) {
-  const el = $('#live-status');
-  if (el) el.textContent = msg || '';
+  // Reuse the cached element: #live-status is static in index.html
+  // and never recreated, so re-querying the DOM on every call —
+  // including once per completed burst from handleLiveSample and
+  // once per download chunk while the pack loads — is pure
+  // overhead. A null result is not cached, so a missing element is
+  // retried on the next call exactly as the per-call query behaved.
+  // The write itself is also skipped when the text is unchanged:
+  // this function is the element's only writer, and during a scan
+  // the same status ('Seeing … — hold steady…', 'Looking…', …)
+  // repeats burst after burst, so most writes were setting the
+  // text to the value it already had — a DOM mutation (and the
+  // style/layout work it can trigger) that changes nothing.
+  if (!live.statusEl) live.statusEl = $('#live-status');
+  const el = live.statusEl;
+  if (!el) return;
+  const text = msg || '';
+  if (el.textContent !== text) el.textContent = text;
 }
 
 function photoSetStatus(msg) {
-  const el = $('#photo-status');
+  // Reuse the cached element: #photo-status is static in index.html
+  // and never recreated, so re-querying the DOM on every call is
+  // pure overhead. A null result is not cached, so a missing element
+  // is retried on the next call exactly as the per-call query behaved.
+  // This mirrors the #live-status cache in liveSetStatus above.
+  // The writes are also skipped when they would not change anything:
+  // this function is the element's only writer, so when the same
+  // status is set twice in a row the hidden flag and text already
+  // hold exactly these values, and re-assigning them is a DOM
+  // mutation that changes nothing. This mirrors the unchanged-write
+  // guard in liveSetStatus.
+  if (!photoStatusEl) photoStatusEl = $('#photo-status');
+  const el = photoStatusEl;
   if (!el) return;
-  el.hidden = !msg;
-  el.textContent = msg || '';
+  const text = msg || '';
+  const hidden = !text;
+  if (el.hidden !== hidden) el.hidden = hidden;
+  if (el.textContent !== text) el.textContent = text;
 }
 
 function fpImageUri(id) {
@@ -3362,9 +3439,18 @@ function fpImageUri(id) {
 async function fetchPackFile(url, onProgress) {
   const res = await fetch(url);
   if (!res.ok) throw new Error('Could not download the card library (' + res.status + ').');
-  if (!res.body || !res.body.getReader) return res.arrayBuffer();
+  // The response body is read once here and reused for the
+  // presence test, the getReader test, and the reader lookup:
+  // the old code re-read res.body at all three sites on every
+  // pack file fetched with streaming support. Nothing between
+  // the read and the lookup reassigns it (res is the fetch
+  // result held in a local), so the local holds exactly the
+  // body each repeated read returned, and getReader keeps the
+  // same receiver.
+  const body = res.body;
+  if (!body || !body.getReader) return res.arrayBuffer();
   const total = Number(res.headers.get('content-length')) || 0;
-  const reader = res.body.getReader();
+  const reader = body.getReader();
   const chunks = [];
   let got = 0;
   for (;;) {
@@ -3381,9 +3467,20 @@ async function fetchPackFile(url, onProgress) {
 }
 
 async function loadFingerprintPack() {
-  if (live.pack) return live.pack;
-  if (live.packPromise) return live.packPromise;
-  live.packPromise = (async () => {
+  // The loaded pack and any in-flight load are each read once here
+  // and reused: the old code re-read live.pack for its return and
+  // live.packPromise for its return (and again for the await below
+  // on a fresh load) on every scan/photo start. Both segments are
+  // synchronous with nothing between a read and its use reassigning
+  // the field, so the locals hold exactly what each repeated read
+  // returned. The fresh promise is still stored on live.packPromise
+  // only after the load IIFE has started, exactly as the old
+  // assignment timed it.
+  const pack = live.pack;
+  if (pack) return pack;
+  const pending = live.packPromise;
+  if (pending) return pending;
+  const promise = (async () => {
     liveSetStatus('Preparing card library… one-time ~15 MB download.');
     const binBuf = await fetchPackFile('fingerprint-pack.bin', (f) => {
       liveSetStatus('Preparing card library… ' + Math.round(f * 18) + '% (one-time ~15 MB download)');
@@ -3411,7 +3508,8 @@ async function loadFingerprintPack() {
     live.pack = { view, words, count, meta };
     return live.pack;
   })();
-  try { return await live.packPromise; }
+  live.packPromise = promise;
+  try { return await promise; }
   catch (e) { live.packPromise = null; throw e; }
 }
 
@@ -3435,33 +3533,50 @@ function fpPopcount(x) {
 // validation — no index structure needed.
 function fpSearch(hi, lo, k) {
   const { words, count } = live.pack;
-  const top = [];
+  // The top-k list is kept as two parallel plain arrays (entry
+  // index, distance) while scanning, and the { i, d } objects the
+  // callers read are materialised only once, at return. The scan's
+  // insertion loop previously compared and shifted object properties
+  // (top[pos - 1].d) and allocated a fresh { i, d } object for every
+  // qualifying entry; plain number arrays make those comparisons and
+  // shifts cheaper and leave only the k returned objects to allocate.
+  const topI = [], topD = [];
   let bestD = Infinity, tieCount = 0;
-  // The worst distance currently in `top`, cached in a plain local:
-  // the qualifying check below runs once per pack entry, and reading
-  // it as top[top.length - 1].d each time is a length lookup, an
-  // index, and a property load the scan does not need to repeat.
-  // `top` only changes at the insertion below, which refreshes it.
+  // The worst distance currently in the top-k, cached in a plain
+  // local: the qualifying check below runs once per pack entry, and
+  // reading it as topD[topD.length - 1] each time is a length lookup
+  // and an index the scan does not need to repeat. The top-k only
+  // changes at the insertion below, which refreshes it.
   let worstD = Infinity;
   // Hash words were precomputed into a flat Uint32Array at pack
   // load (hi at 2i, lo at 2i+1 — the same big-endian values the
-  // DataView reads returned), so the scan index just advances by 2.
-  for (let i = 0, w = 0; i < count; i++, w += 2) {
+  // DataView reads returned). The scan iterates that word index
+  // directly as its only loop variable and derives the entry index
+  // (w >> 1) only inside the qualifying branch below, which a given
+  // entry reaches rarely — the old form advanced two counters
+  // (i and w) and compared against count on every one of the
+  // 120,045 iterations to maintain an index most entries never use.
+  const wordEnd = count * 2;
+  for (let w = 0; w < wordEnd; w += 2) {
     const d = fpPopcount((words[w] ^ hi) >>> 0) +
               fpPopcount((words[w + 1] ^ lo) >>> 0);
     if (d < bestD) { bestD = d; tieCount = 1; }
     else if (d === bestD) tieCount++;
-    // Keep `top` sorted by inserting each qualifying entry at its
-    // place (after any equal distances, matching the stable sort
-    // this replaces) instead of push + full sort + pop per entry.
-    if (top.length < k || d < worstD) {
-      let pos = top.length;
-      while (pos > 0 && top[pos - 1].d > d) pos--;
-      top.splice(pos, 0, { i, d });
-      if (top.length > k) top.pop();
-      worstD = top[top.length - 1].d;
+    // Keep the top-k sorted by inserting each qualifying entry at
+    // its place (after any equal distances, matching the stable
+    // sort this replaced) instead of push + full sort + pop.
+    if (topI.length < k || d < worstD) {
+      const i = w >> 1;
+      let pos = topI.length;
+      while (pos > 0 && topD[pos - 1] > d) pos--;
+      topI.splice(pos, 0, i);
+      topD.splice(pos, 0, d);
+      if (topI.length > k) { topI.pop(); topD.pop(); }
+      worstD = topD[topD.length - 1];
     }
   }
+  const top = [];
+  for (let s = 0; s < topI.length; s++) top.push({ i: topI[s], d: topD[s] });
   return { top, tieCount };
 }
 
@@ -3481,14 +3596,21 @@ function liveGuideCrop(video, guide) {
   if (!vw || !vh) return null;
   const vr = video.getBoundingClientRect();
   const gr = guide.getBoundingClientRect();
-  if (!vr.width || !vr.height || !gr.width || !gr.height) return null;
-  const scale = Math.max(vr.width / vw, vr.height / vh);
-  const offX = (vr.width - vw * scale) / 2;
-  const offY = (vr.height - vh * scale) / 2;
+  // Read each rect size once and reuse it below: the old code read
+  // vr.width / vr.height three times each and gr.width / gr.height
+  // twice each, on every 300 ms sample. Both rects are snapshots
+  // returned by getBoundingClientRect for this synchronous call and
+  // nothing here mutates them, so the locals hold exactly what each
+  // repeated read returned.
+  const vrW = vr.width, vrH = vr.height, grW = gr.width, grH = gr.height;
+  if (!vrW || !vrH || !grW || !grH) return null;
+  const scale = Math.max(vrW / vw, vrH / vh);
+  const offX = (vrW - vw * scale) / 2;
+  const offY = (vrH - vh * scale) / 2;
   const sx = Math.max(0, Math.min(vw - 1, (gr.left - vr.left - offX) / scale));
   const sy = Math.max(0, Math.min(vh - 1, (gr.top - vr.top - offY) / scale));
-  const sw = Math.max(2, Math.min(vw - sx, gr.width / scale));
-  const sh = Math.max(2, Math.min(vh - sy, gr.height / scale));
+  const sw = Math.max(2, Math.min(vw - sx, grW / scale));
+  const sh = Math.max(2, Math.min(vh - sy, grH / scale));
   return { sx, sy, sw, sh };
 }
 
@@ -3509,9 +3631,19 @@ function applyContinuousCameraModes(stream) {
     if (!track) return;
     const caps = scannerTrackCaps(track);
     const advanced = [];
-    if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) advanced.push({ focusMode: 'continuous' });
-    if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('continuous')) advanced.push({ exposureMode: 'continuous' });
-    if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes('continuous')) advanced.push({ whiteBalanceMode: 'continuous' });
+    // Each capability mode list is read once here and reused for
+    // its array test and includes test: the old code re-read
+    // caps.focusMode / caps.exposureMode / caps.whiteBalanceMode
+    // for the includes call on every camera open. caps is the
+    // plain snapshot scannerTrackCaps returned for this call and
+    // nothing here mutates it, so the locals hold exactly what
+    // each repeated read returned.
+    const focusModes = caps.focusMode;
+    const exposureModes = caps.exposureMode;
+    const whiteBalanceModes = caps.whiteBalanceMode;
+    if (Array.isArray(focusModes) && focusModes.includes('continuous')) advanced.push({ focusMode: 'continuous' });
+    if (Array.isArray(exposureModes) && exposureModes.includes('continuous')) advanced.push({ exposureMode: 'continuous' });
+    if (Array.isArray(whiteBalanceModes) && whiteBalanceModes.includes('continuous')) advanced.push({ whiteBalanceMode: 'continuous' });
     if (!advanced.length) return;
     const p = track.applyConstraints({ advanced });
     if (p && p.catch) p.catch(() => { /* a refused mode keeps the plain stream */ });
@@ -3524,8 +3656,15 @@ function applyContinuousCameraModes(stream) {
 // tof/tele lenses are excluded, or one actually labelled main/back.
 async function pickMainRearCameraId() {
   try {
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return null;
-    const devices = await navigator.mediaDevices.enumerateDevices();
+    // navigator.mediaDevices is read once here and reused for the
+    // presence test, the enumerateDevices type test, and the call
+    // itself: the old code re-read it at all three sites on every
+    // camera open. The local is the identical object, so the
+    // enumerateDevices call keeps the same receiver, and nothing
+    // between the read and the call reassigns it.
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') return null;
+    const devices = await mediaDevices.enumerateDevices();
     const inputs = devices.filter((d) => d.kind === 'videoinput');
     if (!inputs.length) return null;
     if (inputs.length === 1) return inputs[0].deviceId || null;
@@ -3546,9 +3685,19 @@ async function openScannerCamera() {
   // the guide-sized fingerprint crop.)
   const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
   const deviceId = await pickMainRearCameraId();
+  // navigator.mediaDevices is read once here (after the pick, so
+  // the pick still runs first exactly as before) and reused for
+  // every getUserMedia attempt below: the old code re-read it on
+  // each fallback — twice when the picked lens refused, three
+  // times when facingMode refused too. The local is the identical
+  // object each read returned, so every call keeps the same
+  // receiver, and nothing between the read and the attempts
+  // reassigns it. This mirrors the media-devices read-once in
+  // pickMainRearCameraId and startLive.
+  const mediaDevices = navigator.mediaDevices;
   if (deviceId) {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await mediaDevices.getUserMedia({
         video: Object.assign({ deviceId: { exact: deviceId } }, size), audio: false
       });
       applyContinuousCameraModes(stream);
@@ -3556,13 +3705,13 @@ async function openScannerCamera() {
     } catch (e) { /* the picked lens refused — fall through to facingMode */ }
   }
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
+    const stream = await mediaDevices.getUserMedia({
       video: Object.assign({ facingMode: 'environment' }, size), audio: false
     });
     applyContinuousCameraModes(stream);
     return stream;
   } catch (e) {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    const stream = await mediaDevices.getUserMedia({ video: true, audio: false });
     applyContinuousCameraModes(stream);
     return stream;
   }
@@ -3581,46 +3730,116 @@ function focusCameraAtPoint(stream, x, y) {
     const constraint = {
       pointsOfInterest: [{ x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) }]
     };
-    if (Array.isArray(caps.focusMode) && caps.focusMode.includes('single-shot')) constraint.focusMode = 'single-shot';
+    // The focus mode list is read once here and reused for its
+    // array test and includes test: the old code re-read
+    // caps.focusMode for the includes call on every tap-to-focus.
+    // caps is the plain snapshot scannerTrackCaps returned for
+    // this call and nothing here mutates it, so the local holds
+    // exactly what each repeated read returned. This mirrors the
+    // capability-list read-once in applyContinuousCameraModes.
+    const focusModes = caps.focusMode;
+    if (Array.isArray(focusModes) && focusModes.includes('single-shot')) constraint.focusMode = 'single-shot';
     const p = track.applyConstraints({ advanced: [constraint] });
     if (p && p.catch) p.catch(() => { /* refusing a focus point is not an error */ });
   } catch (e) { /* progressive enhancement only */ }
 }
 
+// Reuse the cached element: #live-torch is static in index.html
+// and never recreated, so re-querying the DOM in startLive,
+// stopLive and toggleLiveTorch — every scan start, stop and torch
+// tap — is pure overhead. A null result is not cached, so a
+// missing element is retried on the next call exactly as the
+// per-call queries behaved. This mirrors the #live-video /
+// #live-status caches above.
+function liveTorchEl() {
+  if (!live.torchEl) live.torchEl = $('#live-torch');
+  return live.torchEl;
+}
+
 async function toggleLiveTorch() {
-  const track = live.stream && live.stream.getVideoTracks()[0];
+  // The live stream is read once here and reused for the presence
+  // test and the track lookup: the old code re-read live.stream
+  // for the getVideoTracks call on every torch tap with a stream
+  // running. This segment is synchronous and nothing between the
+  // read and the lookup reassigns live.stream (its writes live in
+  // startLive/stopLive), so the local holds exactly the stream
+  // each repeated read returned, and getVideoTracks keeps the
+  // same receiver.
+  const stream = live.stream;
+  const track = stream && stream.getVideoTracks()[0];
   if (!track) return;
   const next = !live.torchOn;
   try {
     await track.applyConstraints({ advanced: [{ torch: next }] });
     live.torchOn = next;
-    const btn = $('#live-torch');
+    const btn = liveTorchEl();
     if (btn) btn.textContent = next ? '🔦 Light on' : '🔦 Light';
   } catch (e) { /* a refused torch leaves the toggle where it was */ }
 }
 
 async function startLive() {
-  $('#live-panel').hidden = false;
-  $('#live-toggle').disabled = true;
+  // Reuse the cached element: #live-panel is static in index.html
+  // and never recreated, so re-querying the DOM on every scan start
+  // is pure overhead. A null result is not cached, so a missing
+  // element is retried on the next start exactly as the per-start
+  // query behaved — and dereferencing a null panel here throws in
+  // the same place the old query's result did. This mirrors the
+  // #live-stage / #live-stop / #live-toggle caches in this function.
+  if (!live.panelEl) live.panelEl = $('#live-panel');
+  live.panelEl.hidden = false;
+  // The toggle element is fetched once and reused for every
+  // branch below, and cached on the live session for stopLive:
+  // #live-toggle is static in index.html and querySelector
+  // returns the identical object on every call, so the second
+  // query on each early-return path (seven query sites in this
+  // function, at most two executed per start) and stopLive's
+  // own query per stop are pure overhead. Its disabled property
+  // is written live on that same object, exactly as before. A
+  // null result is not cached, so a missing element is retried
+  // on the next start/stop exactly as the per-call queries
+  // behaved.
+  if (!live.toggleEl) live.toggleEl = $('#live-toggle');
+  const liveToggle = live.toggleEl;
+  liveToggle.disabled = true;
   dismissFpPresent('photo');
   fpCheckOpen.live = false; // v29: a fresh scan closes the fine-print check
   if (!window.Fingerprint) {
     liveSetStatus('The fingerprint reader did not load — reload the page, or use Photo below.');
-    $('#live-toggle').disabled = false;
+    liveToggle.disabled = false;
     return;
   }
   try {
     await loadFingerprintPack();
   } catch (e) {
     liveSetStatus(e.message || String(e));
-    $('#live-toggle').disabled = false;
+    liveToggle.disabled = false;
     return;
   }
   // The member may have tapped away while the library downloaded.
-  if ($('#page-lookup').hidden) { $('#live-toggle').disabled = false; return; }
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+  // Reuse the cached element for both navigation checks below:
+  // #page-lookup is static in index.html and never recreated, so
+  // querySelector returned the identical object on every call.
+  // Caching the reference does NOT freeze the check — hidden is
+  // still read live off that same object at each check (showPage
+  // mutates exactly that object's hidden flag), so a tap-away
+  // during either await is observed exactly as before; only the
+  // second DOM query is gone. A null result is not cached, so a
+  // missing element is retried — and dereferenced, throwing at
+  // the identical point — exactly as the per-check queries behaved.
+  if (!live.lookupPageEl) live.lookupPageEl = $('#page-lookup');
+  if (live.lookupPageEl.hidden) { liveToggle.disabled = false; return; }
+  // navigator.mediaDevices is read once here and reused for the
+  // presence test and the getUserMedia test: the old code re-read
+  // it for the second test on every scan start where it was
+  // present. The local is the identical object each read
+  // returned, and nothing between the read and the tests
+  // reassigns it, so both tests evaluate identically (including
+  // the short-circuit when it is missing). This mirrors the
+  // media-devices read-once in pickMainRearCameraId.
+  const mediaDevices = navigator.mediaDevices;
+  if (!mediaDevices || !mediaDevices.getUserMedia) {
     liveSetStatus('This browser cannot open the camera here — Photo below still works.');
-    $('#live-toggle').disabled = false;
+    liveToggle.disabled = false;
     return;
   }
   let stream;
@@ -3628,13 +3847,14 @@ async function startLive() {
     stream = await openScannerCamera();
   } catch (e) {
     liveSetStatus('Camera unavailable — check the camera permission for this site, or use Photo below.');
-    $('#live-toggle').disabled = false;
+    liveToggle.disabled = false;
     return;
   }
   // …or while the camera permission was being answered.
-  if ($('#page-lookup').hidden) {
+  if (!live.lookupPageEl) live.lookupPageEl = $('#page-lookup');
+  if (live.lookupPageEl.hidden) {
     stream.getTracks().forEach(t => t.stop());
-    $('#live-toggle').disabled = false;
+    liveToggle.disabled = false;
     return;
   }
   live.stream = stream;
@@ -3645,14 +3865,32 @@ async function startLive() {
   live.candidates = [];
   paintFpCandidates('live');
   live.torchOn = false;
-  const video = $('#live-video');
+  // Reuse the sampler's cached #live-video element: it is static
+  // in index.html and never recreated, so querying it again on
+  // every scan start (here) and stop (stopLive below) is pure
+  // overhead. A null result is not cached, so a missing element
+  // is retried on the next start/stop exactly as the per-call
+  // queries behaved — and dereferencing a null video here throws
+  // in the same place the old query's result did.
+  if (!live.videoEl) live.videoEl = $('#live-video');
+  const video = live.videoEl;
   video.srcObject = stream;
   try { await video.play(); } catch (e) { /* muted + playsinline should satisfy autoplay rules */ }
-  $('#live-stage').hidden = false;
-  $('#live-stop').hidden = false;
+  // Reuse the cached elements: #live-stage and #live-stop are
+  // static in index.html and never recreated, so re-querying the
+  // DOM on every scan start (here) and stop (stopLive below) is
+  // pure overhead. A null result is not cached, so a missing
+  // element is retried on the next start/stop exactly as the
+  // per-call queries behaved — and dereferencing a null stage
+  // here throws in the same place the old query's result did.
+  // This mirrors the #live-torch cache above.
+  if (!live.stageEl) live.stageEl = $('#live-stage');
+  live.stageEl.hidden = false;
+  if (!live.stopEl) live.stopEl = $('#live-stop');
+  live.stopEl.hidden = false;
   // Torch toggle only when the running track reports the capability.
   const track = stream.getVideoTracks()[0];
-  const torchBtn = $('#live-torch');
+  const torchBtn = liveTorchEl();
   if (torchBtn) {
     torchBtn.hidden = !(track && scannerTrackCaps(track).torch === true);
     torchBtn.textContent = '🔦 Light';
@@ -3666,26 +3904,67 @@ async function startLive() {
 }
 
 function stopLive() {
-  if (live.timer) { clearInterval(live.timer); live.timer = null; }
-  if (live.stream) { live.stream.getTracks().forEach(t => t.stop()); live.stream = null; }
+  // The timer and stream are each read once here and reused for
+  // their presence test and the clear/stop call: the old code
+  // re-read live.timer for clearInterval and live.stream for
+  // getTracks on every stop with either running. Both segments
+  // are synchronous and nothing between a read and its use
+  // reassigns the field (their writes live in startLive and in
+  // the nulling below, after each use), so the locals hold
+  // exactly what each repeated read returned, and getTracks
+  // keeps the same receiver. This mirrors the stream read-once
+  // in toggleLiveTorch.
+  const timer = live.timer;
+  if (timer) { clearInterval(timer); live.timer = null; }
+  const stream = live.stream;
+  if (stream) { stream.getTracks().forEach(t => t.stop()); live.stream = null; }
   live.torchOn = false;
   live.burst = null;
-  const video = $('#live-video');
+  if (!live.videoEl) live.videoEl = $('#live-video');
+  const video = live.videoEl;
   if (video) video.srcObject = null;
-  const stage = $('#live-stage'); if (stage) stage.hidden = true;
-  const stop = $('#live-stop'); if (stop) stop.hidden = true;
-  const torch = $('#live-torch'); if (torch) torch.hidden = true;
-  const tog = $('#live-toggle'); if (tog) tog.disabled = false;
-  if (fpPresent && fpPresent.source === 'live') dismissFpPresent('live');
+  if (!live.stageEl) live.stageEl = $('#live-stage');
+  const stage = live.stageEl; if (stage) stage.hidden = true;
+  if (!live.stopEl) live.stopEl = $('#live-stop');
+  const stop = live.stopEl; if (stop) stop.hidden = true;
+  const torch = liveTorchEl(); if (torch) torch.hidden = true;
+  if (!live.toggleEl) live.toggleEl = $('#live-toggle');
+  const tog = live.toggleEl; if (tog) tog.disabled = false;
+  // The presentation record is read once here and reused for its
+  // source test: the old code re-read the fpPresent global for
+  // the source on every stop with a presentation up. Nothing
+  // between the read and the test reassigns fpPresent (its
+  // reassignments live in presentFpMatch and dismissFpPresent),
+  // so the local holds exactly the record each repeated read
+  // returned. This mirrors the presentation-record local in
+  // sampleLiveFrame.
+  const present = fpPresent;
+  if (present && present.source === 'live') dismissFpPresent('live');
   liveSetStatus('');
 }
 
 function sampleLiveFrame() {
   if (live.busy || !live.pack || !live.stream) return;
-  if (fpPresent && fpPresent.source === 'live') return; // a presentation is up — the sampler idles
-  const video = $('#live-video');
+  // The presentation record is read once here and reused for its
+  // source test: the old code re-read the fpPresent global for
+  // the source on every 300 ms sample with a presentation up.
+  // Nothing between the read and the test reassigns fpPresent
+  // (its reassignments live in presentFpMatch and
+  // dismissFpPresent), so the local holds exactly the record
+  // each repeated read returned. This mirrors the
+  // presentation-record local in dismissFpPresent.
+  const present = fpPresent;
+  if (present && present.source === 'live') return; // a presentation is up — the sampler idles
+  // Reuse the cached elements: #live-video and #live-guide are
+  // static in index.html and never recreated, so re-querying the
+  // DOM for them on every 300 ms sample is pure overhead. A null
+  // result is not cached, so a missing element is retried next frame
+  // exactly as the per-frame query behaved.
+  if (!live.videoEl) live.videoEl = $('#live-video');
+  const video = live.videoEl;
   if (!video.videoWidth || video.readyState < 2) return;
-  const guide = $('#live-guide');
+  if (!live.guideEl) live.guideEl = $('#live-guide');
+  const guide = live.guideEl;
   if (!guide) return;
   live.busy = true;
   try {
@@ -3693,14 +3972,29 @@ function sampleLiveFrame() {
     if (!crop) { live.busy = false; return; }
     if (!live.canvas) { live.canvas = document.createElement('canvas'); live.ctx = null; }
     const c = live.canvas;
-    const W = Math.round(crop.sw), H = Math.round(crop.sh);
+    // The crop's source size is read once here and reused for the
+    // drawImage below: the old code read crop.sw / crop.sh a second
+    // time there, on every frame. crop is a fresh plain object from
+    // liveGuideCrop and nothing between here and the draw mutates
+    // it, so the locals hold exactly what the repeated reads returned.
+    const cropSw = crop.sw, cropSh = crop.sh;
+    const W = Math.round(cropSw), H = Math.round(cropSh);
     if (c.width !== W || c.height !== H) { c.width = W; c.height = H; live.burst = null; }
     // Reuse the cached context: getContext() returns the same object
     // every call, so fetching it per frame is pure overhead.
     if (!live.ctx) live.ctx = c.getContext('2d', { willReadFrequently: true });
     const ctx = live.ctx;
-    ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, W, H);
+    ctx.drawImage(video, crop.sx, crop.sy, cropSw, cropSh, 0, 0, W, H);
     const img = ctx.getImageData(0, 0, W, H);
+    // The frame's pixel array is read once here and reused for the
+    // burst-buffer sizing below and the accumulation loop: the old
+    // code re-read img.data for its length on every burst start
+    // (twice when the sum buffer was (re)allocated) and again for
+    // the pixels. img is the fresh ImageData snapshot from the
+    // getImageData call above and nothing between here and the
+    // accumulation mutates it, so the local holds exactly the
+    // array each repeated read returned.
+    const px = img.data;
     // Temporal denoise: accumulate FP_BURST consecutive crops and
     // hash their pixel average — sensor grain is per-frame noise, so
     // it cancels while the held-still card does not.
@@ -3709,14 +4003,23 @@ function sampleLiveFrame() {
       // size is unchanged: it holds W*H*4 floats, so reallocating it
       // every burst is pure overhead. fill(0) restores the exact
       // all-zero state a fresh Float32Array starts in.
-      if (!live.burstSum || live.burstSum.length !== img.data.length) {
-        live.burstSum = new Float32Array(img.data.length);
+      if (!live.burstSum || live.burstSum.length !== px.length) {
+        live.burstSum = new Float32Array(px.length);
       } else {
         live.burstSum.fill(0);
       }
       live.burst = { sum: live.burstSum, n: 0, w: W, h: H };
     }
-    const sum = live.burst.sum, px = img.data;
+    // The burst object is held in a local for the rest of the
+    // frame: the old code re-read live.burst for the sum, the
+    // frame count (increment and test) and the reciprocal below —
+    // four property accesses in all, on a value nothing changes
+    // during this synchronous frame handling (the only writes are
+    // the creation above and the reset to null after averaging,
+    // both kept on live.burst itself), so the local holds exactly
+    // the object each repeated read returned.
+    const burst = live.burst;
+    const sum = burst.sum;
     // Only the R, G and B bytes are accumulated: the hash pipeline
     // never reads the alpha byte (fillGray in fingerprint.js uses
     // only the first three channels of each pixel), so adding —
@@ -3728,8 +4031,8 @@ function sampleLiveFrame() {
     for (let j = 0; j < px.length; j += 4) {
       sum[j] += px[j]; sum[j + 1] += px[j + 1]; sum[j + 2] += px[j + 2];
     }
-    live.burst.n++;
-    if (live.burst.n < FP_BURST) { live.busy = false; return; }
+    burst.n++;
+    if (burst.n < FP_BURST) { live.busy = false; return; }
     // Same reuse for the averaged-pixel buffer: every R, G and B
     // element is overwritten by the loop below before use (the
     // alpha slots are never written and never read — see the
@@ -3739,10 +4042,22 @@ function sampleLiveFrame() {
       live.avgBuf = new Uint8ClampedArray(sum.length);
     }
     const avg = live.avgBuf;
+    // Multiply by one reciprocal instead of dividing per element:
+    // this loop runs over every byte of the crop once per burst,
+    // and a division is several times the cost of a multiplication.
+    // The result is identical: live.burst.n is always FP_BURST (3)
+    // here — the accumulation above returns until n reaches it and
+    // the burst is reset right after averaging — and every sum is a
+    // whole number ≤ 765, so each average is a whole number of
+    // thirds whose fractional part (0, 1/3 or 2/3) is never near
+    // the .5 rounding boundary of the clamped-byte conversion;
+    // sum * (1/3) lands within a float epsilon of sum / 3 and
+    // converts to the same byte (verified exhaustively, 0..765).
+    const invN = 1 / burst.n;
     for (let j = 0; j < sum.length; j += 4) {
-      avg[j] = sum[j] / live.burst.n;
-      avg[j + 1] = sum[j + 1] / live.burst.n;
-      avg[j + 2] = sum[j + 2] / live.burst.n;
+      avg[j] = sum[j] * invN;
+      avg[j + 1] = sum[j + 1] * invN;
+      avg[j + 2] = sum[j + 2] * invN;
     }
     live.burst = null;
     const h = window.Fingerprint.hashCardImage(avg, W, H);
@@ -3758,18 +4073,85 @@ function sampleLiveFrame() {
 // frame's fluke can no longer present the wrong card.
 function handleLiveSample(res) {
   const meta = live.pack.meta;
-  const best = res.top[0] || null;
-  const bestId = best ? meta[best.i].id : '';
+  // The result's top list is read once here and reused for the
+  // candidate slice below: the old code re-read res.top there on
+  // every matched burst. Nothing between here and that use
+  // mutates res (it comes straight from fpSearch and the
+  // paints/status calls only read state), so the local holds
+  // exactly the array each repeated read returned.
+  const resTop = res.top;
+  const best = resTop[0] || null;
+  // The best entry's meta record is looked up once here and reused
+  // for its name in the status below: the old code indexed
+  // meta[best.i] again for that read on every consensus burst.
+  // bestMeta.id is read under the same `best` guard as before, so
+  // a (production-impossible) missing meta entry throws at the
+  // identical point.
+  // The best entry's index and distance are likewise read once
+  // here and reused below: the old code re-read best.i for the
+  // presentation and best.d for the weak-match guard, the tie
+  // distance and the presentation — five property reads of values
+  // nothing mutates during this synchronous burst handling (the
+  // entry comes straight from fpSearch and the paints/status
+  // calls below only read it), so the locals hold exactly what
+  // each repeated read returned.
+  const bestI = best ? best.i : -1;
+  const bestD = best ? best.d : 0;
+  const bestMeta = best ? meta[bestI] : null;
+  const bestId = best ? bestMeta.id : '';
   // A presented/filed printing is suppressed until it leaves the
   // frame (stops being the best match).
-  if (live.suppressId && bestId !== live.suppressId) live.suppressId = '';
-  live.recent.push(bestId);
-  if (live.recent.length > 5) live.recent.shift();
-  const counts = {};
-  for (const id of live.recent) { if (id) counts[id] = (counts[id] || 0) + 1; }
+  // The suppressed id is read once here and reused for the
+  // suppressed check below: the old code read live.suppressId up
+  // to three times per burst (the truthiness test and comparison
+  // here, then the check after the weak-match guard). Nothing
+  // between the two sites writes it — the consensus scan only
+  // reads the window, and the paints/status calls in the guard
+  // only read state — and the clear below still writes
+  // live.suppressId itself (and mirrors the cleared value into
+  // the local), so the local holds exactly what each repeated
+  // read returned.
+  let suppressId = live.suppressId;
+  if (suppressId && bestId !== suppressId) { live.suppressId = ''; suppressId = ''; }
+  // The consensus window array is held in a local for the push /
+  // trim and the counting scan below: the old code re-read
+  // live.recent on every access — the push, the length check, the
+  // shift, and every iteration of both counting loops (up to 25+
+  // property reads per burst). Nothing between here and the end of
+  // the scan reassigns live.recent (the only reassignment is the
+  // reset after a presentation, below the scan, which still writes
+  // live.recent itself), and push/shift through the local mutate
+  // the identical array object, so the local holds exactly what
+  // each repeated read returned.
+  const recent = live.recent;
+  recent.push(bestId);
+  if (recent.length > 5) recent.shift();
+  // Consensus winner, counted by scanning the window directly
+  // instead of building a throwaway counts object and enumerating
+  // it with for..in on every burst: the window holds at most 5 ids,
+  // so the nested scan is at most 25 string comparisons, and it
+  // finds the same winner — an id reaches the >= 3 threshold at its
+  // first occurrence in the window, which is exactly the insertion
+  // order the counts object's keys were enumerated in, and at most
+  // one id in a 5-window can reach 3 anyway.
   let consensusId = '';
-  for (const id in counts) { if (counts[id] >= 3) { consensusId = id; break; } }
-  if (!best || best.d > FP_WEAK_D) {
+  for (let a = 0; a < recent.length && !consensusId; a++) {
+    const id = recent[a];
+    if (!id) continue;
+    let n = 0;
+    // The count starts at a, not 0: an id's occurrences before its
+    // first occurrence in the window are by definition none, and
+    // this position is only reached for a first occurrence that
+    // has not already won (an earlier occurrence of the same id
+    // with a total >= 3 would have set consensusId and stopped the
+    // outer loop; one with a total < 3 leaves a suffix count that
+    // is <= that total, so it cannot win here either). So counting
+    // the suffix from a yields exactly the total the old full scan
+    // compared against 3, for the only positions that can decide.
+    for (let b = a; b < recent.length; b++) { if (recent[b] === id) n++; }
+    if (n >= 3) consensusId = id;
+  }
+  if (!best || bestD > FP_WEAK_D) {
     live.stableId = ''; live.stableN = 0;
     live.candidates = [];
     live.tieCount = 0; live.tieD = 0;
@@ -3777,7 +4159,7 @@ function handleLiveSample(res) {
     liveSetStatus('Looking… fill the frame with one card, flat and out of glare.');
     return;
   }
-  if (bestId === live.suppressId) {
+  if (bestId === suppressId) {
     live.stableId = ''; live.stableN = 0;
     live.candidates = [];
     live.tieCount = 0; live.tieD = 0;
@@ -3785,16 +4167,23 @@ function handleLiveSample(res) {
     liveSetStatus('Move the card away to scan the next one.');
     return;
   }
-  live.candidates = res.top.slice(0, 5);
-  live.tieCount = res.tieCount; live.tieD = best.d;
+  live.candidates = resTop.slice(0, 5);
+  // The result's tie count is read once here and reused for the
+  // unique-best test below: the old code re-read res.tieCount
+  // there on every matched burst. Nothing between here and that
+  // test mutates res (it comes straight from fpSearch and the
+  // paint below only reads state), so the local holds exactly
+  // what each repeated read returned.
+  const resTieCount = res.tieCount;
+  live.tieCount = resTieCount; live.tieD = bestD;
   paintFpCandidates('live');
-  if (res.tieCount === 1 && consensusId === bestId) {
+  if (resTieCount === 1 && consensusId === bestId) {
     if (live.stableId === bestId) live.stableN++;
     else { live.stableId = bestId; live.stableN = 1; }
-    liveSetStatus('Seeing ' + meta[best.i].name + ' — hold steady…');
+    liveSetStatus('Seeing ' + bestMeta.name + ' — hold steady…');
     if (live.stableN >= 3) {
       live.stableId = ''; live.stableN = 0; live.recent = [];
-      presentFpMatch({ i: best.i, d: best.d }, 'live');
+      presentFpMatch({ i: bestI, d: bestD }, 'live');
     }
   } else {
     live.stableId = ''; live.stableN = 0;
@@ -3805,29 +4194,243 @@ function handleLiveSample(res) {
 /* ----- candidate picks + the in-panel presentation (both sources) ----- */
 
 function paintFpCandidates(source) {
-  const wrap = source === 'live' ? $('#live-candidates') : $('#photo-candidates');
+  // Reuse the cached wrap elements: #live-candidates and
+  // #photo-candidates are static in index.html and never recreated,
+  // so re-querying the DOM on every paint — including once per
+  // completed burst from handleLiveSample — is pure overhead. A
+  // null result is not cached, so a missing element is retried on
+  // the next paint exactly as the per-paint query behaved. This
+  // mirrors the #live-status / #live-video caches above.
+  // The source test is evaluated once here and reused for the
+  // wrap, list and tie-state selections below: the old code ran
+  // source === 'live' four times per paint (once per completed
+  // burst from handleLiveSample, and once per photo). source is
+  // a plain string argument nothing mutates during this
+  // synchronous paint, so the local holds exactly the result
+  // each test re-derived. The remaining source uses below —
+  // fpCheckOpen[source], fpCandidatesSig[source], and the click
+  // handlers' source argument — are key lookups / passes of the
+  // argument itself, not tests, and are untouched.
+  const isLive = source === 'live';
+  let wrap;
+  if (isLive) {
+    if (!live.candidatesEl) live.candidatesEl = $('#live-candidates');
+    wrap = live.candidatesEl;
+  } else {
+    if (!photoCandidatesEl) photoCandidatesEl = $('#photo-candidates');
+    wrap = photoCandidatesEl;
+  }
   if (!wrap) return;
-  const list = source === 'live' ? live.candidates : photoCandidates;
+  const list = isLive ? live.candidates : photoCandidates;
+  // The list's length is read once here and reused for the
+  // empty-list test, the per-entry precompute loop bound, and
+  // the fine-print gate below: the old code re-read list.length
+  // at all three sites — and once per precompute iteration — on
+  // every paint. Nothing in this synchronous paint mutates the
+  // candidate list (the click handlers registered below run
+  // later and only read it), so the local holds exactly what
+  // each repeated read returned.
+  const listLen = list.length;
+  // Empty-list fast path: with no candidates the rest of this
+  // function can only clear the wrap (the row loop, tie line and
+  // fine-print box all require a non-empty list), and handleLiveSample
+  // paints exactly that state on every burst while no card — or a
+  // suppressed card — is in the frame. If the wrap is already empty,
+  // the innerHTML clear below is a DOM mutation that changes
+  // nothing, so skip it. A non-empty wrap still falls through and
+  // is cleared exactly as before.
+  if (!listLen && !wrap.childNodes.length) return;
   const meta = live.pack ? live.pack.meta : [];
+  // Identical-paint fast path: handleLiveSample repaints on every
+  // completed burst, and while the same card is held in the frame
+  // the candidate list is the same entries at the same distances
+  // burst after burst — rebuilding it each time recreates every
+  // row button and its <img> for an identical result. Everything
+  // this paint can output is a function of the entries (i, d), the
+  // source's tie state, whether the fine-print check is open, and
+  // each entry's cached rarity (the only part of a cached
+  // Scryfall record the rows or the open check read — both the
+  // rarity word and the symbol colour derive from it), so a
+  // signature of exactly those inputs identifies the output. If it matches the
+  // last paint for this source and the wrap still holds that
+  // paint, skip the rebuild. The childNodes check keeps an
+  // externally emptied wrap from being skipped, and a missing
+  // meta entry contributes the same empty rarity slot the row
+  // loop skips over.
+  // The source's tie state is read once here and reused below:
+  // the signature needs both values, and the fine-print close
+  // check at the end of the paint needs the count again — the
+  // old code re-read both through fpCandidatesClose(source),
+  // which also re-derived the candidate list this paint already
+  // holds. Nothing in this synchronous paint mutates the tie
+  // state, so the reused values are exactly what that call read.
+  const paintTieN = isLive ? live.tieCount : photoTieCount;
+  const paintTieD = isLive ? live.tieD : photoTieD;
+  // The source's fine-print check-open flag is read once here and
+  // reused for the box branch below: the old code indexed
+  // fpCheckOpen[source] again there on every rebuild paint.
+  // Nothing in this synchronous paint mutates fpCheckOpen (its
+  // only writers here are the box's click handler, which runs
+  // after the paint, and the photo path's reset in onPhotoFile),
+  // so the local holds exactly what each repeated read returned.
+  // The click handler's own write still goes through
+  // fpCheckOpen[source] itself, untouched.
+  const checkOpen = fpCheckOpen[source];
+  let paintSig = paintTieN + ':' + paintTieD +
+    '|' + (checkOpen ? '1' : '0');
+  // The cached card for each entry is looked up once here and
+  // reused by the row build (and the open fine-print check) below
+  // in this same synchronous paint: the old code re-ran
+  // fpCachedCard for every entry two more times in those loops.
+  // Nothing between the lookups mutates fpCardCache (no await in
+  // this function), so the reused values are exactly the ones the
+  // repeated lookups returned.
+  const cachedByEntry = [];
+  // The pack-meta record for each entry is likewise looked up
+  // once here and reused by the per-entry precompute, the row
+  // build, and the open fine-print check below in this same
+  // synchronous paint: the old code re-indexed meta[entry.i] in
+  // each of those loops (four lookups per entry per paint).
+  // Nothing between the lookups mutates the pack meta (no await
+  // in this function), so the reused records are exactly the
+  // ones the repeated lookups returned.
+  const metaByEntry = [];
+  // The entry's distance is likewise stored here and reused by
+  // the row build and the best-entry distance below in this same
+  // synchronous paint: the old code re-read entry.d in the row
+  // build for every entry and again for the best entry (three
+  // reads of the first entry's distance per rebuild paint).
+  // Nothing in this paint mutates the entries, so the stored
+  // values are exactly what each repeated read returned.
+  const distByEntry = [];
+  for (const entry of list) {
+    // The entry's index is read once here and reused for the
+    // signature string below: the old code re-read entry.i there
+    // on every paint (including every identical-paint check, which
+    // runs per completed burst). Entries are plain { i, d } objects
+    // from fpSearch and nothing in this synchronous paint mutates
+    // them, so the local holds exactly what each read returned.
+    const entryI = entry.i;
+    const entryD = entry.d;
+    const mm = meta[entryI];
+    const cc = mm ? fpCachedCard(mm.id) : null;
+    cachedByEntry.push(cc);
+    metaByEntry.push(mm);
+    distByEntry.push(entryD);
+    paintSig += '|' + entryI + ':' + entryD + ':' + (cc ? String(cc.rarity || '') : '');
+  }
+  if (paintSig === fpCandidatesSig[source] && wrap.childNodes.length) return;
+  // The set code's upper-case form and the rarity word for each
+  // entry are computed once here (after the identical-paint early
+  // return, so a skipped paint pays nothing for them) and reused
+  // below: the row build uses both for every entry, and the open
+  // fine-print check uses both again for the same entries, so the
+  // old code built each of them twice per entry on a check-open
+  // paint (a String(...).toUpperCase() build and a fpRarityWord
+  // call — a property read plus a capitalisation slice/concat —
+  // apiece). Both are pure functions of inputs nothing mutates
+  // during this synchronous paint (meta[entry.i].set and the
+  // cached card's rarity; fpRarityWord only reads card.rarity),
+  // so the reused values are exactly what the repeated
+  // computations returned.
+  // (No setUpperByEntry array: since the escaped forms below were
+  // precomputed, nothing reads the raw set-upper values back — the
+  // row build and the check both use escSetByEntry — so storing
+  // them was a dead allocation and push per entry per rebuild
+  // paint. The setUpper local still feeds esc() in the same
+  // iteration, exactly as before.)
+  const rarityByEntry = [];
+  // The escaped forms of the set code, collector number and rarity
+  // word are likewise built once per entry here and reused below:
+  // the row build escapes all three for every entry, and the open
+  // fine-print check escapes the same three again for the same
+  // entries, so the old code ran up to three redundant esc scans
+  // per entry on a check-open paint. esc is a pure function of its
+  // input, and nothing between this point and either use site
+  // mutates the meta or the cached cards during this synchronous
+  // paint, so the reused strings are exactly what the repeated
+  // esc calls returned. (The check list's symbol-colour string is
+  // escaped only there, so it is not precomputed.)
+  // All four per-entry arrays are filled in this ONE pass: the
+  // escaped forms are pure functions of the set/rarity values
+  // computed in the same iteration (and of mm / the cached card,
+  // which nothing mutates during this synchronous paint), so
+  // walking the list a second time — re-reading meta[list[idx].i]
+  // for every entry — to build them was pure repeated work.
+  const escSetByEntry = [];
+  const escCnByEntry = [];
+  const escRarityByEntry = [];
+  for (let entryIdx = 0; entryIdx < listLen; entryIdx++) {
+    const mm = metaByEntry[entryIdx];
+    const cc = cachedByEntry[entryIdx];
+    const setUpper = mm ? String(mm.set).toUpperCase() : '';
+    const rarity = cc ? fpRarityWord(cc) : '';
+    rarityByEntry.push(rarity);
+    escSetByEntry.push(mm ? esc(setUpper) : '');
+    escCnByEntry.push(mm ? esc(mm.cn) : '');
+    escRarityByEntry.push(cc ? esc(rarity) : '');
+  }
   wrap.innerHTML = '';
-  list.forEach((entry) => {
-    const m = meta[entry.i];
+  list.forEach((entry, entryIdx) => {
+    const m = metaByEntry[entryIdx];
     if (!m) return;
-    const cached = fpCachedCard(m.id);
+    const cached = cachedByEntry[entryIdx];
+    // The entry's distance comes from the per-entry array the
+    // signature loop filled above (which read entry.d once for
+    // the signature): the row build previously re-read entry.d
+    // here — a second read per row on every rebuild paint — even
+    // though it only needs the value for the strength word and
+    // the distance text below. The click handler still closes
+    // over the entry itself, untouched.
+    const entryD = distByEntry[entryIdx];
+    // The row's language badge is built once here: the old code
+    // read m.lang up to three times in the template below (the
+    // truthiness test, the 'en' test, and the upper-case build).
+    // m is a pack-meta record nothing mutates during this
+    // synchronous row build, so the local holds exactly what each
+    // repeated read returned, and the badge string is identical.
+    const mLang = m.lang;
+    const langBadge = mLang && mLang !== 'en' ? ' · ' + esc(String(mLang).toUpperCase()) : '';
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'search-hit';
-    b.innerHTML = '<img src="' + esc(fpImageUri(m.id)) + '" alt="" onerror="this.style.display=\'none\'">' +
+    // No esc() around the image URI: fpImageUri's output is the
+    // fixed 'https://cards.scryfall.io/normal/front/' prefix, two
+    // '/' separators, '.jpg', and the pack id — and every id in the
+    // shipped pack is a Scryfall UUID (hex digits and dashes only,
+    // verified over all 120,045 entries), so the string can never
+    // contain a character esc() escapes and esc() always returned
+    // it unchanged. This mirrors the esc(col) drop in the check
+    // list below.
+    b.innerHTML = '<img src="' + fpImageUri(m.id) + '" alt="" onerror="this.style.display=\'none\'">' +
       '<span><span class="hit-name">' + esc(m.name) + '</span>' +
-      '<span class="hit-sub" style="display:block">' + esc(String(m.set).toUpperCase()) + ' · #' + esc(m.cn) +
-      (m.lang && m.lang !== 'en' ? ' · ' + esc(String(m.lang).toUpperCase()) : '') +
-      (cached ? ' · ' + esc(fpRarityWord(cached)) : '') +
-      ' · ' + fpStrengthWord(entry.d) + ' match · distance ' + entry.d + '</span></span>';
+      '<span class="hit-sub" style="display:block">' + escSetByEntry[entryIdx] + ' · #' + escCnByEntry[entryIdx] +
+      langBadge +
+      (cached ? ' · ' + escRarityByEntry[entryIdx] : '') +
+      ' · ' + fpStrengthWord(entryD) + ' match · distance ' + entryD + '</span></span>';
     b.addEventListener('click', () => presentFpMatch(entry, source));
     wrap.appendChild(b);
   });
   const bestEntry = list[0];
-  const tie = bestEntry ? fpTieLine(source, bestEntry.d) : '';
+  // The best entry's distance is taken once here — from the
+  // per-entry array the signature loop filled, so this paint
+  // does not read the entry's distance a third time — and reused
+  // for the tie line and the fine-print gate below (the two
+  // sites the 2026-12-09 read-once local already merged). The
+  // ternary keeps the empty-list case from reading a distance
+  // at all, as before.
+  const bestEntryD = bestEntry ? distByEntry[0] : 0;
+  // The tie line is built from the tie state already read once
+  // above (paintTieN / paintTieD) instead of calling fpTieLine,
+  // which re-read both values through the source ternaries again
+  // for the same paint. This synchronous paint does not mutate
+  // the tie state, so the inlined test below is fpTieLine's body
+  // verbatim over the identical values (fpTieLine itself stays
+  // for renderFpPresent, which has no such locals).
+  const tie = bestEntry
+    ? ((!paintTieN || paintTieN < 2 || paintTieD !== bestEntryD)
+        ? '' : paintTieN + ' printings tie at distance ' + paintTieD + ' — pick the one that matches')
+    : '';
   if (tie) {
     const note = document.createElement('div');
     note.className = 'muted small';
@@ -3837,16 +4440,18 @@ function paintFpCandidates(source) {
   // Fine-print check step (v29): on a tie or a merely-close match,
   // offer the explicit number-and-symbol check. Candidate rarities
   // load from Scryfall (by id) only when the member opens it.
-  if (list.length && fpCandidatesClose(source)) {
+  // The gate reuses bestEntry (already list[0], read for the tie
+  // line above) instead of indexing list[0] again for its distance.
+  if (listLen && (paintTieN >= 2 || bestEntryD > FP_STRONG_D)) {
     const box = document.createElement('div');
     box.className = 'muted small';
     box.style.marginTop = '.45rem';
-    if (!fpCheckOpen[source]) {
+    if (!checkOpen) {
       box.innerHTML = 'Look-alike printings? <button type="button" class="btn btn-ghost" data-fp-check>Check the number &amp; symbol</button>';
       box.querySelector('[data-fp-check]').addEventListener('click', async (ev) => {
         ev.target.disabled = true;
         ev.target.textContent = 'Loading details…';
-        await Promise.all(list.map(e => { const mm = meta[e.i]; return mm ? fpFetchCard(mm.id) : null; }));
+        await Promise.all(list.map((e, entryIdx) => { const mm = metaByEntry[entryIdx]; return mm ? fpFetchCard(mm.id) : null; }));
         fpCheckOpen[source] = true;
         paintFpCandidates(source);
       });
@@ -3854,28 +4459,55 @@ function paintFpCandidates(source) {
       let html = '<strong>Number &amp; symbol check:</strong> compare the number printed at the ' +
         'bottom-left of your card, and the colour of the set symbol beside its type line, ' +
         'with each printing:<br>';
-      list.forEach(e => {
-        const mm = meta[e.i];
+      list.forEach((e, entryIdx) => {
+        const mm = metaByEntry[entryIdx];
         if (!mm) return;
-        const card = fpCachedCard(mm.id);
-        const rar = card ? fpRarityWord(card) : '';
-        const col = card && FP_RARITY_COLOUR[card.rarity] ? ' · symbol is ' + FP_RARITY_COLOUR[card.rarity] : '';
-        html += '· ' + esc(String(mm.set).toUpperCase()) + ' #' + esc(mm.cn) +
-          (rar ? ' · ' + esc(rar) + esc(col) : ' · (details unavailable)') + '<br>';
+        const card = cachedByEntry[entryIdx];
+        const rar = rarityByEntry[entryIdx];
+        // The symbol colour is looked up once here: the old code
+        // indexed FP_RARITY_COLOUR[card.rarity] twice for the same
+        // entry (test + value) and then ran esc() over the result,
+        // even though col is '' or ' · symbol is ' plus one of the
+        // map's four fixed values (orange/gold/silver/black) — none
+        // of which contains a character esc() escapes, so esc(col)
+        // always returned col unchanged.
+        const colour = card ? FP_RARITY_COLOUR[card.rarity] : undefined;
+        const col = colour ? ' · symbol is ' + colour : '';
+        html += '· ' + escSetByEntry[entryIdx] + ' #' + escCnByEntry[entryIdx] +
+          (rar ? ' · ' + escRarityByEntry[entryIdx] + col : ' · (details unavailable)') + '<br>';
       });
       html += 'Tap the printing whose number and symbol colour match your card.';
       box.innerHTML = html;
     }
     wrap.appendChild(box);
   }
+  fpCandidatesSig[source] = paintSig;
 }
 
 async function presentFpMatch(entry, source) {
-  const m = live.pack.meta[entry.i];
-  fpPresent = { source, i: entry.i, d: entry.d, filed: false, card: null, sel: null };
+  // The entry's index is read once here and reused for the
+  // presentation record and the Scryfall callback's identity
+  // check below: the old code re-read entry.i at all three sites
+  // per presentation. Candidate entries are plain { i, d }
+  // objects built by fpSearch (or the live handler's literal)
+  // and are never mutated anywhere in the tree (grepped: no
+  // assignment to an entry's i/d exists in app.js), so the local
+  // holds exactly what each repeated read returned, including
+  // in the callback, which runs after the fetch.
+  const entryI = entry.i;
+  const m = live.pack.meta[entryI];
+  // The presented printing's id is read once here and reused for
+  // the suppression assignment below and the Scryfall fetch at the
+  // end: the old code re-read m.id at both sites per presentation.
+  // m is a pack-meta record — the pack is loaded once and its meta
+  // is never written anywhere in the tree — so the local holds
+  // exactly what each repeated read returned, including the fetch
+  // after the binder-load await below.
+  const mId = m.id;
+  fpPresent = { source, i: entryI, d: entry.d, filed: false, card: null, sel: null };
   // From the camera, a presented printing is suppressed until it
   // leaves the frame — filed or dismissed alike.
-  if (source === 'live') live.suppressId = m.id;
+  if (source === 'live') live.suppressId = mId;
   if (!state.binders.length) { try { await loadMyBinders(); } catch (e) { /* the panel explains instead */ } }
   renderFpPresent();
   // v29: fetch the presented printing's full Scryfall record (by id)
@@ -3883,69 +4515,205 @@ async function presentFpMatch(entry, source) {
   // and state the number-and-symbol check for this exact printing.
   // The match itself was made on-device; this only decorates the
   // presentation, and filing never waits on it.
-  fpFetchCard(m.id).then(card => {
-    if (!card || !fpPresent || fpPresent.i !== entry.i ||
-        fpPresent.source !== source || fpPresent.filed) return;
+  fpFetchCard(mId).then(card => {
+    if (!card) return;
+    // The presentation record is held in a local for the rest of
+    // this callback: the old code re-read the fpPresent global for
+    // the identity/source/filed guard and again for the sel and
+    // card assignments below. This segment is fully synchronous
+    // with no await, and nothing in it reassigns fpPresent (its
+    // reassignments live in presentFpMatch's creation above and
+    // dismissFpPresent, neither of which can run mid-callback),
+    // so the local is exactly the record each repeated read
+    // returned, and the assignments through it land on that same
+    // record. The card test stays first, so a missing card still
+    // returns before the record is read at all, as before.
+    const present = fpPresent;
+    if (!present || present.i !== entryI ||
+        present.source !== source || present.filed) return;
     // Preserve whatever the member already picked while it loaded.
     const wrap0 = fpPresentWrap();
     if (wrap0) {
       const f = wrap0.querySelector('[data-fp-finish]');
       const q = wrap0.querySelector('[data-fp-qty]');
       const b = wrap0.querySelector('[data-fp-binder]');
-      fpPresent.sel = {
+      present.sel = {
         finish: f ? f.value : null,
         qty: q ? q.value : null,
         binder: b ? b.value : null
       };
     }
-    fpPresent.card = card;
+    present.card = card;
     renderFpPresent();
   });
 }
 
+function fpPresentElFor(source) {
+  // Reuse the cached wrap elements: #live-present and #photo-present
+  // are static in index.html and never recreated, so re-querying the
+  // DOM on every presentation lookup — renderFpPresent calls this
+  // per render, presentFpMatch's card callback and fileFpMatch call
+  // it again, and dismissFpPresent queried once more — is pure
+  // overhead. A null result is not cached, so a missing element is
+  // retried on the next lookup exactly as the per-call query behaved.
+  // This mirrors the #live-candidates / #photo-candidates caches in
+  // paintFpCandidates above.
+  if (source === 'live') {
+    if (!live.presentEl) live.presentEl = $('#live-present');
+    return live.presentEl;
+  }
+  if (!photoPresentEl) photoPresentEl = $('#photo-present');
+  return photoPresentEl;
+}
+
 function fpPresentWrap() {
-  if (!fpPresent) return null;
-  return fpPresent.source === 'live' ? $('#live-present') : $('#photo-present');
+  // The presentation record is read once here and reused for the
+  // presence test and its source: the old code re-read the
+  // fpPresent global for the source on every lookup with a
+  // presentation up (per render, in presentFpMatch's card
+  // callback, and per filing). This function is synchronous and
+  // nothing between the read and the source lookup reassigns
+  // fpPresent, so the local holds exactly the record each
+  // repeated read returned. This mirrors the presentation-record
+  // locals in renderFpPresent and presentFpMatch's callback.
+  const present = fpPresent;
+  if (!present) return null;
+  return fpPresentElFor(present.source);
 }
 
 function renderFpPresent() {
   const wrap = fpPresentWrap();
   if (!wrap || !fpPresent) return;
-  const m = live.pack.meta[fpPresent.i];
-  const card = fpPresent.card || null;
-  const sel = fpPresent.sel || {};
+  // The presentation record is held in a local for the rest of
+  // this render: the old code re-read the fpPresent global for
+  // its index, card, selection, distance, source and filed flag
+  // below. This render is fully synchronous and nothing in it
+  // reassigns fpPresent (its reassignments live in
+  // presentFpMatch / dismissFpPresent, and the listeners
+  // registered below run later), so the local is exactly the
+  // record each repeated read returned. The dismiss listener
+  // deliberately still reads fpPresent.source at click time,
+  // untouched.
+  const present = fpPresent;
+  const m = live.pack.meta[present.i];
+  const card = present.card || null;
+  const sel = present.sel || {};
   wrap.hidden = false;
-  const binderOpts = state.binders.map((b) =>
-    '<option value="' + esc(b.id) + '"' + ((sel.binder ? b.id === sel.binder : b.is_main) ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('');
+  // The binder list and the saved binder selection are read once
+  // here and reused for the options map and the no-binder note
+  // below: the old code re-read sel.binder twice per binder inside
+  // the map (truthiness test + comparison) and read state.binders
+  // again for the note's length test. This render is fully
+  // synchronous and nothing in it reassigns state.binders or
+  // mutates sel (the option builders only read them), so the
+  // locals hold exactly what each repeated read returned. The
+  // paintFpHint closure below deliberately still reads
+  // state.binders fresh at change time, untouched.
+  const binders = state.binders;
+  const selBinder = sel.binder;
+  // Each binder's id is likewise read once in the map below and
+  // reused for the option value and the selected test: the old
+  // code re-read b.id for that test whenever a saved selection
+  // was set. Binders are plain records nothing mutates during
+  // this synchronous render (esc only reads its argument), so
+  // the local holds exactly what each repeated read returned.
+  const binderOpts = binders.map((b) => {
+    const bId = b.id;
+    return '<option value="' + esc(bId) + '"' + ((selBinder ? bId === selBinder : b.is_main) ? ' selected' : '') + '>' + esc(b.name) + '</option>';
+  }).join('');
   // v29: with the printing's Scryfall record loaded, the finish pick
   // offers its real finishes with per-finish prices; before that (or
   // if the fetch failed) the plain pair stands, exactly as before.
-  const finishOpts = card ? finishOptionsHtml(card, sel.finish)
-    : '<option value="nonfoil"' + (sel.finish === 'nonfoil' ? ' selected' : '') + '>Non-foil</option>' +
-      '<option value="foil"' + (sel.finish === 'foil' ? ' selected' : '') + '>Foil</option>';
+  // The saved finish selection is read once here and reused for
+  // the options below: the old code re-read sel.finish at every
+  // site (the finishOptionsHtml argument when the card record is
+  // loaded, or both selected tests on the plain pair before it).
+  // sel is a local snapshot (fpPresent.sel || {}) and this render
+  // is fully synchronous — finishOptionsHtml only reads the value
+  // passed to it — so the local holds exactly what each repeated
+  // read returned.
+  const selFinish = sel.finish;
+  const finishOpts = card ? finishOptionsHtml(card, selFinish)
+    : '<option value="nonfoil"' + (selFinish === 'nonfoil' ? ' selected' : '') + '>Non-foil</option>' +
+      '<option value="foil"' + (selFinish === 'foil' ? ' selected' : '') + '>Foil</option>';
+  // The tie line is computed once and reused below: it was called
+  // three times per render (twice more in the template), each call
+  // re-reading the tie state and rebuilding the same string. It is
+  // a pure function of fpPresent.source / fpPresent.d and the tie
+  // state, none of which changes during this synchronous render,
+  // so the cached value is identical at every use site.
+  // The presented distance is read once here and reused below:
+  // the old code re-read fpPresent.d for the tie line, the check
+  // gate, the strength word and the distance text — four property
+  // reads of a value nothing mutates during this synchronous
+  // render, so the local holds exactly what each read returned.
+  const presentD = present.d;
+  const tieLine = fpTieLine(present.source, presentD);
+  // The set code's upper-case form and the rarity word are each
+  // built twice below — once in the check line and once in the
+  // header line — from the same unchanged inputs (m.set and
+  // card.rarity), and this render is fully synchronous, so compute
+  // each once here and reuse it at both sites instead of redoing
+  // the string build and the rarity capitalisation per site.
+  // The card's rarity itself is likewise read once here and
+  // reused: the old code read card.rarity inside fpRarityWord for
+  // the rarity word and again for the check line's symbol-colour
+  // lookup. The rarity word below is fpRarityWord's body verbatim
+  // over that local (capitalise the first letter, '' when there
+  // is no rarity or no card), so it is exactly what the helper
+  // returned for this card.
+  const setUpper = String(m.set).toUpperCase();
+  const cardRarity = card ? card.rarity : undefined;
+  const rarityWord = cardRarity ? cardRarity.charAt(0).toUpperCase() + cardRarity.slice(1) : '';
+  // The presented printing's language badge is built once here:
+  // the old code read m.lang up to three times in the header line
+  // below (the truthiness test, the 'en' test, and the upper-case
+  // build). m is a pack-meta record nothing mutates during this
+  // synchronous render, so the local holds exactly what each
+  // repeated read returned, and the badge string is identical —
+  // including the short-circuit cases (falsy language or 'en'
+  // produce an empty badge and no esc/String work, exactly as
+  // before). This is the renderFpPresent counterpart of the
+  // paintFpCandidates language read-once (2026-12-07 17:10),
+  // which deliberately did not touch this function's own line.
+  const mLang = m.lang;
+  const langBadge = mLang && mLang !== 'en' ? ' · ' + esc(String(mLang).toUpperCase()) : '';
+  // The escaped forms of the set code and collector number are
+  // likewise built once here and reused below: the check line and
+  // the header line both escape the same two strings, so the old
+  // code ran two redundant esc scans per render whenever the check
+  // line was shown. esc is a pure function of its input, and
+  // nothing between this point and either use site mutates m
+  // during this synchronous render, so the reused strings are
+  // exactly what the repeated esc calls returned.
+  const escSetUpper = esc(setUpper);
+  const escCn = esc(m.cn);
   // Number-and-symbol check for THIS printing (v29): stated when the
   // match needed it — a tie at this distance or a merely-close one.
   let checkLine = '';
-  if (card && (fpTieLine(fpPresent.source, fpPresent.d) || fpPresent.d > FP_STRONG_D)) {
-    const col = FP_RARITY_COLOUR[card.rarity];
+  if (card && (tieLine || presentD > FP_STRONG_D)) {
+    const col = FP_RARITY_COLOUR[cardRarity];
     checkLine = '<div class="muted small">Number &amp; symbol check: your card\'s bottom-left should read ' +
-      esc(String(m.set).toUpperCase()) + ' · #' + esc(m.cn) +
-      (col ? '; its set symbol is coloured ' + col + ' for ' + esc(fpRarityWord(card).toLowerCase()) + '.'
+      escSetUpper + ' · #' + escCn +
+      (col ? '; its set symbol is coloured ' + col + ' for ' + esc(rarityWord.toLowerCase()) + '.'
            : '; compare its set symbol with the ' + esc(card.set_name || '') + ' symbol.') + '</div>';
   }
+  // (The image URI below is likewise used unescaped: see the
+  // fpImageUri note in paintFpCandidates — its output can never
+  // contain a character esc() escapes.)
   wrap.innerHTML =
     '<div class="pick-panel">' +
       '<div class="pick-row">' +
-        '<img class="fp-art" src="' + esc(fpImageUri(m.id)) + '" alt="" onerror="this.style.display=\'none\'">' +
+        '<img class="fp-art" src="' + fpImageUri(m.id) + '" alt="" onerror="this.style.display=\'none\'">' +
         '<div>' +
           '<div class="hit-name">' + esc(m.name) + '</div>' +
-          '<div class="muted small">' + esc(String(m.set).toUpperCase()) + ' · #' + esc(m.cn) +
-            (m.lang && m.lang !== 'en' ? ' · ' + esc(String(m.lang).toUpperCase()) : '') +
-            (card ? ' · ' + esc(fpRarityWord(card)) : '') +
-            ' · ' + fpStrengthWord(fpPresent.d) + ' match · distance ' + fpPresent.d + '</div>' +
+          '<div class="muted small">' + escSetUpper + ' · #' + escCn +
+            langBadge +
+            (card ? ' · ' + esc(rarityWord) : '') +
+            ' · ' + fpStrengthWord(presentD) + ' match · distance ' + presentD + '</div>' +
           '<div class="muted small">' + (card ? 'Matched on this device · finishes &amp; prices from Scryfall' : 'On-device match — no internet used') + '</div>' +
-          (fpTieLine(fpPresent.source, fpPresent.d)
-            ? '<div class="muted small">' + esc(fpTieLine(fpPresent.source, fpPresent.d)) + '</div>' : '') +
+          (tieLine
+            ? '<div class="muted small">' + esc(tieLine) + '</div>' : '') +
           checkLine +
         '</div>' +
       '</div>' +
@@ -3959,12 +4727,12 @@ function renderFpPresent() {
       (card ? '' : '<p class="muted small" style="margin:.45rem 0 0">Loading this printing\'s finishes &amp; prices…</p>') +
       '<p class="muted small" data-fp-hint style="margin:.45rem 0 0"></p>' +
       '<div class="row wrap gap" style="margin-top:.6rem">' +
-        (fpPresent.filed
+        (present.filed
           ? '<span class="saved-note">Filed ✓</span>'
           : '<button type="button" class="btn btn-accent" data-fp-file>File</button>') +
         '<button type="button" class="btn btn-ghost" data-fp-dismiss>Dismiss</button>' +
       '</div>' +
-      (state.binders.length ? '' : '<p class="muted small">You have no binder yet — create one on the home page first.</p>') +
+      (binders.length ? '' : '<p class="muted small">You have no binder yet — create one on the home page first.</p>') +
       '<p class="error" data-fp-error hidden></p>' +
     '</div>';
   const fileBtn = wrap.querySelector('[data-fp-file]');
@@ -3975,7 +4743,21 @@ function renderFpPresent() {
   const fpHintEl = wrap.querySelector('[data-fp-hint]');
   const paintFpHint = () => {
     if (!fpBinderSel || !fpHintEl) return;
-    const chosen = state.binders.find((b) => b.id === fpBinderSel.value);
+    // The selected binder value is read once here and reused in
+    // the find callback: the old code re-read fpBinderSel.value
+    // once per binder checked, on every render (paintFpHint runs
+    // at the end of each render) and every binder change. Both
+    // reads stay inside this closure invocation, so the binder
+    // list and the selection are still read fresh at change
+    // time exactly as before — only the repeated value reads
+    // within one invocation are gone. The length guard keeps
+    // the empty-list case from reading the value at all, exactly
+    // as the old callback (which never ran) behaved, and the
+    // callback only compares binder ids, so nothing between the
+    // read and any comparison changes the select's value.
+    const hintBinders = state.binders;
+    const fpBinderSelValue = hintBinders.length ? fpBinderSel.value : null;
+    const chosen = hintBinders.find((b) => b.id === fpBinderSelValue);
     fpHintEl.textContent = chosen && chosen.is_main
       ? 'Filed into your Main Collection, so it counts in Spares and the set binders.'
       : 'Only cards in your Main Collection count in Spares and the set binders.';
@@ -3985,9 +4767,19 @@ function renderFpPresent() {
 }
 
 function dismissFpPresent(source) {
-  if (!fpPresent || fpPresent.source !== source) return;
+  // The presentation record is read once here and reused for the
+  // presence test and its source: the old code re-read the
+  // fpPresent global for the source on every dismiss with a
+  // presentation up (per scan start, photo, filing follow-up, and
+  // dismiss tap). This function is synchronous and nothing
+  // between the read and the source lookup reassigns fpPresent
+  // (the nulling below still writes the global itself), so the
+  // local holds exactly the record each repeated read returned.
+  // This mirrors the presentation-record local in fpPresentWrap.
+  const present = fpPresent;
+  if (!present || present.source !== source) return;
   fpPresent = null;
-  const wrap = source === 'live' ? $('#live-present') : $('#photo-present');
+  const wrap = fpPresentElFor(source);
   if (wrap) { wrap.innerHTML = ''; wrap.hidden = true; }
 }
 
@@ -3999,12 +4791,40 @@ async function fileFpMatch() {
   const wrap = fpPresentWrap();
   if (!wrap || !fpPresent || fpPresent.filed) return;
   const m = live.pack.meta[fpPresent.i];
+  // The presented printing's id is read once here and reused for
+  // the existing-row lookup and the insert below: the old code
+  // re-read m.id at all three sites per filing. m is a pack-meta
+  // record — the pack is loaded once and its meta is never written
+  // anywhere in the tree — and m itself is a local const, so the
+  // local holds exactly what each repeated read returned, including
+  // the insert's reads after the existing-row await.
+  const mId = m.id;
   const errEl = wrap.querySelector('[data-fp-error]');
   const showErr = (msg) => { if (errEl) { errEl.hidden = !msg; errEl.textContent = msg || ''; } };
   const binderSel = wrap.querySelector('[data-fp-binder]');
-  const binder = state.binders.find((b) => b.id === (binderSel && binderSel.value)) ||
-    state.binders.find((b) => b.is_main) || state.binders[0];
+  // The binder list and the selected binder value are read once
+  // here and reused for the selection below: the old code re-read
+  // state.binders for each fallback (up to three reads per filing)
+  // and re-read binderSel.value inside the find callback, once per
+  // binder checked. This segment is synchronous with no await, and
+  // the find callbacks only compare ids, so the locals hold exactly
+  // what each repeated read returned. The length guard keeps the
+  // empty-list case from reading binderSel.value at all, exactly
+  // as the old callback (which never ran) behaved.
+  const binders = state.binders;
+  const binderSelValue = binders.length ? (binderSel && binderSel.value) : null;
+  const binder = binders.find((b) => b.id === binderSelValue) ||
+    binders.find((b) => b.is_main) || binders[0];
   if (!binder) { showErr('You have no binder yet — create one on the home page first.'); return; }
+  // The chosen binder's id is read once here and reused for the
+  // existing-row lookup and the insert below: the old code re-read
+  // binder.id at both sites per filing. binder is a local const
+  // holding a plain binder record nothing mutates (a binder reload
+  // replaces state.binders with fresh records; it never writes an
+  // existing record's id), so the local holds exactly what each
+  // repeated read returned, including the insert's read after the
+  // existing-row await.
+  const binderId = binder.id;
   const finishSel = wrap.querySelector('[data-fp-finish]');
   const qtyEl = wrap.querySelector('[data-fp-qty]');
   // v29: the select carries Scryfall finish names; binder_cards has a
@@ -4017,7 +4837,7 @@ async function fileFpMatch() {
   try {
     const { data: existing, error: exErr } = await sb.from('binder_cards')
       .select('id, quantity')
-      .eq('binder_id', binder.id).eq('scryfall_id', m.id).eq('is_foil', isFoil)
+      .eq('binder_id', binderId).eq('scryfall_id', mId).eq('is_foil', isFoil)
       .maybeSingle();
     if (exErr) throw exErr;
     if (existing) {
@@ -4025,24 +4845,31 @@ async function fileFpMatch() {
         .update({ quantity: (existing.quantity || 1) + qty }).eq('id', existing.id);
       if (error) throw error;
     } else {
+      // The presented card record is read once here and reused for
+      // the three fields below: the old code re-read fpPresent.card
+      // twice per field (test + value) — six reads in all. The read
+      // stays at this point, after the existing-row await above, and
+      // the insert object is built synchronously from the local, so
+      // it holds exactly the record each repeated read returned.
+      const presentCard = fpPresent.card;
       const { error } = await sb.from('binder_cards').insert({
-        binder_id: binder.id,
+        binder_id: binderId,
         owner_id: state.user.id,
-        scryfall_id: m.id,
+        scryfall_id: mId,
         name: m.name,
         printed_name: null,
         set_code: m.set || null,
         // v29: when the presentation fetched the printing's Scryfall
         // record (finishes/prices), its set name / rarity / type line
         // ride along; otherwise null, exactly as before.
-        set_name: fpPresent.card ? (fpPresent.card.set_name || null) : null,
+        set_name: presentCard ? (presentCard.set_name || null) : null,
         collector_number: m.cn || null,
         lang: m.lang || 'en',
         is_foil: isFoil,
         quantity: qty,
-        rarity: fpPresent.card ? (fpPresent.card.rarity || null) : null,
-        type_line: fpPresent.card ? (fpPresent.card.type_line || null) : null,
-        image_uri: fpImageUri(m.id),
+        rarity: presentCard ? (presentCard.rarity || null) : null,
+        type_line: presentCard ? (presentCard.type_line || null) : null,
+        image_uri: fpImageUri(mId),
         price_usd: null,
         price_usd_foil: null,
         price_source: null,
@@ -4400,7 +5227,17 @@ async function openPreconPreview(meta) {
     const resolved = await preconResolve(ids);
     const excluded = [];
     groups.forEach(g => g.lines.forEach(ln => { if (!resolved.has(ln[1])) excluded.push(ln); }));
-    preconPreview = { meta, groups, resolved, excluded, filed: false, filing: false };
+    // v30: filing a precon also puts the deck itself in My decks, so
+    // check whether a deck with this name is already there — the
+    // preview says so, and filing reuses it instead of duplicating.
+    let existingDeck = null;
+    try {
+      const { data: mine } = await sb.from('decks')
+        .select('id, name').eq('owner_id', state.user.id);
+      existingDeck = (mine || []).find(d =>
+        String(d.name || '').trim().toLowerCase() === String(meta.n || '').trim().toLowerCase()) || null;
+    } catch { /* preview still works; filing re-checks */ }
+    preconPreview = { meta, groups, resolved, excluded, existingDeck, filed: false, filing: false };
     status.textContent = '';
     renderPreconPreview();
   } catch (err) {
@@ -4432,7 +5269,10 @@ function renderPreconPreview() {
     esc(p.meta.t) + ' · ' + esc(p.meta.c) + ' · ' + esc((p.meta.d || '').slice(0, 4)) + '</span></p>' +
     '<p class="muted small">' + totalCards + ' cards · estimated value ' + money(Math.round(est * 100) / 100) +
     (unpriced ? ' (' + unpriced + ' without a listed price)' : '') +
-    '. Filing adds the whole deck to your Main Collection — copies stack onto ones you already own.</p>';
+    '. Filing adds the whole deck to your Main Collection — copies stack onto ones you already own — and ' +
+    (p.existingDeck
+      ? 'this deck is already in your Decks, so it stays there as the same deck.'
+      : 'adds “' + esc(p.meta.n) + '” to your Decks as a deck you have.') + '</p>';
   p.groups.forEach(g => {
     html += '<h4 class="family-title">' + esc(g.label) + '</h4><div class="precon-lines">';
     g.lines.forEach(ln => {
@@ -4464,7 +5304,92 @@ function renderPreconPreview() {
   if (fileBtn && !p.filed) fileBtn.addEventListener('click', filePreconDeck);
 }
 
-/* File the previewed deck into the member's Main Collection. Same row
+/* v30 (Jakson, 2026-12-12): a filed precon is a deck he HAS, so it
+   also belongs in My decks — before this, filing only stacked the
+   cards into Main Collection and the deck itself never showed up in
+   the Decks section. Idempotent: a same-named deck he already has is
+   reused (never duplicated), and its lines are topped up to at least
+   the precon's quantities rather than stacked, so re-filing a second
+   copy can't double the deck list. Runs before the binder filing —
+   he owns the physical deck either way, and every step here is safe
+   to retry after a partway stop. */
+const PRECON_BOARD_NAME = { c: 'commander', m: 'main', s: 'sideboard' };
+async function ensurePreconDeck(p, chainById) {
+  let deck = p.existingDeck || null;
+  if (!deck) {
+    const { data: mine, error: readErr } = await sb.from('decks')
+      .select('id, name').eq('owner_id', state.user.id);
+    if (readErr) throw readErr;
+    deck = (mine || []).find(d =>
+      String(d.name || '').trim().toLowerCase() === String(p.meta.n || '').trim().toLowerCase()) || null;
+  }
+  let created = false;
+  if (!deck) {
+    const { data: inserted, error } = await sb.from('decks').insert({
+      owner_id: state.user.id,
+      name: p.meta.n,
+      format: /commander/i.test(p.meta.t || '') ? 'Commander' : '',
+      notes: 'Precon deck — ' + [p.meta.t, p.meta.c, (p.meta.d || '').slice(0, 4)]
+        .filter(Boolean).join(' · '),
+      is_public: false
+    }).select('id, name').single();
+    if (error) throw error;
+    deck = inserted;
+    created = true;
+  }
+  const { data: haveRows, error: haveErr } = await sb.from('deck_cards')
+    .select('id, scryfall_id, is_foil, board, quantity').eq('deck_id', deck.id);
+  if (haveErr) throw haveErr;
+  const have = new Map();
+  (haveRows || []).forEach(r => have.set(r.scryfall_id + '|' + r.is_foil + '|' + r.board, r));
+  for (const g of p.groups) {
+    const board = PRECON_BOARD_NAME[g.key] || 'main';
+    for (const ln of g.lines) {
+      const card = p.resolved.get(ln[1]);
+      if (!card) continue; // excluded — already shown to the member
+      const qty = ln[0];
+      const isFoil = ln[2] !== 'nonfoil';
+      const hit = have.get(card.id + '|' + isFoil + '|' + board);
+      if (hit) {
+        if ((hit.quantity || 1) < qty) {
+          const { error } = await sb.from('deck_cards')
+            .update({ quantity: qty }).eq('id', hit.id);
+          if (error) throw error;
+          hit.quantity = qty;
+        }
+      } else {
+        const chain = chainById.get(card.id) || {};
+        const { data: inserted, error } = await sb.from('deck_cards').insert({
+          deck_id: deck.id,
+          owner_id: state.user.id,
+          board: board,
+          scryfall_id: card.id,
+          name: card.name,
+          printed_name: card.printed_name || null,
+          set_code: card.set || null,
+          set_name: card.set_name || null,
+          collector_number: card.collector_number || null,
+          lang: card.lang || 'en',
+          is_foil: isFoil,
+          quantity: qty,
+          unit_price: isFoil ? chain.usd_foil : chain.usd,
+          price_source: chain.source || null,
+          image_uri: scryImage(card),
+          rarity: card.rarity || null,
+          type_line: card.type_line || null
+        }).select('id').single();
+        if (error) throw error;
+        have.set(card.id + '|' + isFoil + '|' + board,
+          { id: inserted.id, scryfall_id: card.id, is_foil: isFoil, board: board, quantity: qty });
+      }
+    }
+  }
+  p.existingDeck = deck;
+  return { deck: deck, created: created };
+}
+
+/* File the previewed deck into the member's Main Collection, and put
+   the deck itself in My decks (ensurePreconDeck above). Same row
    shape and price chain as fileCardIntoBinder, batched: one read of
    the binder's existing rows for these printings, then one write per
    line with quantities stacked. */
@@ -4489,6 +5414,14 @@ async function filePreconDeck() {
     let filedCards = 0, doneLines = 0;
     const allLines = [];
     p.groups.forEach(g => g.lines.forEach(ln => allLines.push(ln)));
+    // Prices first (shared by the deck list and the binder rows),
+    // then the deck itself, then the cards into Main Collection.
+    for (const ln of allLines) {
+      const card = p.resolved.get(ln[1]);
+      if (card && !chainById.has(card.id)) chainById.set(card.id, await chainPriceClient(card));
+    }
+    if (status) status.textContent = 'Adding “' + p.meta.n + '” to your Decks…';
+    const deckResult = await ensurePreconDeck(p, chainById);
     for (const ln of allLines) {
       const card = p.resolved.get(ln[1]);
       if (!card) continue; // excluded — already shown to the member
@@ -4532,13 +5465,15 @@ async function filePreconDeck() {
     }
     p.filed = true;
     lookupOwnedCache = undefined; // v16: a filing changes the Look up owned lines
-    if (status) status.textContent = 'Filed ✓ ' + filedCards + ' cards into your Main Collection' +
-      (p.excluded.length ? ' — ' + p.excluded.length + ' line' + (p.excluded.length === 1 ? '' : 's') + ' could not be matched and were left out.' : '.');
+    if (status) status.textContent = 'Filed ✓ ' + filedCards + ' cards into your Main Collection, and “' +
+      p.meta.n + '” ' + (deckResult.created ? 'is now in your Decks.' : 'was already in your Decks.') +
+      (p.excluded.length ? ' ' + p.excluded.length + ' line' + (p.excluded.length === 1 ? '' : 's') + ' could not be matched and were left out.' : '');
     if (btn) btn.textContent = 'Filed ✓';
-    showNotice('Filed ' + filedCards + ' cards from “' + p.meta.n + '” into your Main Collection');
+    showNotice('Filed “' + p.meta.n + '” — ' + filedCards + ' cards in your Main Collection, deck in your Decks');
     loadMyBinders();
+    loadDecks();
   } catch (err) {
-    if (status) status.textContent = 'Filing stopped partway: ' + friendlyError(err) + ' — lines filed before the stop stay filed, so check your Main Collection before tapping again to avoid filing a line twice.';
+    if (status) status.textContent = 'Filing stopped partway: ' + friendlyError(err) + ' — anything filed before the stop stays filed (the deck list itself is safe to retry), so check your Main Collection before tapping again to avoid filing a card line twice.';
     if (btn) btn.disabled = false;
   } finally {
     p.filing = false;
@@ -4577,30 +5512,71 @@ async function onPhotoFile(file) {
   photoSetStatus('Matching on this device…');
   try {
     const { img, url } = await loadPhotoImage(file);
-    const scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
-    const w = Math.max(1, Math.round(img.naturalWidth * scale));
-    const h = Math.max(1, Math.round(img.naturalHeight * scale));
-    const canvas = document.createElement('canvas');
+    // Read the photo's natural size once and reuse it below: the
+    // old code read img.naturalWidth / img.naturalHeight twice
+    // each (scale, then scaled width/height) on consecutive lines
+    // with no await or mutation between them, so the locals hold
+    // exactly what each repeated read returned.
+    const natW = img.naturalWidth, natH = img.naturalHeight;
+    const scale = Math.min(1, 1600 / Math.max(natW, natH));
+    const w = Math.max(1, Math.round(natW * scale));
+    const h = Math.max(1, Math.round(natH * scale));
+    // Reuse one canvas + context across photos instead of creating
+    // a fresh canvas element and fetching its context on every
+    // photo: setting width/height below resets the bitmap and
+    // context state, so the reused canvas starts blank exactly as
+    // a fresh one does, and getContext() returns the same object
+    // every call. Nothing retains the canvas or its pixels — the
+    // preview copies a data-URL string, getImageData returns a
+    // fresh buffer, and the hash reads it synchronously — and
+    // there is no await between the draw and those reads, so a
+    // second photo cannot interleave into this segment. This
+    // mirrors the live sampler's canvas/context reuse above.
+    if (!photoCanvas) { photoCanvas = document.createElement('canvas'); photoCtx = null; }
+    const canvas = photoCanvas;
     canvas.width = w; canvas.height = h;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!photoCtx) photoCtx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = photoCtx;
     ctx.drawImage(img, 0, 0, w, h);
-    const prev = $('#photo-preview');
+    // Reuse the cached element: #photo-preview is static in
+    // index.html and never recreated, so re-querying the DOM on
+    // every photo is pure overhead. A null result is not cached,
+    // so a missing element is retried on the next photo exactly
+    // as the per-photo query behaved (and dereferencing it throws
+    // into the same catch below, exactly as before).
+    if (!photoPreviewEl) photoPreviewEl = $('#photo-preview');
+    const prev = photoPreviewEl;
     prev.src = canvas.toDataURL('image/jpeg', 0.85);
     prev.hidden = false;
     URL.revokeObjectURL(url);
     const data = ctx.getImageData(0, 0, w, h);
     const hash = window.Fingerprint.hashCardImage(data.data, w, h);
     const res = fpSearch(hash.hi, hash.lo, 10);
-    const best = res.top[0];
-    if (!best || best.d > FP_WEAK_D) {
+    // The result's top list is read once here and reused for the
+    // candidate slice below: the old code re-read res.top there on
+    // every matched photo. Nothing between here and that use
+    // mutates res (it comes straight from fpSearch and the
+    // paints/status calls only read state), so the local holds
+    // exactly the array each repeated read returned.
+    const resTop = res.top;
+    const best = resTop[0];
+    // The best entry's distance is read once here and reused below:
+    // the old code re-read best.d for the tie distance after the
+    // weak-match guard. Nothing between the guard and that use
+    // mutates the entry (it comes straight from fpSearch and the
+    // paints/status calls only read it), so the local holds exactly
+    // what each repeated read returned. The null-best local (0) is
+    // never used — that path returns at the guard.
+    const bestD = best ? best.d : 0;
+    if (!best || bestD > FP_WEAK_D) {
       photoCandidates = [];
       photoTieCount = 0; photoTieD = 0;
       paintFpCandidates('photo');
       photoSetStatus('No match — one card, closer and flatter, less glare.');
       return;
     }
-    photoCandidates = res.top.slice(0, 5);
-    photoTieCount = res.tieCount; photoTieD = best.d;
+    photoCandidates = resTop.slice(0, 5);
+    photoTieCount = res.tieCount; photoTieD = bestD;
     paintFpCandidates('photo');
     photoSetStatus('On-device match — no internet used. Tap your printing.');
   } catch (e) {
@@ -4652,7 +5628,15 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#live-torch').addEventListener('click', toggleLiveTorch);
   $('#live-stage').addEventListener('click', (e) => {
     if (!live.stream) return;
-    const v = $('#live-video');
+    // Reuse the sampler's cached #live-video element: it is static
+    // in index.html and never recreated, so querying it again on
+    // every tap-to-focus is pure overhead. A null result is not
+    // cached, so a missing element is retried on the next tap
+    // exactly as the per-tap query behaved — and dereferencing a
+    // null video here throws in the same place the old query's
+    // result did. This mirrors the startLive/stopLive reuse.
+    if (!live.videoEl) live.videoEl = $('#live-video');
+    const v = live.videoEl;
     const r = v.getBoundingClientRect();
     if (!r.width || !r.height) return;
     focusCameraAtPoint(live.stream, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
