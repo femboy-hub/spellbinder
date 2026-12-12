@@ -3415,8 +3415,7 @@ const live = {
   torchOn: false,
   detectTimer: null,                  // card-tracking detection loop (v32)
   detectCanvas: null, detectCtx: null, detectGray: null,
-  trackBox: null,                     // smoothed card box, visible-frame fractions
-  trackHits: 0, trackMiss: 0, trackLocked: false
+  track: null,                        // card-tracking state (createTrackState, v34)
 };
 
 let photoCandidates = [];             // photo path's latest top matches
@@ -3622,7 +3621,7 @@ function fpSearch(hi, lo, k) {
   return { top, tieCount };
 }
 
-/* ----- card-tracking guide (v32) -----
+/* ----- card-tracking guide (v32, tuned v34) -----
    Jakson's hand shakes, so holding a card inside a fixed centre
    square is the hard part of scanning. Instead the camera looks
    for the card: a downscaled copy of the visible frame is checked
@@ -3639,6 +3638,111 @@ function fpSearch(hi, lo, k) {
 const FP_DETECT_MS = 160;    // detection cadence (~6/s, tiny frames)
 const FP_TRACK_W = 504;      // tracked crop is warped to this size…
 const FP_TRACK_H = 704;      // …so burst frames align under shake
+
+// MTG card-layout template score (v34). A rectangle is not enough —
+// books, boxes, phones and binder pages are rectangles too, and the
+// v32 tracker happily locked onto them. A real Magic card has known
+// structure at known proportions, so a candidate's interior is scored
+// against that layout: outer border ring vs frame ring contrast,
+// horizontal band boundaries where the title bar / art window / type
+// line / text box / bottom strip meet (v ≈ .105 / .565 / .615 /
+// .915 of card height), textured art window, line-structured text
+// box, and quiet frame columns down each side. The template is
+// generic across sets and colours (grayscale structure, not art);
+// full-art/borderless cards match it more weakly by design, so it is
+// one weighted signal beside edge support, aspect and tracking
+// stability — never the sole gate. (The fingerprint pack holds
+// hashes, not card pictures, so the template encodes the standard
+// frame proportions directly.) Sampling is in card coordinates, so
+// tilted candidates are scored deskewed. Returns 0..1.
+function cardTemplateScore(gray, w, h, box) {
+  const angled = box.angle !== undefined && box.cx !== undefined;
+  const cos = angled ? Math.cos(box.angle) : 1;
+  const sin = angled ? Math.sin(box.angle) : 0;
+  function sample(u, v) {
+    let x, y;
+    if (angled) {
+      const dx = (u - 0.5) * box.cw * w, dy = (v - 0.5) * box.ch * h;
+      x = box.cx * w + dx * cos - dy * sin;
+      y = box.cy * h + dx * sin + dy * cos;
+    } else {
+      x = (box.x + u * box.w) * w;
+      y = (box.y + v * box.h) * h;
+    }
+    x = Math.max(0, Math.min(w - 1, Math.round(x)));
+    y = Math.max(0, Math.min(h - 1, Math.round(y)));
+    return gray[y * w + x];
+  }
+  function stats(u0, u1, v0, v1, nu, nv) {
+    let sum = 0, sum2 = 0, n = 0;
+    for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+      const val = sample(u0 + (u1 - u0) * (nu === 1 ? 0.5 : i / (nu - 1)),
+                         v0 + (v1 - v0) * (nv === 1 ? 0.5 : j / (nv - 1)));
+      sum += val; sum2 += val * val; n++;
+    }
+    const mean = sum / n;
+    return { mean, std: Math.sqrt(Math.max(0, sum2 / n - mean * mean)) };
+  }
+  function edgeMean(u0, u1, v0, v1, nu, nv, du, dv) {
+    let sum = 0, n = 0;
+    for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+      const u = u0 + (u1 - u0) * (nu === 1 ? 0.5 : i / (nu - 1));
+      const v = v0 + (v1 - v0) * (nv === 1 ? 0.5 : j / (nv - 1));
+      sum += Math.abs(sample(u + du, v + dv) - sample(u, v)); n++;
+    }
+    return sum / n;
+  }
+  // Border ring vs frame ring.
+  const borderL = stats(0.008, 0.034, 0.04, 0.96, 2, 24);
+  const borderR = stats(0.966, 0.992, 0.04, 0.96, 2, 24);
+  const frameL = stats(0.045, 0.070, 0.04, 0.96, 2, 24);
+  const frameR = stats(0.930, 0.955, 0.04, 0.96, 2, 24);
+  const borderMean = (borderL.mean + borderR.mean) / 2;
+  const frameMean = (frameL.mean + frameR.mean) / 2;
+  const borderStd = (borderL.std + borderR.std) / 2;
+  const frameStd = (frameL.std + frameR.std) / 2;
+  const ringScore = Math.min(1, Math.abs(borderMean - frameMean) / 52) * 0.65 +
+    (1 - Math.min(1, borderStd / 46)) * 0.35;
+  const frameColScore = 1 - Math.min(1, frameStd / 42);
+  // Horizontal band boundaries at the standard frame proportions.
+  function boundary(vb) {
+    return Math.min(1, edgeMean(0.10, 0.90, vb - 0.014, vb - 0.014, 26, 1, 0, 0.028) / 36);
+  }
+  const bandScore = (boundary(0.105) + boundary(0.565) * 1.2 +
+                     boundary(0.615) + boundary(0.915) * 0.8) / 4;
+  // Art window: textured, not a blank panel.
+  const art = stats(0.12, 0.88, 0.14, 0.53, 20, 20);
+  const artEdge = edgeMean(0.12, 0.86, 0.14, 0.53, 20, 20, 0.022, 0);
+  const artScore = Math.min(1, art.std / 34) * 0.55 + Math.min(1, artEdge / 26) * 0.45;
+  // Text box: stacked text lines make row means oscillate.
+  const rowMeans = [];
+  for (let j = 0; j < 22; j++) {
+    rowMeans.push(stats(0.12, 0.88, 0.65 + j * 0.0115, 0.65 + j * 0.0115, 20, 1).mean);
+  }
+  const rmMean = rowMeans.reduce((a, b) => a + b, 0) / rowMeans.length;
+  const rmStd = Math.sqrt(rowMeans.reduce((a, b) => a + (b - rmMean) * (b - rmMean), 0) / rowMeans.length);
+  const textEdge = edgeMean(0.12, 0.86, 0.65, 0.90, 20, 16, 0.022, 0);
+  const textScore = Math.min(1, rmStd / 13) * 0.55 + Math.min(1, textEdge / 20) * 0.45;
+  // Title bar: text on a band near the top.
+  const titleEdge = edgeMean(0.10, 0.86, 0.062, 0.098, 22, 3, 0.022, 0);
+  const titleScore = Math.min(1, titleEdge / 22);
+  const interior = stats(0.08, 0.92, 0.06, 0.94, 22, 30);
+  // Full-height interior vertical lines mean a grid — binder pockets,
+  // phone icon columns — not a card, whose only verticals are the
+  // frame columns at the edges.
+  let vertLine = 0;
+  for (let u = 0.18; u <= 0.82; u += 0.04) {
+    const s = edgeMean(u - 0.012, u - 0.012, 0.08, 0.92, 1, 26, 0.024, 0);
+    if (s > vertLine) vertLine = s;
+  }
+  let score = bandScore * 0.24 + artScore * 0.19 + textScore * 0.19 +
+    ringScore * 0.15 + titleScore * 0.09 + frameColScore * 0.07 +
+    Math.min(1, interior.std / 40) * 0.07;
+  score *= 1 - 0.30 * Math.min(1, vertLine / 34);
+  // A near-uniform interior is not a card however clean its outline.
+  score *= 0.30 + 0.70 * Math.min(1, interior.std / 17);
+  return Math.max(0, Math.min(1, score));
+}
 
 // Pure detection on a grayscale plane -> { x, y, w, h, score } in
 // frame fractions, or null. Edge-projection method: vertical-edge
@@ -3721,7 +3825,10 @@ function detectCardRect(gray, w, h) {
     if (b < a) return 0;
     return (pre[b + 1] - pre[a]) / (b - a + 1);
   }
-  let best = null;
+  // v34: keep the top few distinct candidates, not just the best
+  // rectangle — the strongest outline in frame is often a book or
+  // box, and the card-layout template (below) gets to judge each.
+  const candidates = [];
   for (const l of cols) for (const r of cols) {
     const bw = r - l;
     if (bw < w * 0.20 || bw > w * 0.99) continue;
@@ -3731,17 +3838,17 @@ function detectCardRect(gray, w, h) {
       const aspect = bw / bh;
       // Card aspect is 63/88 = 0.716; a slightly rotated card's
       // bounding box runs wider, so allow up to ~0.86.
-      if (aspect < 0.58 || aspect > 0.88) continue;
+      if (aspect < 0.60 || aspect > 0.86) continue;
       const areaFrac = (bw * bh) / (w * h);
-      if (areaFrac > 0.85) continue;
+      if (areaFrac > 0.82) continue;
       const sL = sideSupport(true, l, t, b);
       const sR = sideSupport(true, r, t, b);
-      if (sL < 0.48 || sR < 0.48) continue;
+      if (sL < 0.52 || sR < 0.52) continue;
       const sT = sideSupport(false, t, l, r);
       const sB = sideSupport(false, b, l, r);
       const avg = (sL + sR + sT + sB) / 4;
       const minSide = Math.min(sL, sR, sT, sB);
-      if (avg < 0.58 || minSide < 0.32) continue;
+      if (avg < 0.63 || minSide < 0.38) continue;
       const aspectFit = 1 - Math.min(1, Math.abs(aspect - 0.716) / 0.18);
       // Size keeps counting past the saturation point: a slightly
       // rotated card's true outline is a wide bounding box whose
@@ -3750,17 +3857,45 @@ function detectCardRect(gray, w, h) {
       // locks onto that inner rectangle and crops the card short.
       const sizeFit = Math.min(1, areaFrac / 0.55);
       const score = avg * 0.54 + minSide * 0.16 + aspectFit * 0.10 + sizeFit * 0.20;
-      if (!best || score > best.score) {
-        best = { x: l / w, y: t / h, w: bw / w, h: bh / h, score };
+      if (score >= 0.66) {
+        candidates.push({ x: l / w, y: t / h, w: bw / w, h: bh / h, score });
       }
     }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const distinct = [];
+  for (const c of candidates) {
+    if (distinct.length >= 6) break;
+    const dup = distinct.some((d) => {
+      const ix = Math.max(0, Math.min(c.x + c.w, d.x + d.w) - Math.max(c.x, d.x));
+      const iy = Math.max(0, Math.min(c.y + c.h, d.y + d.h) - Math.max(c.y, d.y));
+      const inter = ix * iy;
+      return inter / (c.w * c.h + d.w * d.h - inter) > 0.65;
+    });
+    if (!dup) distinct.push(c);
+  }
+  // Judge each candidate's interior against the MTG layout. A clean
+  // rectangle with no card structure inside is rejected however
+  // strong its outline; a real card in poor light can still pass on
+  // outline + stability with a modest template score.
+  let best = null;
+  for (const c of distinct) {
+    c.template = cardTemplateScore(gray, w, h, c);
+    c.final = c.score * 0.70 + c.template * 0.30;
+    if (c.template < 0.42 || c.final < 0.66) continue;
+    if (!best || c.final > best.final) best = c;
   }
   // Upright cards score 0.84+ here; a tilted card's axis-aligned
   // outline is weak (~0.75), so only then pay for the tilted search.
   if (best && best.score >= 0.82) return best;
   const tilted = detectTiltedCard(gray, w, h);
-  if (tilted && (!best || tilted.score > best.score + 0.05)) return tilted;
-  return best && best.score >= 0.55 ? best : null;
+  if (tilted) {
+    tilted.template = cardTemplateScore(gray, w, h, tilted);
+    tilted.final = tilted.score * 0.70 + tilted.template * 0.30;
+    if (tilted.template >= 0.42 && tilted.final >= 0.66 &&
+        (!best || tilted.final > best.final + 0.03)) return tilted;
+  }
+  return best;
 }
 
 // Tilted-card refinement: a card held a few degrees off upright has
@@ -3848,7 +3983,7 @@ function detectTiltedCard(gray, w, h) {
         const sB = massSupport(bLine, bw);
         const avg = (sL + sR + sT + sB) / 4;
         const minSide = Math.min(sL, sR, sT, sB);
-        if (avg < 0.55 || minSide < 0.30) continue;
+        if (avg < 0.60 || minSide < 0.36) continue;
         const aspectFit = 1 - Math.min(1, Math.abs(aspect - 0.716) / 0.18);
         const sizeFit = Math.min(1, areaFrac / 0.55);
         const score = avg * 0.54 + minSide * 0.16 + aspectFit * 0.10 + sizeFit * 0.20;
@@ -3875,30 +4010,173 @@ function detectTiltedCard(gray, w, h) {
 }
 
 // Exponential smoothing so the box glides with the card instead of
-// jittering frame to frame; size moves slower than position.
+// jittering frame to frame; size moves slower than position. v34
+// tuning (Jakson: "jumping around alot"): the v32 alphas (0.5 /
+// 0.38 at ~6 detections/s) let the box chase every noisy detection
+// halfway. Position now moves 30% of the way, size 16%, sub-0.35%
+// wiggles are ignored outright (deadband), and no single detection
+// can move the centre more than 3% of the frame or resize it more
+// than 1.8% — a real hand move still glides through over a few
+// detections, a flickering edge line does not.
 function smoothTrackBox(prev, next) {
   if (!prev) return Object.assign({}, next);
-  const a = 0.5, s = 0.38;
+  const a = 0.30, s = 0.16;
+  function step(from, to, alpha, dead, clamp) {
+    let d = (to - from) * alpha;
+    if (Math.abs(to - from) < dead) return from;
+    if (d > clamp) d = clamp;
+    if (d < -clamp) d = -clamp;
+    return from + d;
+  }
   const out = {
-    x: prev.x + (next.x - prev.x) * a,
-    y: prev.y + (next.y - prev.y) * a,
-    w: prev.w + (next.w - prev.w) * s,
-    h: prev.h + (next.h - prev.h) * s
+    x: step(prev.x, next.x, a, 0.0035, 0.030),
+    y: step(prev.y, next.y, a, 0.0035, 0.030),
+    w: step(prev.w, next.w, s, 0.004, 0.018),
+    h: step(prev.h, next.h, s, 0.004, 0.018)
   };
   if (next.angle !== undefined && prev.angle !== undefined) {
     out.angle = prev.angle + (next.angle - prev.angle) * a;
-    out.cx = prev.cx + (next.cx - prev.cx) * a;
-    out.cy = prev.cy + (next.cy - prev.cy) * a;
-    out.cw = prev.cw + (next.cw - prev.cw) * s;
-    out.ch = prev.ch + (next.ch - prev.ch) * s;
+    out.cx = step(prev.cx, next.cx, a, 0.0035, 0.030);
+    out.cy = step(prev.cy, next.cy, a, 0.0035, 0.030);
+    out.cw = step(prev.cw, next.cw, s, 0.004, 0.018);
+    out.ch = step(prev.ch, next.ch, s, 0.004, 0.018);
   } else if (next.angle !== undefined) {
-    out.angle = next.angle; out.cx = next.cx; out.cy = next.cy;
-    out.cw = next.cw; out.ch = next.ch;
+    // Adopt tilt gradually too — snapping the deskew on/off between
+    // frames was another source of visible jumping.
+    out.angle = next.angle * a;
+    out.cx = out.x + out.w / 2; out.cy = out.y + out.h / 2;
+    out.cw = out.w; out.ch = out.h;
+  } else if (prev.angle !== undefined && Math.abs(prev.angle) > 0.008) {
+    out.angle = prev.angle * (1 - a);
+    out.cx = out.x + out.w / 2; out.cy = out.y + out.h / 2;
+    out.cw = out.w; out.ch = out.h;
   }
+  if (next.score !== undefined) out.score = next.score;
+  if (next.template !== undefined) out.template = next.template;
   return out;
 }
+
+// Do two boxes plausibly describe the same card in successive
+// detections? Centre within 7.5% of frame, size within ±25%, and
+// real overlap. Anything else is a different candidate — possibly
+// the card genuinely moved, possibly a book across the desk — and
+// must prove itself over consecutive detections before the locked
+// box (and the scan crop) follows it. v32 teleported the locked
+// box onto any far candidate instantly; that was both the jumping
+// and the scanning-things-that-aren't-cards.
+function trackBoxesAgree(a, b) {
+  if (!a || !b) return false;
+  const dcx = Math.abs((a.x + a.w / 2) - (b.x + b.w / 2));
+  const dcy = Math.abs((a.y + a.h / 2) - (b.y + b.h / 2));
+  if (dcx > 0.075 || dcy > 0.075) return false;
+  const wr = b.w / a.w, hr = b.h / a.h;
+  if (wr < 0.78 || wr > 1.28 || hr < 0.78 || hr > 1.28) return false;
+  const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  const inter = ix * iy;
+  return inter / (a.w * a.h + b.w * b.h - inter) >= 0.38;
+}
+
+function createTrackState() {
+  return {
+    box: null, locked: false, hits: 0, miss: 0,
+    stable: 0,          // consecutive agreeing detections on this box
+    scanReady: false,   // locked AND stable enough to scan from
+    pending: null, pendingN: 0,  // rival candidate proving itself
+    history: [],        // last ≤3 accepted detections (median target)
+    event: null         // 'locked' | 'switched' | 'released' this step
+  };
+}
+
+// One tracking step. Pure state machine (no DOM) so the harness can
+// drive it with synthetic detection sequences. Rules:
+//  - lock needs 3 mutually agreeing detections (was 2);
+//  - scanning needs a 4th agreeing detection (stability gate) —
+//    "steady" means the box agrees frame to frame, not that a
+//    shaking hand holds pixel-perfect still;
+//  - a disagreeing candidate never moves the locked box; it must
+//    agree with itself 3 detections running to take over, and
+//    scanning pauses while a rival is proving itself;
+//  - accepted detections are median-filtered (last 3) before
+//    smoothing, so one flickered edge line can't yank the box;
+//  - 4 misses release back to the centre guide, as before.
+function trackStep(st, det) {
+  st.event = null;
+  const usable = det && (det.template === undefined || det.template >= 0.38);
+  if (!usable) {
+    st.miss++;
+    st.stable = Math.min(st.stable, 2); // brief occlusion: re-prove quickly, don't restart
+    st.scanReady = false;
+    st.pending = null; st.pendingN = 0;
+    if (st.miss >= 4 && (st.locked || st.box)) {
+      st.box = null; st.locked = false; st.hits = 0; st.miss = 0;
+      st.history = [];
+      st.event = 'released';
+    }
+    return st;
+  }
+  st.miss = 0;
+  if (st.box && trackBoxesAgree(st.box, det)) {
+    st.pending = null; st.pendingN = 0;
+    st.history.push(det);
+    if (st.history.length > 3) st.history.shift();
+    const med = {};
+    for (const k of ['x', 'y', 'w', 'h']) {
+      const vals = st.history.map((d) => d[k]).sort((p, q) => p - q);
+      med[k] = vals[Math.floor(vals.length / 2)];
+    }
+    if (det.angle !== undefined) {
+      med.angle = det.angle; med.cx = det.cx; med.cy = det.cy;
+      med.cw = det.cw; med.ch = det.ch;
+    }
+    med.score = det.score; med.template = det.template;
+    st.box = st.locked || st.hits >= 1 ? smoothTrackBox(st.box, med) : med;
+    st.hits++;
+    st.stable++;
+    if (!st.locked && st.stable >= 3) {
+      st.locked = true;
+      st.event = 'locked';
+    }
+    st.scanReady = st.locked && st.stable >= 4;
+    return st;
+  }
+  // Disagreeing (or first-ever) candidate: it proves itself as a
+  // pending rival while the current box stays exactly where it was.
+  if (st.box && st.locked) st.stable = Math.min(st.stable, 2);
+  st.scanReady = false;
+  if (st.pending && trackBoxesAgree(st.pending, det)) {
+    st.pending = smoothTrackBox(st.pending, det);
+    st.pendingN++;
+  } else {
+    st.pending = Object.assign({}, det);
+    st.pendingN = 1;
+  }
+  if (!st.box) {
+    // Acquiring: show nothing until lock, but count agreement.
+    st.box = st.pending;
+    st.hits = st.pendingN;
+    st.stable = st.pendingN;
+    st.history = [det];
+    if (st.pendingN >= 3) {
+      st.locked = true;
+      st.event = 'locked';
+      st.pending = null; st.pendingN = 0;
+    }
+    st.scanReady = false;
+  } else if (st.pendingN >= 3) {
+    st.box = st.pending;
+    st.pending = null; st.pendingN = 0;
+    st.history = [det];
+    st.stable = 3;
+    if (!st.locked) st.event = 'locked';
+    else st.event = 'switched';
+    st.locked = true;
+    st.scanReady = false; // one more agreeing detection to scan
+  }
+  return st;
+}
 if (typeof window !== 'undefined') {
-  window.SpellbinderScanner = { detectCardRect, smoothTrackBox };
+  window.SpellbinderScanner = { detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep };
 }
 
 // The slice of the stream actually visible in the preview element
@@ -3920,7 +4198,7 @@ function paintTrackGuide() {
   if (!live.guideEl) live.guideEl = $('#live-guide');
   const guide = live.guideEl;
   if (!guide) return;
-  const box = live.trackLocked ? live.trackBox : null;
+  const box = live.track && live.track.locked ? live.track.box : null;
   if (box) {
     guide.style.left = (box.x * 100).toFixed(2) + '%';
     guide.style.top = (box.y * 100).toFixed(2) + '%';
@@ -3937,9 +4215,8 @@ function paintTrackGuide() {
 }
 
 function resetTracking() {
-  const wasLocked = live.trackLocked;
-  live.trackBox = null; live.trackHits = 0; live.trackMiss = 0;
-  live.trackLocked = false;
+  const wasLocked = live.track && live.track.locked;
+  live.track = createTrackState();
   if (wasLocked) live.burst = null;
   paintTrackGuide();
 }
@@ -3947,9 +4224,11 @@ function resetTracking() {
 // One detection pass on a 160px-wide copy of the visible frame —
 // a few tens of thousands of pixels, ~6 times a second, so it
 // costs the phone almost nothing next to the fingerprint bursts.
-// Two agreeing detections lock the box on; four misses in a row
-// release it back to the centre guide (brief occlusions and shake
-// ride through on the last known box).
+// v34: three agreeing detections lock the box on, a fourth makes it
+// scan-ready (stability gate), a disagreeing candidate must prove
+// itself three detections running before it can take the box over,
+// and four misses in a row release back to the centre guide (brief
+// occlusions and shake ride through on the last known box).
 function detectLiveCard() {
   if (!live.stream) return;
   const present = fpPresent;
@@ -3980,24 +4259,14 @@ function detectLiveCard() {
       gray[j] = (px[i] * 19595 + px[i + 1] * 38470 + px[i + 2] * 7471) >> 16;
     }
     const det = detectCardRect(gray, W, H);
-    if (det) {
-      const prev = live.trackBox;
-      const near = prev &&
-        Math.abs((det.x + det.w / 2) - (prev.x + prev.w / 2)) < 0.18 &&
-        Math.abs((det.y + det.h / 2) - (prev.y + prev.h / 2)) < 0.18;
-      live.trackBox = near ? smoothTrackBox(prev, det) : det;
-      live.trackHits = near ? live.trackHits + 1 : 1;
-      live.trackMiss = 0;
-      if (!live.trackLocked && live.trackHits >= 2) {
-        live.trackLocked = true;
-        live.burst = null; // crop source changed — start a clean burst
-      }
-    } else {
-      live.trackMiss++;
-      if (live.trackMiss >= 4 && (live.trackLocked || live.trackBox)) {
-        resetTracking();
-        return;
-      }
+    if (!live.track) live.track = createTrackState();
+    const wasScanReady = live.track.scanReady;
+    trackStep(live.track, det);
+    // Crop source changed (lock / rival takeover / release) or the
+    // stability gate closed mid-burst: start a clean burst so frames
+    // from two different regions never average together.
+    if (live.track.event || (wasScanReady && !live.track.scanReady)) {
+      live.burst = null;
     }
     paintTrackGuide();
   } catch (e) { /* detection must never break the scanner */ }
@@ -4007,10 +4276,15 @@ function detectLiveCard() {
 // locked (warped to a fixed size), else the measured centre guide
 // exactly as before v32.
 function liveSampleCrop(video, guide) {
-  if (live.trackLocked && live.trackBox) {
+  if (live.track && live.track.locked && live.track.box) {
+    // Locked but not yet stable (just locked, rival candidate
+    // proving itself, brief occlusion): pause sampling rather than
+    // scan a region that hasn't proven it's the card — and rather
+    // than fall back to the centre guide mid-lock.
+    if (!live.track.scanReady) return null;
     const vis = liveVisibleRect(video);
     if (vis) {
-      const b = live.trackBox;
+      const b = live.track.box;
       const insetX = b.w * 0.004, insetY = b.h * 0.004;
       const crop = {
         sx: vis.sx + (b.x + insetX) * vis.sw,

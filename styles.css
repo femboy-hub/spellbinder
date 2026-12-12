@@ -502,7 +502,7 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
    left/top/width/height in % of the stage). The short transition
    smooths the ~6/s detection updates into a glide; the green
    border + lighter dim say "locked on" vs the centre fallback. */
-.live-guide { transition: left .14s linear, top .14s linear, width .14s linear, height .14s linear; }
+.live-guide { transition: left .22s ease-out, top .22s ease-out, width .22s ease-out, height .22s ease-out; } /* v34: longer glide, less jump */
 .live-guide.tracking {
   aspect-ratio: auto;
   border-color: #35d07f;
