@@ -563,6 +563,14 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 }
 
 /* v39 same-name printing picker: scrollable, phone-friendly rows,
-   no horizontal scrolling, big tap targets. */
+   no horizontal scrolling, big tap targets. v40: the button sits
+   under the card name/printing, full-width and accent-outlined —
+   in the bottom ghost-button row it was below the fold on a phone
+   and Jakson never saw it. */
+.fp-same-btn {
+  margin-top: .55rem; width: 100%; min-height: 48px;
+  border: 1px solid var(--accent); color: var(--accent);
+  background: transparent; font-weight: 700;
+}
 .fp-same-rows { max-height: 46dvh; overflow-y: auto; display: grid; gap: .4rem; }
 .fp-same-row { width: 100%; box-sizing: border-box; min-height: 64px; text-align: left; }

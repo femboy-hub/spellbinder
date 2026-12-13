@@ -3455,6 +3455,44 @@ const FP_WEAK_D = 26;
 const FP_SAMPLE_MS = 300;
 const FP_BURST = 3;          // frames averaged into one hash
 
+// Best-frame weighting (v40, Jakson's design: "scanner finds card,
+// takes the best picture it can, sends that into the database").
+// The burst used to pixel-average its 3 frames blindly, so one
+// glare-blown or motion-blurred frame dragged the hash with it.
+// Each frame is now scored and the average is quality-weighted:
+// sharpness = mean luminance gradient on a coarse grid (blur
+// flattens gradients), glare = share of blown-white samples
+// (sleeve glare washes the art out). Weight is relative within
+// the burst — a low-texture card scores low on every frame and
+// the normalised average is unchanged — while a single bad frame
+// in a good burst is downweighted to near-nothing instead of a
+// third of the hash. Same burst length, same cadence, same hash:
+// no extra waiting, presentation rules untouched. Pure function
+// of the crop pixels so the harness can score synthetic frames.
+function fpFrameQuality(px, w, h) {
+  const step = 3; // fine detail (text/art edges) is what blur kills
+  let gradSum = 0, gradN = 0, glareN = 0, n = 0;
+  for (let y = step; y < h - step; y += step) {
+    const row = y * w;
+    for (let x = step; x < w - step; x += step) {
+      const i = (row + x) * 4;
+      const lum = px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
+      const lumR = px[i + step * 4] * 0.299 + px[i + step * 4 + 1] * 0.587 + px[i + step * 4 + 2] * 0.114;
+      const lumD = px[i + step * w * 4] * 0.299 + px[i + step * w * 4 + 1] * 0.587 + px[i + step * w * 4 + 2] * 0.114;
+      gradSum += Math.abs(lumR - lum) + Math.abs(lumD - lum);
+      gradN++;
+      if (lum > 238) glareN++;
+      n++;
+    }
+  }
+  if (!n) return 1;
+  const sharp = gradSum / Math.max(1, gradN);      // ~2*mean |gradient|
+  const glare = glareN / n;                        // blown-white share
+  const weight = Math.max(0.12, Math.min(1, sharp / 55)) *
+    (1 - Math.min(0.85, glare * 10));
+  return Math.max(0.05, weight);
+}
+
 // Match-strength wording (v15, finalize Q3): members decide from a
 // word, not a raw Hamming distance — Strong / Close / Weak mapped
 // from the same thresholds the presentation logic already uses, with
@@ -3929,6 +3967,56 @@ function cardTemplateScore(gray, w, h, box) {
   return Math.max(0, Math.min(1, score));
 }
 
+// Border-ring vs frame-ring score on its own (v40), same sampling
+// as the ring term inside cardTemplateScore. It peaks when the box
+// sides sit on the true card outline (uniform border ring against
+// the frame ring), is low on an inner-frame box (frame against
+// frame/content), and collapses when the box overshoots into the
+// desk (desk against desk/border). The template total oscillates
+// with box scale (band aliasing) and can keep rising past the
+// outline on blurred/washed cards, so scale refinement judges
+// growth by template + 0.3 * ring — the ring term is what stops
+// the walk at the outline. Full-art cards have a weak ring at
+// every scale, which is fine: a flat term changes nothing.
+function cardRingScore(gray, w, h, box) {
+  const angled = box.angle !== undefined && box.cx !== undefined;
+  const cos = angled ? Math.cos(box.angle) : 1;
+  const sin = angled ? Math.sin(box.angle) : 0;
+  function sample(u, v) {
+    let x, y;
+    if (angled) {
+      const dx = (u - 0.5) * box.cw * w, dy = (v - 0.5) * box.ch * h;
+      x = box.cx * w + dx * cos - dy * sin;
+      y = box.cy * h + dx * sin + dy * cos;
+    } else {
+      x = (box.x + u * box.w) * w;
+      y = (box.y + v * box.h) * h;
+    }
+    x = Math.max(0, Math.min(w - 1, Math.round(x)));
+    y = Math.max(0, Math.min(h - 1, Math.round(y)));
+    return gray[y * w + x];
+  }
+  function stats(u0, u1, v0, v1, nu, nv) {
+    let sum = 0, sum2 = 0, n = 0;
+    for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+      const val = sample(u0 + (u1 - u0) * (nu === 1 ? 0.5 : i / (nu - 1)),
+                         v0 + (v1 - v0) * (nv === 1 ? 0.5 : j / (nv - 1)));
+      sum += val; sum2 += val * val; n++;
+    }
+    const mean = sum / n;
+    return { mean, std: Math.sqrt(Math.max(0, sum2 / n - mean * mean)) };
+  }
+  const borderL = stats(0.008, 0.034, 0.04, 0.96, 2, 24);
+  const borderR = stats(0.966, 0.992, 0.04, 0.96, 2, 24);
+  const frameL = stats(0.045, 0.070, 0.04, 0.96, 2, 24);
+  const frameR = stats(0.930, 0.955, 0.04, 0.96, 2, 24);
+  const borderMean = (borderL.mean + borderR.mean) / 2;
+  const frameMean = (frameL.mean + frameR.mean) / 2;
+  const borderStd = (borderL.std + borderR.std) / 2;
+  return Math.min(1, Math.abs(borderMean - frameMean) / 52) * 0.65 +
+    (1 - Math.min(1, borderStd / 46)) * 0.35;
+}
+
 // Pure detection on a grayscale plane -> { x, y, w, h, score } in
 // frame fractions, or null. Edge-projection method: vertical-edge
 // strength is summed per column and horizontal-edge strength per
@@ -4065,35 +4153,94 @@ function detectCardRect(gray, w, h) {
     });
     if (!dup) distinct.push(c);
   }
+  // (v40 note: a size-aware dedup that kept inner-frame and
+  // full-outline variants side by side was tried and reverted —
+  // size variants crowded the larger outline candidate out of the
+  // distinct list on tilted cards. The scale refinement below is
+  // what recovers the full outline from an inner-frame winner.)
   // Judge each candidate's interior against the MTG layout. A clean
   // rectangle with no card structure inside is rejected however
   // strong its outline; a real card in poor light can still pass on
   // outline + stability with a modest template score.
-  let best = null;
+  let best = null, bestPassing = null;
   for (const c of distinct) {
     c.template = cardTemplateScore(gray, w, h, c);
     c.final = c.score * 0.68 + c.template * 0.32;
-    if (c.template < 0.28 || c.final < 0.56) continue; // v35: real-card-first gates
     if (!best || c.final > best.final) best = c;
+    if (c.template >= 0.28 && c.final >= 0.56 && // v35: real-card-first gates
+        (!bestPassing || c.final > bestPassing.final)) bestPassing = c;
   }
-  // v36 tight-fit refinement: if a centred shrink of the winning
-  // box scores clearly better against the card layout, the winner
-  // was oversized (desk margin included) — take the tight box.
-  // A truly tight box only loses layout when shrunk, so real cards
-  // (incl. glare/finger/blur) are untouched.
+  // v40 scale refinement (Jakson: "it doesn't lock onto the outline
+  // of the card only like the picture like where the words are and
+  // so it's cutting off like the sides of the cards"). When the
+  // border blends into the desk (black border on a dark surface,
+  // white border on a bright one, sleeve wash), the crisp inner
+  // frame/art/text edges outscore the true outline, and the winner
+  // is an inner rectangle cropping the card's sides. The layout
+  // template knows better — it scores the full outline higher —
+  // but the axis path never tried GROWING the winner (the tilted
+  // path has since v38), and v36's tight-fit shrink then shrank
+  // the inner winner further onto the art/text. So: walk the
+  // winner outward in steps around its centre, keeping each step
+  // only while template + ring keeps improving, and stop at the
+  // first step that doesn't (template alone overshoots at large
+  // growth; the ring term collapses past the outline). Only if growth
+  // earns nothing may the v36 tight-fit shrink run, and then with
+  // a stricter margin than v36's — an inner winner shrinks onto
+  // the art with a modest template gain, an oversized desk-margin
+  // box gains a lot. Gates are applied AFTER refinement, so a
+  // washed card whose inner winner sat under the gate can be
+  // rescued by its full outline; a non-card rectangle still has
+  // to pass the same gates at its refined size.
   if (best && best.angle === undefined) {
-    let tight = best;
-    for (const k of [0.94, 0.88, 0.82]) {
-      const cx = best.x + best.w / 2, cy = best.y + best.h / 2;
+    const cx = best.x + best.w / 2, cy = best.y + best.h / 2;
+    // Judged by template + 0.3 * ring (see cardRingScore): the ring
+    // term peaks at the true outline and collapses in overshoot,
+    // which the template total alone does not reliably do.
+    const scaleScore = (b) => b.template + 0.3 * cardRingScore(gray, w, h, b);
+    let refined = best, refinedScore = scaleScore(best), grew = false;
+    for (const k of [1.07, 1.15, 1.23, 1.32]) {
       const cand = { x: cx - best.w * k / 2, y: cy - best.h * k / 2,
                      w: best.w * k, h: best.h * k, score: best.score };
+      if (cand.x < -0.02 || cand.y < -0.02 ||
+          cand.x + cand.w > 1.02 || cand.y + cand.h > 1.02) break;
       cand.template = cardTemplateScore(gray, w, h, cand);
-      if (cand.template >= tight.template + 0.015) {
+      const candScore = scaleScore(cand);
+      if (candScore < refinedScore + 0.008) break;
+      // Overshoot guard: a grown box whose sides sit in open desk
+      // has ~no edge support along them, while a grown box landing
+      // on the true outline keeps some even when the border blends
+      // into the desk (weak edge + noise). Without this, a white
+      // border on a dark desk overshoots: the ring term peaks with
+      // desk against white border, past the outline.
+      const gl = Math.round(cand.x * w), gr = Math.round((cand.x + cand.w) * w);
+      const gt = Math.round(cand.y * h), gb = Math.round((cand.y + cand.h) * h);
+      const gs = [sideSupport(true, gl, gt, gb), sideSupport(true, gr, gt, gb),
+                  sideSupport(false, gt, gl, gr), sideSupport(false, gb, gl, gr)]
+        .sort((a, b) => b - a);
+      if ((gs[0] + gs[1] + gs[2]) / 3 < 0.02) break;
+      cand.final = cand.score * 0.68 + cand.template * 0.32;
+      refined = cand; refinedScore = candScore; grew = true;
+    }
+    if (!grew) {
+      for (const k of [0.94, 0.88, 0.82]) {
+        const cand = { x: cx - best.w * k / 2, y: cy - best.h * k / 2,
+                       w: best.w * k, h: best.h * k, score: best.score };
+        cand.template = cardTemplateScore(gray, w, h, cand);
+        const candScore = scaleScore(cand);
+        if (candScore < refinedScore + 0.03) break;
         cand.final = cand.score * 0.68 + cand.template * 0.32;
-        tight = cand;
+        refined = cand; refinedScore = candScore;
       }
     }
-    best = tight;
+    // Rescue guard: refinement may lift a below-gate winner over
+    // the gates only when its outline was already crisp (score
+    // ≥ 0.85 — a washed card's inner frame). Without this, growth
+    // also rescued desk rectangles (square tile, envelope in the
+    // false-scene harness: 5/12 → 7/12 false locks).
+    const rescued = best !== bestPassing && best.score < 0.85;
+    best = (!rescued && refined.template >= 0.28 && refined.final >= 0.56)
+      ? refined : bestPassing;
   }
   // Upright cards score 0.84+ here; a tilted card's axis-aligned
   // outline is weak (~0.75), so only then pay for the tilted search.
@@ -4121,8 +4268,14 @@ function detectCardRect(gray, w, h) {
     }
     if (tilted.template >= 0.40 && tilted.final >= 0.57 && // v38: wider angle search must not lock desk rectangles
         (!best || tilted.final > best.final + 0.03 ||
-         (best.template < 0.44 && tilted.template > best.template + 0.04 &&
-          tilted.final > best.final - 0.02))) return tilted;
+         // v40: axis scale refinement raises a tilted card's axis
+         // box final, which used to let it outvote the deskewed
+         // tilted candidate and crop the card axis-aligned. When
+         // the axis template is weak (tilted territory), a tilted
+         // candidate with a clearly better layout wins on a
+         // smaller final margin.
+         (best.template < 0.44 && tilted.template > best.template + 0.02 &&
+          tilted.final > best.final - 0.06))) return tilted;
   }
   return best;
 }
@@ -4273,8 +4426,15 @@ function detectTiltedCard(gray, w, h) {
     // often an INNER rectangle (art/text frame) at roughly the
     // card's angle; scaled up to the real card it template-scores
     // far better. Judge each candidate at its own size and grown
-    // 18% / 36% around its centre, both orientations.
-    for (const k of [1, 1.18, 1.36]) {
+    // around its centre, both orientations. v40: per candidate,
+    // take the SMALLEST grown size whose template + ring score is
+    // near that candidate's best — template alone keeps rising
+    // past the true outline on washed/blurred cards (independent
+    // judging overshot to 1.28x card width), while stopping at
+    // the first template dip strands the right-angle candidate
+    // at inner size. Smallest-near-best threads both.
+    const sized = [];
+    for (const k of [1, 1.08, 1.16, 1.25, 1.36]) {
       const c = Object.assign({}, base);
       if (k !== 1) {
         c.cw = base.cw * k; c.ch = base.ch * k;
@@ -4288,8 +4448,14 @@ function detectTiltedCard(gray, w, h) {
       const flipped = Object.assign({}, c, { angle: c.angle + Math.PI });
       const flippedTpl = cardTemplateScore(gray, w, h, flipped);
       if (flippedTpl > c.template) { c.angle = flipped.angle; c.template = flippedTpl; }
+      c.scaleScore = c.template + 0.3 * cardRingScore(gray, w, h, c);
       c.final = c.score * 0.45 + c.template * 0.55; // v38: layout outweighs outline for tilted candidates
-      if (!winner || c.final > winner.final) winner = c;
+      sized.push(c);
+    }
+    if (sized.length) {
+      const maxScale = Math.max(...sized.map((c) => c.scaleScore));
+      const pick = sized.find((c) => c.scaleScore >= maxScale - 0.02);
+      if (!winner || pick.final > winner.final) winner = pick;
     }
   }
   return winner;
@@ -4580,11 +4746,25 @@ function trackStep(st, det) {
   if (st.box && trackBoxesAgree(st.box, det)) {
     st.pending = null; st.pendingN = 0;
     st.history.push(det);
-    if (st.history.length > 3) st.history.shift();
+    if (st.history.length > 5) st.history.shift();
     const med = {};
-    for (const k of ['x', 'y', 'w', 'h']) {
-      const vals = st.history.map((d) => d[k]).sort((p, q) => p - q);
+    // Position: median of the last 3 (one flickered edge line
+    // can't yank the box). Size: MEAN of the last 5 — v40 (Jakson:
+    // "I still see the box like flipping a bunch"): when detections
+    // alternate inner-frame/outer-outline, a median-of-3 flips
+    // with the alternation and the drawn box pulses every
+    // detection (18 width direction changes in 20 alternating
+    // detections in the harness); a mean settles between the two
+    // and holds still, while a sustained genuine size change
+    // (card moving closer/farther) still walks through in a few
+    // detections, bounded by the smoothing clamp and anchor cap.
+    const recent3 = st.history.slice(-3);
+    for (const k of ['x', 'y']) {
+      const vals = recent3.map((d) => d[k]).sort((p, q) => p - q);
       med[k] = vals[Math.floor(vals.length / 2)];
+    }
+    for (const k of ['w', 'h']) {
+      med[k] = st.history.reduce((s, d) => s + d[k], 0) / st.history.length;
     }
     if (det.angle !== undefined) {
       med.angle = det.angle; med.cx = det.cx; med.cy = det.cy;
@@ -4659,7 +4839,7 @@ function trackStep(st, det) {
   return st;
 }
 if (typeof window !== 'undefined') {
-  window.SpellbinderScanner = { detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings };
+  window.SpellbinderScanner = { detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings, fpFrameQuality };
 }
 
 // The slice of the stream actually visible in the preview element
@@ -5259,7 +5439,7 @@ function sampleLiveFrame() {
       } else {
         live.burstSum.fill(0);
       }
-      live.burst = { sum: live.burstSum, n: 0, w: W, h: H, tracked: crop.tracked };
+      live.burst = { sum: live.burstSum, n: 0, wSum: 0, w: W, h: H, tracked: crop.tracked };
     }
     // The burst object is held in a local for the rest of the
     // frame: the old code re-read live.burst for the sum, the
@@ -5279,9 +5459,13 @@ function sampleLiveFrame() {
     // The buffers keep their RGBA layout; the alpha slots are
     // simply never written and stay 0. px.length is W*H*4, always
     // a multiple of 4, so j+2 is always in bounds.
+    // v40: weighted by frame quality (fpFrameQuality) so the
+    // best picture in the burst carries the hash.
+    const frameW = fpFrameQuality(px, W, H);
     for (let j = 0; j < px.length; j += 4) {
-      sum[j] += px[j]; sum[j + 1] += px[j + 1]; sum[j + 2] += px[j + 2];
+      sum[j] += px[j] * frameW; sum[j + 1] += px[j + 1] * frameW; sum[j + 2] += px[j + 2] * frameW;
     }
+    burst.wSum += frameW;
     burst.n++;
     if (burst.n < FP_BURST) { live.busy = false; return; }
     // Same reuse for the averaged-pixel buffer: every R, G and B
@@ -5296,15 +5480,10 @@ function sampleLiveFrame() {
     // Multiply by one reciprocal instead of dividing per element:
     // this loop runs over every byte of the crop once per burst,
     // and a division is several times the cost of a multiplication.
-    // The result is identical: live.burst.n is always FP_BURST (3)
-    // here — the accumulation above returns until n reaches it and
-    // the burst is reset right after averaging — and every sum is a
-    // whole number ≤ 765, so each average is a whole number of
-    // thirds whose fractional part (0, 1/3 or 2/3) is never near
-    // the .5 rounding boundary of the clamped-byte conversion;
-    // sum * (1/3) lands within a float epsilon of sum / 3 and
-    // converts to the same byte (verified exhaustively, 0..765).
-    const invN = 1 / burst.n;
+    // v40: the divisor is the burst's total quality weight, not
+    // the frame count — equal-quality frames weight equally and
+    // the average is the old plain average.
+    const invN = 1 / Math.max(0.05, burst.wSum);
     for (let j = 0; j < sum.length; j += 4) {
       avg[j] = sum[j] * invN;
       avg[j + 1] = sum[j + 1] * invN;
@@ -6058,8 +6237,19 @@ function renderFpPresent() {
           (tieLine
             ? '<div class="muted small">' + esc(tieLine) + '</div>' : '') +
           checkLine +
+          // v40 (Jakson: "not seeing the button on the found card
+          // screen showing up"): the same-name picker sat in the
+          // bottom button row as a muted ghost button — under the
+          // big card art, finish/qty/binder fields and hint text,
+          // it was below the fold on his phone. It now sits
+          // directly under the name/printing, full-width and
+          // accent-outlined, visible without scrolling; the list
+          // opens right beneath it. Still hidden once filed.
+          (present.filed ? '' :
+            '<button type="button" class="btn fp-same-btn" data-fp-same>Wrong printing? Same name — pick by number</button>') +
         '</div>' +
       '</div>' +
+      '<div data-fp-same-list hidden></div>' +
       '<div class="fp-owned-banner" data-fp-owned hidden></div>' +
       '<div class="row wrap gap" style="margin-top:.6rem">' +
         '<label class="field inline"><span>Finish</span><select data-fp-finish>' +
@@ -6076,10 +6266,7 @@ function renderFpPresent() {
           : '<button type="button" class="btn btn-accent" data-fp-file>File</button>') +
         '<button type="button" class="btn btn-ghost" data-fp-dismiss>' +
           (present.source === 'live' ? '← Back to camera' : 'Dismiss') + '</button>' +
-        (present.filed ? '' :
-          '<button type="button" class="btn btn-ghost" data-fp-same>Same name — pick printing</button>') +
       '</div>' +
-      '<div data-fp-same-list hidden></div>' +
       (binders.length ? '' : '<p class="muted small">You have no binder yet — create one on the home page first.</p>') +
       '<p class="error" data-fp-error hidden></p>' +
     '</div>';
@@ -6091,7 +6278,7 @@ function renderFpPresent() {
     if (!box) return;
     box.hidden = !box.hidden;
     sameBtn.textContent = box.hidden
-      ? 'Same name — pick printing' : 'Hide same-name printings';
+      ? 'Wrong printing? Same name — pick by number' : 'Hide same-name printings';
     if (!box.hidden) renderFpSameList(wrap, present, m);
   });
   wrap.querySelector('[data-fp-dismiss]').addEventListener('click', () => dismissFpPresent(fpPresent.source));
