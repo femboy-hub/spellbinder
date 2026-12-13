@@ -1414,6 +1414,22 @@ function scanOwnedQty(scryfallId, finish) {
   return finish === 'nonfoil' ? e.byFinish.nonfoil : e.byFinish.foil;
 }
 
+/* Duplicate banner quantity (v37): the banner warns about copies
+   owned BEFORE this presentation was filed, never the copy just
+   filed. The presentation snapshots its pre-filing quantities
+   (ownedBefore, captured in renderFpPresent while unfiled); once
+   filed, the banner hides entirely and "Filed ✓" is the state —
+   filing invalidates the owned cache and re-renders, and the
+   refetched count includes the just-filed copy, which used to
+   warn Jakson about himself. A fresh presentation of the same
+   card snapshots anew, so a genuine rescan still warns. */
+function fpOwnedBannerQty(present, ownedQty, finish) {
+  if (!present || present.filed) return 0;
+  const snap = present.ownedBefore;
+  if (snap) return finish === 'nonfoil' ? snap.nonfoil : snap.foil;
+  return ownedQty || 0;
+}
+
 async function runLookupQuery(q) {
   const box = $('#lookup-results');
   const status = $('#lookup-status');
@@ -5366,7 +5382,7 @@ async function presentFpMatch(entry, source) {
   // exactly what each repeated read returned, including the fetch
   // after the binder-load await below.
   const mId = m.id;
-  fpPresent = { source, i: entryI, d: entry.d, filed: false, card: null, sel: null };
+  fpPresent = { source, i: entryI, d: entry.d, filed: false, card: null, sel: null, ownedBefore: null };
   if (source === 'live') {
     // v35 found feedback: short buzz + flash, big-card screen.
     try { if (navigator.vibrate) navigator.vibrate(60); } catch (e) {}
@@ -5650,11 +5666,22 @@ function renderFpPresent() {
   // finish is already in the collection, say so before filing — a
   // banner, never a block; a legitimate second copy files in the
   // same one tap. Re-paints when the finish pick changes.
+  // v37: snapshot the owned quantities on this presentation before
+  // filing, and never paint the banner from a post-filing count —
+  // filing drops the owned cache and re-renders, so a live re-read
+  // counts the copy just filed and warns about itself. Once filed,
+  // "Filed ✓" replaces the warning.
   const fpOwnedEl = wrap.querySelector('[data-fp-owned]');
   const fpFinishSel = wrap.querySelector('[data-fp-finish]');
   const paintFpOwned = () => {
     if (!fpOwnedEl || !fpFinishSel) return;
-    const qty = scanOwnedQty(m.id, fpFinishSel.value);
+    if (!present.filed && !present.ownedBefore && lookupOwnedCache) {
+      present.ownedBefore = {
+        foil: scanOwnedQty(m.id, 'foil'),
+        nonfoil: scanOwnedQty(m.id, 'nonfoil')
+      };
+    }
+    const qty = fpOwnedBannerQty(present, scanOwnedQty(m.id, fpFinishSel.value), fpFinishSel.value);
     if (qty > 0) {
       fpOwnedEl.textContent = 'Already in your collection — filing this adds another copy ' +
         '(you have ×' + qty + ' of this printing in ' +
