@@ -102,6 +102,17 @@ const THEME_SWATCHES = {
   text: ['#f2ede1', '#f2f2f7', '#e9effc', '#f7e8f3', '#e6f4ec', '#fdeee6', '#f5f5f5', '#3b2d5b', '#1c1c26']
 };
 const LANG_NAMES = { en: 'EN', ja: 'JA', de: 'DE', fr: 'FR', es: 'ES', it: 'IT', pt: 'PT', ko: 'KO', ru: 'RU', zhs: 'ZH-S', zht: 'ZH-T', he: 'HE', la: 'LA', grc: 'GR', ar: 'AR', sa: 'SA', px: 'PX', qya: 'QYA', tlh: 'TLH' };
+// v42: full language names for the language picker — EVERY language a
+// printing exists in is offered (Japanese FIN, Klingon TRK, …), never
+// a hardcoded short list; unknown codes fall back to the code itself.
+const LANG_FULL = { en: 'English', ja: 'Japanese', de: 'German', fr: 'French',
+  es: 'Spanish', it: 'Italian', pt: 'Portuguese', ko: 'Korean', ru: 'Russian',
+  zhs: 'Chinese (Simplified)', zht: 'Chinese (Traditional)', he: 'Hebrew',
+  la: 'Latin', grc: 'Ancient Greek', ar: 'Arabic', sa: 'Sanskrit',
+  px: 'Phyrexian', ph: 'Phyrexian', qya: 'Quenya', tlh: 'Klingon', dw: 'Dwarvish' };
+function langFullName(code) {
+  return LANG_FULL[code] || String(code || 'en').toUpperCase();
+}
 
 let noticeTimer = null;
 function showNotice(msg, ms) {
@@ -3631,6 +3642,7 @@ function aiFinderOn() {
 const aiFinder = {
   scriptPromise: null, busy: false, lastCheck: 0, quad: null, agree: 0,
   partial: false, failed: false, canvas: null, ctx: null, timingEl: null,
+  quadAt: 0, // when the quad was last confirmed by a model check (v42)
 };
 function loadCardfinderScript() {
   if (window.SpellbinderCardfinder) return Promise.resolve(true);
@@ -3662,14 +3674,14 @@ function aiFinderTiming(text) {
 }
 function aiFinderReset() {
   aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = false;
-  aiFinder.busy = false; aiFinder.lastCheck = 0;
+  aiFinder.busy = false; aiFinder.lastCheck = 0; aiFinder.quadAt = 0;
   aiFinderTiming('');
 }
 // Capture the visible frame (max 960px on the long side) as pixels.
-function aiCaptureFrame(video) {
+function aiCaptureFrame(video, maxSide) {
   const vis = liveVisibleRect(video);
   if (!vis) return null;
-  const scale = Math.min(1, 960 / Math.max(vis.sw, vis.sh));
+  const scale = Math.min(1, (maxSide || 960) / Math.max(vis.sw, vis.sh));
   const W = Math.max(2, Math.round(vis.sw * scale));
   const H = Math.max(2, Math.round(vis.sh * scale));
   if (!aiFinder.canvas) { aiFinder.canvas = document.createElement('canvas'); aiFinder.ctx = null; }
@@ -3700,7 +3712,7 @@ function aiDetectTick(video) {
     return false;
   }
   const now = performance.now();
-  if (aiFinder.busy || now - aiFinder.lastCheck < 1000) return !!aiFinder.quad;
+  if (aiFinder.busy || now - aiFinder.lastCheck < 400) return !!aiFinder.quad;
   const frame = aiCaptureFrame(video);
   if (!frame) return false;
   aiFinder.busy = true;
@@ -3713,9 +3725,28 @@ function aiDetectTick(video) {
     if (res.status === 'ok' && res.det) {
       const box = aiQuadBox(res.det.corners);
       const prev = aiFinder.quad ? aiQuadBox(aiFinder.quad) : null;
-      const near = prev && Math.hypot(box.cx - prev.cx, box.cy - prev.cy) < 0.08;
+      // v42: agreement is per-corner, not just centre — a quad whose
+      // corners jump while its centre sits still warps a different
+      // art window every check. Agreeing quads are averaged (EMA) so
+      // the outline the burst warps with stops jittering.
+      let cornerErr = Infinity;
+      if (aiFinder.quad) {
+        cornerErr = Math.sqrt(res.det.corners.reduce((sum, c, i) =>
+          sum + (c[0] - aiFinder.quad[i][0]) ** 2 +
+                (c[1] - aiFinder.quad[i][1]) ** 2, 0) / 4);
+      }
+      const near = prev && Math.hypot(box.cx - prev.cx, box.cy - prev.cy) < 0.08 &&
+        cornerErr < 0.035;
       aiFinder.agree = near ? aiFinder.agree + 1 : 1;
-      aiFinder.quad = res.det.corners;
+      if (prev && Math.hypot(box.cx - prev.cx, box.cy - prev.cy) > 0.18) {
+        live.hold = null; live.burst = null; // a different card moved in
+      }
+      aiFinder.quad = near
+        ? res.det.corners.map((c, i) => [
+            aiFinder.quad[i][0] * 0.5 + c[0] * 0.5,
+            aiFinder.quad[i][1] * 0.5 + c[1] * 0.5])
+        : res.det.corners;
+      aiFinder.quadAt = performance.now();
       aiFinder.partial = false;
       if (!live.track) live.track = createTrackState();
       live.track.locked = true;
@@ -3742,19 +3773,54 @@ function aiDetectTick(video) {
   });
   return !!aiFinder.quad || aiFinder.partial;
 }
-// Straightened pixels for the burst when the AI quad is scan-ready,
-// else null (caller uses the v40 crop).
-function aiSamplePixels(video) {
+// v42 AI naming: hash the straightened card at three outline insets
+// (-1%, exact, +1%) and keep each printing's BEST distance across
+// them. Jakson live 2026-12-13: v41 found the card but named it
+// worse than v40 — one exact warp trusts the outline to the pixel,
+// and the fingerprint art window shifts enough at a 1-2% outline
+// error to lose the card (exam: exact warp 10/46 top-1 name,
+// multi-inset 13/46; burst-averaging frames warped with a stale
+// quad was worse still, so AI mode no longer burst-averages — each
+// sample is one frame, three hashes, and the held-result votes
+// across samples exactly as before). Returns an fpSearch-shaped
+// { top, tieCount } or null to fall through to the v40 crop.
+function aiSampleResult(video) {
   if (!aiFinderOn() || aiFinder.failed || !aiFinder.quad) return null;
   if (!live.track || !live.track.scanReady) return null;
+  // A quad the model has not re-confirmed recently is stale: the
+  // hand has moved since, and warping today's frame with it shifts
+  // the art window. Wait for the next check instead of naming junk.
+  if (performance.now() - aiFinder.quadAt > 2500) return null;
   const cf = window.SpellbinderCardfinder;
   if (!cf || !cf.ready()) return null;
-  const frame = aiCaptureFrame(video);
+  const frame = aiCaptureFrame(video, 1280);
   if (!frame) return null;
-  const px = cf.warpQuad(frame, aiFinder.quad, FP_TRACK_W, FP_TRACK_H);
-  return px ? { px, w: FP_TRACK_W, h: FP_TRACK_H } : null;
+  const bestByI = new Map();
+  let tieCount = 1;
+  for (const inset of [-0.01, 0, 0.01]) {
+    // 252x352: exam-identical naming to 504x704 (12/46 top-1,
+    // 14/46 top-5 both) at a third of the warp cost — three insets
+    // must fit the 300ms sample tick on a phone.
+    const px = cf.warpQuad(frame, aiFinder.quad, 252, 352, inset);
+    if (!px) continue;
+    const h = window.Fingerprint.hashCardImage(px, 252, 352);
+    const res = fpSearch(h.hi, h.lo, 10);
+    for (const t of res.top) {
+      const cur = bestByI.get(t.i);
+      if (cur === undefined || t.d < cur) bestByI.set(t.i, t.d);
+    }
+    if (res.top.length && res.tieCount > 1) {
+      // Remember a real whole-pack tie at this hash's best distance;
+      // resolved against the aggregated best below.
+      tieCount = Math.max(tieCount, res.tieCount);
+    }
+  }
+  if (!bestByI.size) return null;
+  const top = Array.from(bestByI, ([i, d]) => ({ i, d }))
+    .sort((a, b) => a.d - b.d).slice(0, 10);
+  const aggTies = top.filter((t) => t.d === top[0].d).length;
+  return { top, tieCount: Math.max(aggTies, top[0].d <= FP_STRONG_D ? 1 : tieCount) };
 }
-
 let photoCandidates = [];             // photo path's latest top matches
 let photoCandidatesEl = null;         // cached #photo-candidates element (static in index.html, reused per paint)
 let photoStatusEl = null;             // cached #photo-status element (static in index.html, reused per status update)
@@ -5073,7 +5139,7 @@ function trackStep(st, det) {
   return st;
 }
 if (typeof window !== 'undefined') {
-  window.SpellbinderScanner = { detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings, fpFrameQuality };
+  window.SpellbinderScanner = { detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings, fpFrameQuality, langFullName, fpMetaFromCard, fpFetchLanguages };
 }
 
 // The slice of the stream actually visible in the preview element
@@ -5625,13 +5691,18 @@ function sampleLiveFrame() {
   if (!guide) return;
   live.busy = true;
   try {
-    // AI trial: straighten by the AI quad when scan-ready; else the
-    // v40 tracked crop exactly as before.
+    // AI trial (v42): multi-inset hash of the straightened card,
+    // aggregated in aiSampleResult — no burst averaging (frames
+    // warped with a seconds-old quad average into a shifted art
+    // window). Held-result voting across samples is unchanged.
+    const aiRes = aiSampleResult(video);
+    if (aiRes) {
+      handleLiveSample(aiRes);
+      live.busy = false;
+      return;
+    }
     let px, W, H, tracked, tryFlip = false;
-    const aiPx = aiSamplePixels(video);
-    if (aiPx) {
-      px = aiPx.px; W = aiPx.w; H = aiPx.h; tracked = true;
-    } else {
+    {
       const crop = liveSampleCrop(video, guide);
       if (!crop) { live.busy = false; return; }
       if (!live.canvas) { live.canvas = document.createElement('canvas'); live.ctx = null; }
@@ -6096,7 +6167,21 @@ function paintFpCandidates(source) {
   fpCandidatesSig[source] = paintSig;
 }
 
-async function presentFpMatch(entry, source) {
+// v42 language picker: a presented printing may be a language
+// version that is NOT in the fingerprint pack (e.g. Japanese FIN —
+// the pack holds the English printing whose art matched). Such a
+// presentation carries its own meta record (from Scryfall) instead
+// of a pack index; filing, rendering and the same-name list all
+// read through fpPresentMeta so the chosen language is what files.
+function fpPresentMeta(present) {
+  return present.meta || live.pack.meta[present.i];
+}
+function fpMetaFromCard(card) {
+  return { id: card.id, name: card.name, set: card.set,
+    cn: card.collector_number, lang: card.lang || 'en',
+    printed_name: card.printed_name || null };
+}
+async function presentFpMatch(entry, source, metaOverride, cardOverride, keepSel) {
   // The entry's index is read once here and reused for the
   // presentation record and the Scryfall callback's identity
   // check below: the old code re-read entry.i at all three sites
@@ -6107,7 +6192,7 @@ async function presentFpMatch(entry, source) {
   // holds exactly what each repeated read returned, including
   // in the callback, which runs after the fetch.
   const entryI = entry.i;
-  const m = live.pack.meta[entryI];
+  const m = metaOverride || live.pack.meta[entryI];
   // The presented printing's id is read once here and reused for
   // the suppression assignment below and the Scryfall fetch at the
   // end: the old code re-read m.id at both sites per presentation.
@@ -6121,11 +6206,13 @@ async function presentFpMatch(entry, source) {
   // snapshot the post-filing owned count and warned about the copy
   // just filed. Carry the filed state (and pre-filing snapshot) over.
   const prevPresent = fpPresent;
-  const carryFiled = !!(prevPresent && prevPresent.filed && prevPresent.i === entryI);
+  const carryFiled = !!(prevPresent && prevPresent.filed && prevPresent.i === entryI &&
+    fpPresentMeta(prevPresent).id === m.id);
   fpPresent = { source, i: entryI, d: entry.d,
+    meta: metaOverride || null,
     filed: carryFiled,
-    card: carryFiled ? prevPresent.card : null,
-    sel: carryFiled ? prevPresent.sel : null,
+    card: cardOverride || (carryFiled ? prevPresent.card : null),
+    sel: keepSel || (carryFiled ? prevPresent.sel : null),
     ownedBefore: carryFiled ? prevPresent.ownedBefore : null };
   if (source === 'live') {
     // v35 found feedback: short buzz + flash, big-card screen.
@@ -6264,6 +6351,7 @@ async function fpFetchSameName(name) {
     return null;
   }
 }
+let fpPackIdSet = null;
 function renderFpSameList(wrap, present, m) {
   const box = wrap.querySelector('[data-fp-same-list]');
   if (!box) return;
@@ -6271,8 +6359,16 @@ function renderFpSameList(wrap, present, m) {
   const all = fpSameNamePrintings(meta, m.name, present.i);
   const enrich = fpSameCache[m.name];
   const byId = enrich && enrich !== 'loading' && enrich !== 'err' ? enrich : null;
+  // v42: language versions that are not in the pack at all (Japanese
+  // FIN etc.) arrive via the multilingual Scryfall fetch — merge
+  // them in as tappable rows instead of only enriching pack rows.
+  if (!fpPackIdSet) fpPackIdSet = new Set(meta.map((mm) => mm.id));
+  const extra = byId ? Object.values(byId)
+    .filter((c) => !fpPackIdSet.has(c.id))
+    .sort((a, b) => (a.set < b.set ? -1 : a.set > b.set ? 1 :
+      String(a.collector_number) < String(b.collector_number) ? -1 : 1)) : [];
   box.innerHTML =
-    '<div class="muted small" style="margin:.5rem 0 .35rem">All ' + all.length +
+    '<div class="muted small" style="margin:.5rem 0 .35rem">All ' + (all.length + extra.length) +
       ' printings of ' + esc(m.name) + ' — tap the one whose set &amp; number match your card.' +
       (byId ? '' : ' Loading set names &amp; rarity…') + '</div>' +
     '<input type="search" data-fp-same-filter placeholder="Filter by set, number, language…" ' +
@@ -6299,7 +6395,7 @@ function renderFpSameList(wrap, present, m) {
       b.type = 'button';
       b.className = 'search-hit fp-same-row';
       const langBadge = mm.lang && mm.lang !== 'en'
-        ? ' · ' + esc(String(mm.lang).toUpperCase()) : '';
+        ? ' · ' + esc(langFullName(mm.lang)) : '';
       const finishes = c && Array.isArray(c.finishes) && c.finishes.length
         ? ' · ' + esc(c.finishes.join('/')) : '';
       b.innerHTML = '<img src="' + fpImageUri(mm.id) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' +
@@ -6313,11 +6409,31 @@ function renderFpSameList(wrap, present, m) {
       });
       rowsEl.appendChild(b);
     }
-    if (!rows.length) {
+    const extraRows = q ? extra.filter((c) =>
+      (c.set + ' #' + c.collector_number + ' ' + (c.lang || '') + ' ' +
+        langFullName(c.lang) + ' ' + (c.set_name || '')).toLowerCase().includes(q)) : extra;
+    for (const c of extraRows.slice(0, Math.max(0, shown - rows.length))) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'search-hit fp-same-row';
+      b.innerHTML = '<img src="' + fpImageUri(c.id) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' +
+        '<span><span class="hit-name">' + esc(String(c.set).toUpperCase()) + ' · #' +
+          esc(c.collector_number) + ' · ' + esc(langFullName(c.lang)) + '</span>' +
+        '<span class="hit-sub" style="display:block">' +
+          esc(c.set_name || '') + (c.rarity ? ' · ' + esc(fpRarityWord(c)) : '') +
+          (c.printed_name && c.lang !== 'en' ? ' · ' + esc(c.printed_name) : '') +
+        '</span></span>';
+      b.addEventListener('click', () => {
+        presentFpMatch({ i: present.i, d: present.d }, present.source,
+          fpMetaFromCard(c), c);
+      });
+      rowsEl.appendChild(b);
+    }
+    if (!rows.length && !extraRows.length) {
       rowsEl.innerHTML = '<div class="muted small">No printings match that filter.</div>';
     }
-    moreBtn.hidden = rows.length <= shown;
-    moreBtn.textContent = 'Show more printings (' + (rows.length - shown) + ' more)';
+    moreBtn.hidden = rows.length + extraRows.length <= shown;
+    moreBtn.textContent = 'Show more printings (' + (rows.length + extraRows.length - shown) + ' more)';
   };
   filterEl.addEventListener('input', () => { shown = 120; paint(); });
   moreBtn.addEventListener('click', () => { shown += 240; paint(); });
@@ -6330,6 +6446,83 @@ function renderFpSameList(wrap, present, m) {
       }
     });
   }
+}
+
+
+/* Language versions of one printing (v42, Jakson: Japanese Final
+   Fantasy packs matched the English printing and there was no way
+   to choose Japanese — and "make sure it's any language", Klingon
+   included). The fingerprint pack holds ONE language per printing
+   (mostly English; Klingon TRK #437 is in-pack, Japanese FIN is
+   not), so the full list comes from Scryfall's multilingual search
+   for this exact name + set, filtered to this collector number,
+   merged with any pack rows for the same set + number. Choosing a
+   language re-presents that exact Scryfall printing; filing then
+   stores its id and lang. Default = the detected language. */
+const fpLangCache = {}; // name|set|cn -> [card,...] | 'loading' | 'err'
+async function fpFetchLanguages(m) {
+  const key = m.name + '|' + m.set + '|' + m.cn;
+  const hit = fpLangCache[key];
+  if (hit) return hit === 'err' || hit === 'loading' ? null : hit;
+  fpLangCache[key] = 'loading';
+  try {
+    const byLang = new Map();
+    // Pack rows for the same set + number first (offline truth).
+    for (const mm of live.pack.meta) {
+      if (mm.set === m.set && String(mm.cn) === String(m.cn) && !byLang.has(mm.lang)) {
+        byLang.set(mm.lang, { id: mm.id, name: mm.name, set: mm.set,
+          collector_number: mm.cn, lang: mm.lang });
+      }
+    }
+    let url = 'https://api.scryfall.com/cards/search?unique=prints' +
+      '&include_multilingual=true&include_variations=true&q=' +
+      encodeURIComponent('!"' + m.name + '" s:' + m.set);
+    for (let page = 0; page < 4 && url; page++) {
+      const r = await fetch(url, { headers: { 'Accept': 'application/json' } });
+      if (!r.ok) throw new Error('Scryfall ' + r.status);
+      const json = await r.json();
+      for (const c of json.data || []) {
+        if (String(c.collector_number) !== String(m.cn)) continue;
+        if (!byLang.has(c.lang) || c.id === m.id) byLang.set(c.lang, c);
+      }
+      url = json.has_more ? json.next_page : null;
+    }
+    if (!byLang.has(m.lang || 'en')) {
+      byLang.set(m.lang || 'en', { id: m.id, name: m.name, set: m.set,
+        collector_number: m.cn, lang: m.lang || 'en' });
+    }
+    const cards = Array.from(byLang.values()).sort((a, b) => {
+      if ((a.lang === 'en') !== (b.lang === 'en')) return a.lang === 'en' ? -1 : 1;
+      return langFullName(a.lang) < langFullName(b.lang) ? -1 : 1;
+    });
+    fpLangCache[key] = cards;
+    return cards;
+  } catch (e) {
+    fpLangCache[key] = 'err';
+    return null;
+  }
+}
+function fpLoadLanguages(wrap, present, m) {
+  const sel = wrap.querySelector('[data-fp-lang]');
+  if (!sel || present.filed) return;
+  fpFetchLanguages(m).then((cards) => {
+    if (!cards || fpPresent !== present || !sel.isConnected) return;
+    sel.innerHTML = cards.map((c) =>
+      '<option value="' + esc(c.id) + '"' + (c.id === m.id ? ' selected' : '') + '>' +
+      esc(langFullName(c.lang)) + '</option>').join('');
+    sel.disabled = cards.length < 2;
+    sel.onchange = () => {
+      const card = cards.find((c) => c.id === sel.value);
+      if (!card || card.id === m.id) return;
+      const keepSel = {
+        finish: (wrap.querySelector('[data-fp-finish]') || {}).value || null,
+        qty: (wrap.querySelector('[data-fp-qty]') || {}).value || null,
+        binder: (wrap.querySelector('[data-fp-binder]') || {}).value || null,
+      };
+      presentFpMatch({ i: present.i, d: present.d }, present.source,
+        fpMetaFromCard(card), card, keepSel);
+    };
+  });
 }
 
 function renderFpPresent() {
@@ -6346,7 +6539,7 @@ function renderFpPresent() {
   // deliberately still reads fpPresent.source at click time,
   // untouched.
   const present = fpPresent;
-  const m = live.pack.meta[present.i];
+  const m = fpPresentMeta(present);
   const card = present.card || null;
   const sel = present.sel || {};
   wrap.hidden = false;
@@ -6429,7 +6622,7 @@ function renderFpPresent() {
   // paintFpCandidates language read-once (2026-12-07 17:10),
   // which deliberately did not touch this function's own line.
   const mLang = m.lang;
-  const langBadge = mLang && mLang !== 'en' ? ' · ' + esc(String(mLang).toUpperCase()) : '';
+  const langBadge = mLang && mLang !== 'en' ? ' · ' + esc(langFullName(mLang)) : '';
   // The escaped forms of the set code and collector number are
   // likewise built once here and reused below: the check line and
   // the header line both escape the same two strings, so the old
@@ -6458,7 +6651,7 @@ function renderFpPresent() {
       '<div class="pick-row">' +
         '<img class="fp-art" src="' + fpImageUri(m.id) + '" alt="" onerror="this.style.display=\'none\'">' +
         '<div>' +
-          '<div class="hit-name">' + esc(m.name) + '</div>' +
+          '<div class="hit-name">' + esc(m.printed_name && m.lang !== 'en' ? m.printed_name : m.name) + '</div>' +
           '<div class="muted small">' + escSetUpper + ' · #' + escCn +
             langBadge +
             (card ? ' · ' + esc(rarityWord) : '') +
@@ -6485,6 +6678,14 @@ function renderFpPresent() {
         '<label class="field inline"><span>Finish</span><select data-fp-finish>' +
           finishOpts +
         '</select></label>' +
+        // v42: language of THIS printing (set + number) — every
+        // language it exists in, filled by fpLoadLanguages.
+        (present.filed ? '' :
+          '<label class="field inline"><span>Language</span>' +
+          '<select data-fp-lang style="max-width:100%">' +
+          '<option value="' + esc(m.id) + '" selected>' +
+            esc(langFullName(m.lang || 'en')) + '</option>' +
+          '</select></label>') +
         '<label class="field inline"><span>Qty</span><input type="number" min="1" max="99" value="' + esc(sel.qty || '1') + '" data-fp-qty style="width:70px"></label>' +
         '<label class="field inline"><span>Binder</span><select data-fp-binder>' + binderOpts + '</select></label>' +
       '</div>' +
@@ -6584,6 +6785,7 @@ function renderFpPresent() {
     // Only paint if this presentation is still the one on screen.
     if (fpPresent === present) paintFpOwned();
   });
+  fpLoadLanguages(wrap, present, m);
 }
 
 function dismissFpPresent(source) {
@@ -6626,7 +6828,7 @@ function dismissFpPresent(source) {
 async function fileFpMatch() {
   const wrap = fpPresentWrap();
   if (!wrap || !fpPresent || fpPresent.filed) return;
-  const m = live.pack.meta[fpPresent.i];
+  const m = fpPresentMeta(fpPresent);
   // The presented printing's id is read once here and reused for
   // the existing-row lookup and the insert below: the old code
   // re-read m.id at all three sites per filing. m is a pack-meta
@@ -6693,7 +6895,7 @@ async function fileFpMatch() {
         owner_id: state.user.id,
         scryfall_id: mId,
         name: m.name,
-        printed_name: null,
+        printed_name: m.printed_name || (presentCard ? (presentCard.printed_name || null) : null),
         set_code: m.set || null,
         // v29: when the presentation fetched the printing's Scryfall
         // record (finishes/prices), its set name / rarity / type line

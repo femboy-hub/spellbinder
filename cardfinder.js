@@ -1,4 +1,4 @@
-/* Spellbinder AI card finder (trial, v41) — lazy-loaded ONLY when the
+/* Spellbinder AI card finder (trial, v42) — lazy-loaded ONLY when the
    member turns on "AI card finder (trial)" in Profile. Nothing in this
    file runs for the default scanner.
 
@@ -326,8 +326,20 @@
 
   // Warp the quad (normalised corners, card orientation TL,TR,BR,BL)
   // out of src {data,width,height} into an outW x outH RGBA buffer.
-  function warpQuad(src, corners, outW, outH) {
-    const quad = corners.map(([x, y]) => [x * src.width, y * src.height]);
+  // inset (v42): shrink the quad toward its centroid by this fraction
+  // of card size per side before warping (negative = expand). The
+  // fingerprint art window shifts measurably with a 1-2% outline
+  // error, so the scanner hashes several insets and keeps the best
+  // distance per printing instead of trusting one outline exactly.
+  function warpQuad(src, corners, outW, outH, inset) {
+    let cs = corners;
+    if (inset) {
+      const cx = corners.reduce((a, c) => a + c[0], 0) / 4;
+      const cy = corners.reduce((a, c) => a + c[1], 0) / 4;
+      const f = 1 - inset * 2;
+      cs = corners.map(([x, y]) => [cx + (x - cx) * f, cy + (y - cy) * f]);
+    }
+    const quad = cs.map(([x, y]) => [x * src.width, y * src.height]);
     const H = homography(quad);
     if (!H) return null;
     const out = new Uint8ClampedArray(outW * outH * 4);
