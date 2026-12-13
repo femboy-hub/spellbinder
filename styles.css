@@ -530,3 +530,33 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 
 .add-card-box summary { cursor: pointer; font-weight: 600; }
 .add-card-box[open] summary { margin-bottom: .8rem; }
+
+/* v35: no guide box until a card is found — the old fixed centre
+   square (and the lingering previous box) are gone. The box only
+   exists while locked on a card. */
+.live-guide { opacity: 0; visibility: hidden; }
+.live-guide.tracking { opacity: 1; visibility: visible; }
+
+/* v35 big-card found screen: identified card fills the screen,
+   tap outside (or Back to camera) returns straight to scanning.
+   Camera stream stays alive underneath. */
+#live-present.fp-big {
+  position: fixed; inset: 0; z-index: 1200;
+  background: rgba(8, 6, 14, .88);
+  overflow-y: auto; padding: 1rem .8rem 2rem;
+  display: flex; align-items: flex-start; justify-content: center;
+}
+#live-present.fp-big .pick-panel {
+  width: min(560px, 96vw); margin-top: 0;
+  animation: fp-found-flash .45s ease-out;
+}
+#live-present.fp-big .pick-row { flex-direction: column; text-align: center; }
+#live-present.fp-big .fp-art {
+  width: min(78vw, 350px); height: auto; aspect-ratio: 63 / 88;
+  border-radius: 14px;
+}
+#live-present.fp-big .hit-name { font-size: 1.5rem; }
+@keyframes fp-found-flash {
+  0% { box-shadow: 0 0 0 4px #35d07f, 0 0 42px rgba(53,208,127,.9); }
+  100% { box-shadow: var(--shadow-card); }
+}

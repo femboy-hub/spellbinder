@@ -3735,12 +3735,15 @@ function cardTemplateScore(gray, w, h, box) {
     const s = edgeMean(u - 0.012, u - 0.012, 0.08, 0.92, 1, 26, 0.024, 0);
     if (s > vertLine) vertLine = s;
   }
-  let score = bandScore * 0.24 + artScore * 0.19 + textScore * 0.19 +
-    ringScore * 0.15 + titleScore * 0.09 + frameColScore * 0.07 +
+  let score = bandScore * 0.34 + artScore * 0.16 + textScore * 0.20 +
+    ringScore * 0.10 + titleScore * 0.08 + frameColScore * 0.05 +
     Math.min(1, interior.std / 40) * 0.07;
-  score *= 1 - 0.30 * Math.min(1, vertLine / 34);
+  score *= 1 - 0.55 * Math.min(1, vertLine / 30); // v35: grids (binder/phone) penalised harder
   // A near-uniform interior is not a card however clean its outline.
-  score *= 0.30 + 0.70 * Math.min(1, interior.std / 17);
+  score *= 0.12 + 0.88 * Math.min(1, interior.std / 24); // v35: smooth/uniform interiors (book, photo) sink
+  // v35: a card has BOTH a textured art window and line-structured
+  // text; book covers / photos / envelopes have neither.
+  score *= 0.40 + 0.60 * Math.min(1, Math.max(artScore, textScore) / 0.42);
   return Math.max(0, Math.min(1, score));
 }
 
@@ -3765,10 +3768,10 @@ function detectCardRect(gray, w, h) {
       const i = row + x;
       const gx = Math.abs(gray[i + 1] - gray[i - 1]);
       const gy = Math.abs(gray[i + w] - gray[i - w]);
-      if (gx > 26 && gx > gy * 1.25) {
+      if (gx > 17 && gx > gy * 1.2) {
         edgeV[i] = gx;
         colScore[x] += Math.min(gx, 90);
-      } else if (gy > 26 && gy > gx * 1.25) {
+      } else if (gy > 17 && gy > gx * 1.2) {
         edgeH[i] = gy;
         rowScore[y] += Math.min(gy, 90);
       }
@@ -3811,8 +3814,8 @@ function detectCardRect(gray, w, h) {
       for (let o = -2; o <= 2 && !ok; o++) {
         const pIdx = fixed + o;
         if (vertical) {
-          if (pIdx >= 0 && pIdx < w && edgeV[sIdx * w + pIdx] > 30) ok = 1;
-        } else if (pIdx >= 0 && pIdx < h && edgeH[pIdx * w + sIdx] > 30) ok = 1;
+          if (pIdx >= 0 && pIdx < w && edgeV[sIdx * w + pIdx] > 19) ok = 1;
+        } else if (pIdx >= 0 && pIdx < h && edgeH[pIdx * w + sIdx] > 19) ok = 1;
       }
       pre[sIdx + 1] = pre[sIdx] + ok;
     }
@@ -3831,24 +3834,27 @@ function detectCardRect(gray, w, h) {
   const candidates = [];
   for (const l of cols) for (const r of cols) {
     const bw = r - l;
-    if (bw < w * 0.20 || bw > w * 0.99) continue;
+    if (bw < w * 0.17 || bw > w * 0.99) continue;
     for (const t of rows) for (const b of rows) {
       const bh = b - t;
-      if (bh < h * 0.24 || bh > h * 0.99) continue;
+      if (bh < h * 0.20 || bh > h * 0.99) continue;
       const aspect = bw / bh;
       // Card aspect is 63/88 = 0.716; a slightly rotated card's
       // bounding box runs wider, so allow up to ~0.86.
-      if (aspect < 0.60 || aspect > 0.86) continue;
+      if (aspect < 0.57 || aspect > 0.90) continue;
       const areaFrac = (bw * bh) / (w * h);
-      if (areaFrac > 0.82) continue;
+      if (areaFrac > 0.88) continue;
       const sL = sideSupport(true, l, t, b);
       const sR = sideSupport(true, r, t, b);
-      if (sL < 0.52 || sR < 0.52) continue;
+      if (sL < 0.18 && sR < 0.18) continue; // v35: one finger/glare side must not veto
       const sT = sideSupport(false, t, l, r);
       const sB = sideSupport(false, b, l, r);
       const avg = (sL + sR + sT + sB) / 4;
       const minSide = Math.min(sL, sR, sT, sB);
-      if (avg < 0.63 || minSide < 0.38) continue;
+      // v35: real cards in a hand lose a side to fingers, sleeve
+      // glare or blur — judge by the best three sides, not all four.
+      const top3 = (sL + sR + sT + sB - minSide) / 3;
+      if (top3 < 0.52 || avg < 0.40) continue;
       const aspectFit = 1 - Math.min(1, Math.abs(aspect - 0.716) / 0.18);
       // Size keeps counting past the saturation point: a slightly
       // rotated card's true outline is a wide bounding box whose
@@ -3856,8 +3862,8 @@ function detectCardRect(gray, w, h) {
       // frame lines, and without a real area term the detector
       // locks onto that inner rectangle and crops the card short.
       const sizeFit = Math.min(1, areaFrac / 0.55);
-      const score = avg * 0.54 + minSide * 0.16 + aspectFit * 0.10 + sizeFit * 0.20;
-      if (score >= 0.66) {
+      const score = top3 * 0.44 + avg * 0.20 + minSide * 0.06 + aspectFit * 0.10 + sizeFit * 0.20;
+      if (score >= 0.54) {
         candidates.push({ x: l / w, y: t / h, w: bw / w, h: bh / h, score });
       }
     }
@@ -3865,7 +3871,7 @@ function detectCardRect(gray, w, h) {
   candidates.sort((a, b) => b.score - a.score);
   const distinct = [];
   for (const c of candidates) {
-    if (distinct.length >= 6) break;
+    if (distinct.length >= 8) break;
     const dup = distinct.some((d) => {
       const ix = Math.max(0, Math.min(c.x + c.w, d.x + d.w) - Math.max(c.x, d.x));
       const iy = Math.max(0, Math.min(c.y + c.h, d.y + d.h) - Math.max(c.y, d.y));
@@ -3881,8 +3887,8 @@ function detectCardRect(gray, w, h) {
   let best = null;
   for (const c of distinct) {
     c.template = cardTemplateScore(gray, w, h, c);
-    c.final = c.score * 0.70 + c.template * 0.30;
-    if (c.template < 0.42 || c.final < 0.66) continue;
+    c.final = c.score * 0.68 + c.template * 0.32;
+    if (c.template < 0.28 || c.final < 0.56) continue; // v35: real-card-first gates
     if (!best || c.final > best.final) best = c;
   }
   // Upright cards score 0.84+ here; a tilted card's axis-aligned
@@ -3891,8 +3897,8 @@ function detectCardRect(gray, w, h) {
   const tilted = detectTiltedCard(gray, w, h);
   if (tilted) {
     tilted.template = cardTemplateScore(gray, w, h, tilted);
-    tilted.final = tilted.score * 0.70 + tilted.template * 0.30;
-    if (tilted.template >= 0.42 && tilted.final >= 0.66 &&
+    tilted.final = tilted.score * 0.68 + tilted.template * 0.32;
+    if (tilted.template >= 0.28 && tilted.final >= 0.56 &&
         (!best || tilted.final > best.final + 0.03)) return tilted;
   }
   return best;
@@ -3914,7 +3920,7 @@ function detectTiltedCard(gray, w, h) {
       const i = row + x;
       const gx = gray[i + 1] - gray[i - 1];
       const gy = gray[i + w] - gray[i - w];
-      if (Math.abs(gx) + Math.abs(gy) > 64) pts.push(x, y, gx, gy);
+      if (Math.abs(gx) + Math.abs(gy) > 42) pts.push(x, y, gx, gy);
     }
   }
   if (pts.length < 400) return null;
@@ -3933,10 +3939,10 @@ function detectTiltedCard(gray, w, h) {
       const x = pts[k], y = pts[k + 1], gx = pts[k + 2], gy = pts[k + 3];
       const u = x * cos + y * sin, v = -x * sin + y * cos;
       const gu = gx * cos - gy * sin, gv = gx * sin + gy * cos;
-      if (Math.abs(gu) > 30 && Math.abs(gu) > Math.abs(gv) * 1.25) {
+      if (Math.abs(gu) > 20 && Math.abs(gu) > Math.abs(gv) * 1.2) {
         const b = Math.floor((u - uMin) / 2);
         if (b >= 0 && b < uBins) uHist[b] += Math.min(Math.abs(gu), 90);
-      } else if (Math.abs(gv) > 30 && Math.abs(gv) > Math.abs(gu) * 1.25) {
+      } else if (Math.abs(gv) > 20 && Math.abs(gv) > Math.abs(gu) * 1.2) {
         const b = Math.floor((v - vMin) / 2);
         if (b >= 0 && b < vBins) vHist[b] += Math.min(Math.abs(gv), 90);
       }
@@ -3978,15 +3984,16 @@ function detectTiltedCard(gray, w, h) {
         if (areaFrac > 0.85 || areaFrac < 0.16) continue;
         const sL = massSupport(lLine, bh);
         const sR = massSupport(rLine, bh);
-        if (sL < 0.45 || sR < 0.45) continue;
+        if (sL < 0.15 && sR < 0.15) continue;
         const sT = massSupport(tLine, bw);
         const sB = massSupport(bLine, bw);
         const avg = (sL + sR + sT + sB) / 4;
         const minSide = Math.min(sL, sR, sT, sB);
-        if (avg < 0.60 || minSide < 0.36) continue;
+        const top3 = (sL + sR + sT + sB - minSide) / 3;
+        if (top3 < 0.50 || avg < 0.38) continue;
         const aspectFit = 1 - Math.min(1, Math.abs(aspect - 0.716) / 0.18);
         const sizeFit = Math.min(1, areaFrac / 0.55);
-        const score = avg * 0.54 + minSide * 0.16 + aspectFit * 0.10 + sizeFit * 0.20;
+        const score = top3 * 0.44 + avg * 0.20 + minSide * 0.06 + aspectFit * 0.10 + sizeFit * 0.20;
         if (!best || score > best.score) {
           const cu = (l + r) / 2, cv = (t + b) / 2;
           // Centre back in screen pixels: [u;v] = M [x;y] with
@@ -4006,7 +4013,7 @@ function detectTiltedCard(gray, w, h) {
       }
     }
   }
-  return best && best.score >= 0.82 ? best : null;
+  return best && best.score >= 0.60 ? best : null; // v35: was 0.82, tilted real cards never cleared it
 }
 
 // Exponential smoothing so the box glides with the card instead of
@@ -4068,13 +4075,13 @@ function trackBoxesAgree(a, b) {
   if (!a || !b) return false;
   const dcx = Math.abs((a.x + a.w / 2) - (b.x + b.w / 2));
   const dcy = Math.abs((a.y + a.h / 2) - (b.y + b.h / 2));
-  if (dcx > 0.075 || dcy > 0.075) return false;
+  if (dcx > 0.11 || dcy > 0.11) return false; // v35: shaking hand
   const wr = b.w / a.w, hr = b.h / a.h;
-  if (wr < 0.78 || wr > 1.28 || hr < 0.78 || hr > 1.28) return false;
+  if (wr < 0.68 || wr > 1.45 || hr < 0.68 || hr > 1.45) return false;
   const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
   const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
   const inter = ix * iy;
-  return inter / (a.w * a.h + b.w * b.h - inter) >= 0.38;
+  return inter / (a.w * a.h + b.w * b.h - inter) >= 0.24;
 }
 
 function createTrackState() {
@@ -4102,10 +4109,10 @@ function createTrackState() {
 //  - 4 misses release back to the centre guide, as before.
 function trackStep(st, det) {
   st.event = null;
-  const usable = det && (det.template === undefined || det.template >= 0.38);
+  const usable = det && (det.template === undefined || det.template >= 0.24);
   if (!usable) {
     st.miss++;
-    st.stable = Math.min(st.stable, 2); // brief occlusion: re-prove quickly, don't restart
+    st.stable = Math.min(st.stable, 1); // brief occlusion: re-prove quickly, don't restart
     st.scanReady = false;
     st.pending = null; st.pendingN = 0;
     if (st.miss >= 4 && (st.locked || st.box)) {
@@ -4133,16 +4140,16 @@ function trackStep(st, det) {
     st.box = st.locked || st.hits >= 1 ? smoothTrackBox(st.box, med) : med;
     st.hits++;
     st.stable++;
-    if (!st.locked && st.stable >= 3) {
+    if (!st.locked && st.stable >= 2) { // v35: lock on 2 agreeing
       st.locked = true;
       st.event = 'locked';
     }
-    st.scanReady = st.locked && st.stable >= 4;
+    st.scanReady = st.locked && st.stable >= 3; // v35: scan on 3rd
     return st;
   }
   // Disagreeing (or first-ever) candidate: it proves itself as a
   // pending rival while the current box stays exactly where it was.
-  if (st.box && st.locked) st.stable = Math.min(st.stable, 2);
+  if (st.box && st.locked) st.stable = Math.min(st.stable, 1);
   st.scanReady = false;
   if (st.pending && trackBoxesAgree(st.pending, det)) {
     st.pending = smoothTrackBox(st.pending, det);
@@ -4157,7 +4164,7 @@ function trackStep(st, det) {
     st.hits = st.pendingN;
     st.stable = st.pendingN;
     st.history = [det];
-    if (st.pendingN >= 3) {
+    if (st.pendingN >= 2) {
       st.locked = true;
       st.event = 'locked';
       st.pending = null; st.pendingN = 0;
@@ -4167,7 +4174,7 @@ function trackStep(st, det) {
     st.box = st.pending;
     st.pending = null; st.pendingN = 0;
     st.history = [det];
-    st.stable = 3;
+    st.stable = 2;
     if (!st.locked) st.event = 'locked';
     else st.event = 'switched';
     st.locked = true;
@@ -4198,7 +4205,7 @@ function paintTrackGuide() {
   if (!live.guideEl) live.guideEl = $('#live-guide');
   const guide = live.guideEl;
   if (!guide) return;
-  const box = live.track && live.track.locked ? live.track.box : null;
+  const box = live.track && live.track.locked && live.track.miss < 2 ? live.track.box : null; // v35: no box until found, no stale box
   if (box) {
     guide.style.left = (box.x * 100).toFixed(2) + '%';
     guide.style.top = (box.y * 100).toFixed(2) + '%';
@@ -4268,6 +4275,11 @@ function detectLiveCard() {
     if (live.track.event || (wasScanReady && !live.track.scanReady)) {
       live.burst = null;
     }
+    if (live.track.event === 'locked' || live.track.event === 'switched') {
+      liveSetStatus('Locked on — hold steady…');
+    } else if (live.track.event === 'released') {
+      liveSetStatus('Searching — hold a card up, anywhere in frame.');
+    }
     paintTrackGuide();
   } catch (e) { /* detection must never break the scanner */ }
 }
@@ -4306,12 +4318,11 @@ function liveSampleCrop(video, guide) {
       return crop;
     }
   }
-  const crop = liveGuideCrop(video, guide);
-  if (!crop) return null;
-  crop.outW = Math.round(crop.sw);
-  crop.outH = Math.round(crop.sh);
-  crop.tracked = false;
-  return crop;
+  // v35 (Jakson): no box, no scan. The old centre-guide fallback
+  // silently scanned whatever sat in the middle — that is why
+  // centre "worked" while off-centre seemed not to lock. Scanning
+  // now requires a locked, stable tracked box.
+  return null;
 }
 
 // The sampled crop is MEASURED, not assumed (ported from the Muse
@@ -5257,6 +5268,11 @@ async function presentFpMatch(entry, source) {
   // after the binder-load await below.
   const mId = m.id;
   fpPresent = { source, i: entryI, d: entry.d, filed: false, card: null, sel: null };
+  if (source === 'live') {
+    // v35 found feedback: short buzz + flash, big-card screen.
+    try { if (navigator.vibrate) navigator.vibrate(60); } catch (e) {}
+    liveSetStatus('Found it ✓');
+  }
   // From the camera, a presented printing is suppressed until it
   // leaves the frame — filed or dismissed alike.
   if (source === 'live') live.suppressId = mId;
@@ -5351,6 +5367,7 @@ function renderFpPresent() {
   const card = present.card || null;
   const sel = present.sel || {};
   wrap.hidden = false;
+  wrap.classList.toggle('fp-big', present.source === 'live');
   // The binder list and the saved binder selection are read once
   // here and reused for the options map and the no-binder note
   // below: the old code re-read sel.binder twice per binder inside
@@ -5483,7 +5500,8 @@ function renderFpPresent() {
         (present.filed
           ? '<span class="saved-note">Filed ✓</span>'
           : '<button type="button" class="btn btn-accent" data-fp-file>File</button>') +
-        '<button type="button" class="btn btn-ghost" data-fp-dismiss>Dismiss</button>' +
+        '<button type="button" class="btn btn-ghost" data-fp-dismiss>' +
+          (present.source === 'live' ? '← Back to camera' : 'Dismiss') + '</button>' +
       '</div>' +
       (binders.length ? '' : '<p class="muted small">You have no binder yet — create one on the home page first.</p>') +
       '<p class="error" data-fp-error hidden></p>' +
@@ -5491,6 +5509,18 @@ function renderFpPresent() {
   const fileBtn = wrap.querySelector('[data-fp-file]');
   if (fileBtn) fileBtn.addEventListener('click', fileFpMatch);
   wrap.querySelector('[data-fp-dismiss]').addEventListener('click', () => dismissFpPresent(fpPresent.source));
+  if (present.source === 'live') {
+    // Look-alike picks ride inside the big-card screen.
+    if (!live.candidatesEl) live.candidatesEl = $('#live-candidates');
+    const cand = live.candidatesEl;
+    if (cand && cand.parentNode !== wrap) {
+      if (!live.candidatesHome) live.candidatesHome = cand.parentNode;
+      const panel = wrap.querySelector('.pick-panel');
+      if (panel) panel.appendChild(cand);
+    }
+    // Tap outside the card panel = straight back to camera.
+    wrap.onclick = (e) => { if (e.target === wrap) dismissFpPresent('live'); };
+  }
   // A-21 hint (v15): signpost what the chosen binder means for Spares.
   const fpBinderSel = wrap.querySelector('[data-fp-binder]');
   const fpHintEl = wrap.querySelector('[data-fp-hint]');
@@ -5556,7 +5586,22 @@ function dismissFpPresent(source) {
   if (!present || present.source !== source) return;
   fpPresent = null;
   const wrap = fpPresentElFor(source);
-  if (wrap) { wrap.innerHTML = ''; wrap.hidden = true; }
+  if (wrap) {
+    // Return candidate picks to their home before clearing.
+    if (source === 'live' && live.candidatesEl && live.candidatesHome &&
+        live.candidatesEl.parentNode === wrap.querySelector('.pick-panel')) {
+      live.candidatesHome.appendChild(live.candidatesEl);
+    }
+    wrap.innerHTML = ''; wrap.hidden = true; wrap.classList.remove('fp-big');
+    wrap.onclick = null;
+  }
+  if (source === 'live') {
+    // Straight back to scanning: stream never stopped, box cleared,
+    // searching state obvious. Same card stays suppressed until it
+    // leaves frame; the next different card locks fresh.
+    resetTracking();
+    liveSetStatus('Searching — hold the next card up.');
+  }
 }
 
 // File the presented printing into the chosen binder, from local
@@ -5656,7 +5701,7 @@ async function fileFpMatch() {
     fpPresent.filed = true;
     lookupOwnedCache = undefined; // v16: a filing changes the Look up owned lines
     renderFpPresent();
-    if (fpPresent.source === 'live') liveSetStatus('Filed ✓ — move the card away to scan the next one.');
+    if (fpPresent.source === 'live') liveSetStatus('Filed ✓ — tap Back to camera for the next card.');
     else photoSetStatus('Filed ✓');
   } catch (e) {
     showErr('Filing failed: ' + (e.message || String(e)));
