@@ -1454,6 +1454,94 @@ function fpSuppressStep(suppressId, missN, bestId, bestD) {
   return { suppressId, missN: n };
 }
 
+/* Held result (v39, Jakson: "my card will keep showing up as the
+   top result but then it'll switch because our scanner is so
+   fidgety with where it's scanning" — one of his biggest
+   problems). The raw best match flickers burst to burst as the box
+   jitters, and the old rules repainted the candidate list from
+   that raw best every burst and reset the stability streak on any
+   disagreement, so the top result visibly swapped and presentation
+   kept restarting. Now the first decent result is HELD: it stays
+   pinned as the top candidate and keeps its votes through flicker
+   (a challenger burst neither adds nor resets votes), and
+   a different card must prove itself before it can take over —
+   win 3 bursts running, or win 2 while beating the held card's
+   current distance by 6+, or win 2 while the held card has fallen
+   out of the top matches entirely. Harder to leave a held result
+   than to enter one; first lock is unchanged (the first decent
+   burst still shows immediately). Presentation needs 4 held wins
+   with the latest burst a unique best — a clean run presents on
+   burst 4 (faster than the old consensus+streak's 5), a flickery
+   run presents as soon as the held card has genuinely won 4.
+   Ties never present and never steal the hold: look-alikes stay a
+   member pick, exactly as before. Pure step function so the
+   harness can drive flicker sequences through it. */
+function fpHoldStep(hold, best, top) {
+  // best: { id, i, d, unique } | null (no/weak match this burst)
+  // top:  [{ id, i, d }] this burst's top matches (may be [])
+  const display = (pinned) => {
+    const rows = [];
+    if (pinned) rows.push({ i: pinned.i, d: pinned.d });
+    for (const t of top || []) {
+      if (pinned && t.id === pinned.id) continue;
+      rows.push({ i: t.i, d: t.d });
+    }
+    return rows;
+  };
+  if (!best) {
+    if (!hold) return { hold: null, display: [], present: false, switched: false };
+    hold.missN++; // votes keep: 4 misses in a row drop the hold
+    if (hold.missN >= 4) {
+      return { hold: null, display: [], present: false, switched: false };
+    }
+    // Brief weak/empty flicker: keep showing the held card for the
+    // first two misses so the list doesn't blink out and back.
+    return { hold, display: hold.missN <= 2 ? display(hold) : [],
+             present: false, switched: false };
+  }
+  if (!hold) {
+    const fresh = { id: best.id, i: best.i, d: best.d,
+                    votes: best.unique ? 1 : 0, missN: 0,
+                    chalId: '', chalN: 0 };
+    return { hold: fresh, display: display(fresh),
+             present: false, switched: false };
+  }
+  hold.missN = 0;
+  if (best.id === hold.id) {
+    hold.i = best.i; hold.d = best.d;
+    hold.chalId = ''; hold.chalN = 0;
+    if (best.unique) hold.votes++;
+    return { hold, display: display(hold),
+             present: !!(best.unique && hold.votes >= 4),
+             switched: false };
+  }
+  // A challenger burst. Ties don't count toward a takeover.
+  if (!best.unique) {
+    return { hold, display: display(hold), present: false, switched: false };
+  }
+  if (hold.chalId === best.id) hold.chalN++;
+  else { hold.chalId = best.id; hold.chalN = 1; }
+  const heldNow = (top || []).find((t) => t.id === hold.id);
+  const heldD = heldNow ? heldNow.d : null;
+  const proven = hold.chalN >= 3 ||
+    (hold.chalN >= 2 && heldD === null) ||
+    (hold.chalN >= 2 && heldD !== null && best.d <= heldD - 6) ||
+    (hold.chalN >= 2 && best.d <= FP_STRONG_D &&
+     heldD !== null && heldD > FP_WEAK_D);
+  if (proven) {
+    const next = { id: best.id, i: best.i, d: best.d,
+                   votes: hold.chalN, missN: 0, chalId: '', chalN: 0 };
+    return { hold: next, display: display(next),
+             present: false, switched: true };
+  }
+  // Challenger burst: votes neither grow nor reset — each held
+  // win is real evidence, and resetting/decaying on flicker was
+  // what kept presentation restarting (weak/empty misses above
+  // still decay, and 4 in a row drop the hold entirely).
+  if (heldNow) hold.d = heldNow.d;
+  return { hold, display: display(hold), present: false, switched: false };
+}
+
 async function runLookupQuery(q) {
   const box = $('#lookup-results');
   const status = $('#lookup-status');
@@ -3469,8 +3557,7 @@ const live = {
   lookupPageEl: null,                // cached #page-lookup element (static in index.html, reused per startLive navigation check)
   burst: null,                        // { sum: Float32Array, n, w }
   burstSum: null, avgBuf: null,       // reusable per-burst pixel buffers (same length check before reuse)
-  recent: [],                         // last ≤5 samples' best printing ids
-  stableId: '', stableN: 0,           // stability streak
+  hold: null,                         // v39 held result (fpHoldStep) — top result stays pinned through flicker
   suppressId: '', suppressMissN: 0,   // presented printing, until it really leaves the frame (v38)
   candidates: [],                     // latest top matches [{ i, d }]
   tieCount: 0, tieD: 0,               // printings tied at the best distance (whole pack)
@@ -3721,18 +3808,29 @@ function cardTemplateScore(gray, w, h, box) {
   const angled = box.angle !== undefined && box.cx !== undefined;
   const cos = angled ? Math.cos(box.angle) : 1;
   const sin = angled ? Math.sin(box.angle) : 0;
+  // The box fields and clamp bounds are read/computed once here and
+  // reused by every sample below: sample() runs thousands of times
+  // per score (every stats/edgeMean grid), and the old code re-read
+  // four box properties and recomputed w - 1 / h - 1 on each call.
+  // Nothing in this synchronous function mutates box, w or h, so
+  // the locals hold exactly what each repeated read returned, and
+  // every arithmetic expression below keeps its original operands
+  // and evaluation order.
+  const boxX = box.x, boxY = box.y, boxW = box.w, boxH = box.h;
+  const boxCx = box.cx, boxCy = box.cy, boxCw = box.cw, boxCh = box.ch;
+  const maxX = w - 1, maxY = h - 1;
   function sample(u, v) {
     let x, y;
     if (angled) {
-      const dx = (u - 0.5) * box.cw * w, dy = (v - 0.5) * box.ch * h;
-      x = box.cx * w + dx * cos - dy * sin;
-      y = box.cy * h + dx * sin + dy * cos;
+      const dx = (u - 0.5) * boxCw * w, dy = (v - 0.5) * boxCh * h;
+      x = boxCx * w + dx * cos - dy * sin;
+      y = boxCy * h + dx * sin + dy * cos;
     } else {
-      x = (box.x + u * box.w) * w;
-      y = (box.y + v * box.h) * h;
+      x = (boxX + u * boxW) * w;
+      y = (boxY + v * boxH) * h;
     }
-    x = Math.max(0, Math.min(w - 1, Math.round(x)));
-    y = Math.max(0, Math.min(h - 1, Math.round(y)));
+    x = Math.max(0, Math.min(maxX, Math.round(x)));
+    y = Math.max(0, Math.min(maxY, Math.round(y)));
     return gray[y * w + x];
   }
   function stats(u0, u1, v0, v1, nu, nv) {
@@ -4249,15 +4347,35 @@ function smoothTrackBox(prev, next) {
     out.cw = sizeStep(prev.cw, next.cw);
     out.ch = sizeStep(prev.ch, next.ch);
   } else if (next.angle !== undefined) {
-    // Adopt tilt gradually too — snapping the deskew on/off between
-    // frames was another source of visible jumping.
-    out.angle = next.angle * a;
-    out.cx = out.x + out.w / 2; out.cy = out.y + out.h / 2;
-    out.cw = out.w; out.ch = out.h;
+    if (strongCardAngle(next.angle)) {
+      // v39: a strong angle reaching smoothing has already passed
+      // the 3-detection hysteresis gate in trackStep, so adopt it
+      // whole for the crop — the old gradual adoption (27°, 46°…)
+      // deskewed by wrong amounts for several frames. The guide
+      // never rotates (paintTrackGuide), so nothing visibly snaps.
+      out.angle = next.angle;
+      out.cx = next.cx; out.cy = next.cy;
+      out.cw = next.cw; out.ch = next.ch;
+    } else {
+      // Adopt small tilt gradually too — snapping the deskew on/off
+      // between frames was another source of visible jumping.
+      out.angle = next.angle * a;
+      out.cx = out.x + out.w / 2; out.cy = out.y + out.h / 2;
+      out.cw = out.w; out.ch = out.h;
+    }
   } else if (prev.angle !== undefined && Math.abs(prev.angle) > 0.008) {
-    out.angle = prev.angle * (1 - a);
-    out.cx = out.x + out.w / 2; out.cy = out.y + out.h / 2;
-    out.cw = out.w; out.ch = out.h;
+    if (strongCardAngle(prev.angle)) {
+      // v39: hold a believed strong angle steady through a brief
+      // upright-looking detection; trackStep's drop hysteresis
+      // snaps it upright, instead of a slow visible unwind.
+      out.angle = prev.angle;
+      out.cx = prev.cx; out.cy = prev.cy;
+      out.cw = prev.cw; out.ch = prev.ch;
+    } else {
+      out.angle = prev.angle * (1 - a);
+      out.cx = out.x + out.w / 2; out.cy = out.y + out.h / 2;
+      out.cw = out.w; out.ch = out.h;
+    }
   }
   if (next.score !== undefined) out.score = next.score;
   if (next.template !== undefined) out.template = next.template;
@@ -4301,6 +4419,24 @@ function trackBoxesAgree(a, b) {
   return inter / (a.w * a.h + b.w * b.h - inter) >= 0.24;
 }
 
+// v39 angle hysteresis (Jakson: scanner "turns sideways", tone it
+// down): a STRONG angle — more than ~25° off upright, sideways, or
+// upside-down — is only believed after 3 of the last 6 detections
+// agree on it, and only dropped when 4 of the last 6 are
+// non-strong. One noisy frame can no longer flip the box/crop
+// sideways, and a genuinely sideways card still adopts in ~0.5 s
+// (3 detections at the 160 ms cadence). Small tilts (≤25°) pass
+// straight through: deskewing a slightly tilted card is harmless.
+function strongCardAngle(angle) {
+  return angle !== undefined &&
+    (Math.abs(Math.sin(angle)) > 0.42 || Math.cos(angle) < 0);
+}
+function anglesAgreeModPi(a, b, tol) {
+  let d = Math.abs(a - b) % Math.PI;
+  if (d > Math.PI / 2) d = Math.PI - d;
+  return d <= tol;
+}
+
 function createTrackState() {
   return {
     box: null, locked: false, hits: 0, miss: 0,
@@ -4310,6 +4446,9 @@ function createTrackState() {
     anchor: null,       // v36: box size at lock — growth cap reference
     lowTpl: 0,          // v36: consecutive locked dets with weak template
     history: [],        // last ≤3 accepted detections (median target)
+    angleHist: [],      // v39: last ≤6 det angles (null = not strong)
+    angleAdopted: false,// v39: strong angle believed (hysteresis latch)
+    anglePending: false,// v39: strong angle seen, not yet believed
     event: null         // 'locked' | 'switched' | 'released' this step
   };
 }
@@ -4338,6 +4477,7 @@ function trackStep(st, det) {
     if ((st.miss >= 4 || st.lowTpl >= 3) && (st.locked || st.box)) {
       st.box = null; st.locked = false; st.hits = 0; st.miss = 0;
       st.history = []; st.anchor = null; st.lowTpl = 0;
+      st.angleAdopted = false; st.angleHist = []; st.anglePending = false; // v39
       st.event = 'released';
     }
     return st;
@@ -4355,12 +4495,67 @@ function trackStep(st, det) {
     if (st.lowTpl >= 3) {
       st.box = null; st.locked = false; st.hits = 0; st.stable = 0;
       st.history = []; st.anchor = null; st.lowTpl = 0;
+      st.angleAdopted = false; st.angleHist = []; st.anglePending = false; // v39
       st.pending = null; st.pendingN = 0;
       st.event = 'released';
     }
     return st;
   }
   if (det.template === undefined || det.template >= 0.30) st.lowTpl = 0;
+  // v39 angle hysteresis gate (see strongCardAngle): a strong
+  // angle is believed only when 3 of the last 6 detections agree
+  // on it (mod 180°) — sideways detections legitimately alternate
+  // axis/90°/270° frame to frame, so a consecutive streak would
+  // never adopt, while one noisy frame still cannot flip the
+  // scanner. Until believed, the angle is stripped (axis bounding
+  // box tracks, no deskew, no scan). Once believed, it drops only
+  // when 4 of the last 6 are non-strong, snapping a lingering box
+  // angle upright — no flip-flopping either way.
+  st.anglePending = false;
+  st.angleHist.push(strongCardAngle(det.angle) ? det.angle : null);
+  if (st.angleHist.length > 6) st.angleHist.shift();
+  if (!st.angleAdopted && strongCardAngle(det.angle)) {
+    // Detector angles on a genuinely sideways card scatter
+    // (90°/205°/270° in the harness), so adoption is "strongly
+    // rotated, repeatedly" — 3 strong in the window with at
+    // least 2 agreeing with the latest — not one exact angle.
+    // The crop still deskews by each detection's measured angle.
+    let agree = 0, strongN = 0;
+    for (const a of st.angleHist) {
+      if (a === null) continue;
+      strongN++;
+      if (anglesAgreeModPi(a, det.angle, 0.6)) agree++;
+    }
+    if (strongN >= 3 && agree >= 2) st.angleAdopted = true;
+  }
+  if (st.angleAdopted) {
+    let nonStrong = 0;
+    for (const a of st.angleHist) if (a === null) nonStrong++;
+    if (nonStrong >= 4) {
+      st.angleAdopted = false;
+      if (st.box && strongCardAngle(st.box.angle)) {
+        st.box = Object.assign({}, st.box);
+        delete st.box.angle; delete st.box.cx; delete st.box.cy;
+        delete st.box.cw; delete st.box.ch;
+      }
+    }
+  }
+  if (strongCardAngle(det.angle) && !st.angleAdopted) {
+    det = Object.assign({}, det);
+    delete det.angle; delete det.cx; delete det.cy;
+    delete det.cw; delete det.ch;
+    st.anglePending = true;
+  }
+  if (!st.angleAdopted) {
+    // v39: two strong angles in the window means this is probably
+    // a sideways card whose axis detections are inner-rectangle
+    // misreads — pause scanning until the angle is believed or
+    // the window clears, instead of feeding wrong crops to the
+    // matcher and flickering the result.
+    let strongN = 0;
+    for (const a of st.angleHist) if (a !== null) strongN++;
+    if (strongN >= 2) st.anglePending = true;
+  }
   // v36 growth cap: while locked, a same-centre candidate may not
   // resize the box beyond +10% / −18% of its size at lock, however
   // gradually it creeps (+3%/frame compounded past the old ±45%
@@ -4404,8 +4599,8 @@ function trackStep(st, det) {
       st.anchor = { w: st.box.w, h: st.box.h, cw: st.box.cw, ch: st.box.ch }; // v36 growth cap
       st.event = 'locked';
     }
-    st.scanReady = st.locked && st.stable >= 3 &&
-      (det.template === undefined || det.template >= 0.28); // v35/v36
+    st.scanReady = st.locked && st.stable >= 3 && !st.anglePending &&
+      (det.template === undefined || det.template >= 0.28); // v35/v36; v39: no scan from an unproven strong angle
     // v38 slow re-anchor: while locked on a card whose layout still
     // scores strongly (template ≥ 0.52 — the card fills the box, so
     // a size change is the card genuinely moving closer/farther,
@@ -4464,7 +4659,7 @@ function trackStep(st, det) {
   return st;
 }
 if (typeof window !== 'undefined') {
-  window.SpellbinderScanner = { detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep };
+  window.SpellbinderScanner = { detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings };
 }
 
 // The slice of the stream actually visible in the preview element
@@ -4488,22 +4683,21 @@ function paintTrackGuide() {
   if (!guide) return;
   const box = live.track && live.track.locked && live.track.miss < 2 ? live.track.box : null; // v35: no box until found, no stale box
   if (box) {
-    if (box.angle !== undefined && box.cx !== undefined &&
-        Math.abs(Math.sin(box.angle)) > 0.03) {
-      // v38: rotated rectangle hugging a diagonal/sideways card.
-      guide.style.left = (box.cx * 100).toFixed(2) + '%';
-      guide.style.top = (box.cy * 100).toFixed(2) + '%';
-      guide.style.width = (box.cw * 100).toFixed(2) + '%';
-      guide.style.height = (box.ch * 100).toFixed(2) + '%';
-      guide.style.transform = 'translate(-50%, -50%) rotate(' +
-        (box.angle * 180 / Math.PI).toFixed(1) + 'deg)';
-    } else {
-      guide.style.left = (box.x * 100).toFixed(2) + '%';
-      guide.style.top = (box.y * 100).toFixed(2) + '%';
-      guide.style.width = (box.w * 100).toFixed(2) + '%';
-      guide.style.height = (box.h * 100).toFixed(2) + '%';
-      guide.style.transform = 'none';
-    }
+    // v39 (Jakson: "sometimes the whole card scanner turns
+    // sideways… tone it down"): the guide NEVER rotates. v38 rotated
+    // this element to hug a diagonal/sideways card, but the guide
+    // carries the full-stage dimming shadow, so rotating it rotated
+    // the clear window and the whole scanner looked sideways —
+    // worst when a near-upright card was misjudged as sideways. The
+    // guide is now always the axis-aligned bounding box (for a
+    // sideways card that is a landscape box, which is truthful);
+    // rotation correction lives only in the deskewed fingerprint
+    // crop (liveSampleCrop), never in the live view.
+    guide.style.left = (box.x * 100).toFixed(2) + '%';
+    guide.style.top = (box.y * 100).toFixed(2) + '%';
+    guide.style.width = (box.w * 100).toFixed(2) + '%';
+    guide.style.height = (box.h * 100).toFixed(2) + '%';
+    guide.style.transform = 'none';
     guide.classList.add('tracking');
   } else {
     guide.style.left = ''; guide.style.top = '';
@@ -4899,8 +5093,7 @@ async function startLive() {
   }
   live.stream = stream;
   live.burst = null;
-  live.recent = [];
-  live.stableId = ''; live.stableN = 0;
+  live.hold = null;
   live.suppressId = ''; live.suppressMissN = 0;
   live.candidates = [];
   paintFpCandidates('live');
@@ -5141,132 +5334,63 @@ function sampleLiveFrame() {
   live.busy = false;
 }
 
-// One denoised sample: refresh the candidate picks, run the
-// suppression check, the 3-of-5 consensus window, and the stability
-// streak. A printing auto-presents only when it is the unique best,
-// is the window's consensus winner, and holds the streak — a single
-// frame's fluke can no longer present the wrong card.
+// One denoised sample: refresh the candidate picks through the
+// held-result step (v39, fpHoldStep). The held card stays pinned
+// as top result through burst-to-burst flicker; a challenger must
+// prove itself over multiple bursts before it can switch the top
+// result, and presentation needs 4 held wins with a unique best —
+// a single frame's fluke can neither present nor replace the card.
 function handleLiveSample(res) {
   const meta = live.pack.meta;
-  // The result's top list is read once here and reused for the
-  // candidate slice below: the old code re-read res.top there on
-  // every matched burst. Nothing between here and that use
-  // mutates res (it comes straight from fpSearch and the
-  // paints/status calls only read state), so the local holds
-  // exactly the array each repeated read returned.
   const resTop = res.top;
   const best = resTop[0] || null;
-  // The best entry's meta record is looked up once here and reused
-  // for its name in the status below: the old code indexed
-  // meta[best.i] again for that read on every consensus burst.
-  // bestMeta.id is read under the same `best` guard as before, so
-  // a (production-impossible) missing meta entry throws at the
-  // identical point.
-  // The best entry's index and distance are likewise read once
-  // here and reused below: the old code re-read best.i for the
-  // presentation and best.d for the weak-match guard, the tie
-  // distance and the presentation — five property reads of values
-  // nothing mutates during this synchronous burst handling (the
-  // entry comes straight from fpSearch and the paints/status
-  // calls below only read it), so the locals hold exactly what
-  // each repeated read returned.
   const bestI = best ? best.i : -1;
   const bestD = best ? best.d : 0;
   const bestMeta = best ? meta[bestI] : null;
   const bestId = best ? bestMeta.id : '';
-  // A presented/filed printing is suppressed until it leaves the
-  // frame (stops being the best match).
-  // The suppressed id is read once here and reused for the
-  // suppressed check below: the old code read live.suppressId up
-  // to three times per burst (the truthiness test and comparison
-  // here, then the check after the weak-match guard). Nothing
-  // between the two sites writes it — the consensus scan only
-  // reads the window, and the paints/status calls in the guard
-  // only read state — and the clear below still writes
-  // live.suppressId itself (and mirrors the cleared value into
-  // the local), so the local holds exactly what each repeated
-  // read returned.
   let suppressId = live.suppressId;
   if (suppressId) {
     const step = fpSuppressStep(suppressId, live.suppressMissN, bestId, bestD);
     live.suppressId = step.suppressId; live.suppressMissN = step.missN;
     suppressId = step.suppressId;
   }
-  // The consensus window array is held in a local for the push /
-  // trim and the counting scan below: the old code re-read
-  // live.recent on every access — the push, the length check, the
-  // shift, and every iteration of both counting loops (up to 25+
-  // property reads per burst). Nothing between here and the end of
-  // the scan reassigns live.recent (the only reassignment is the
-  // reset after a presentation, below the scan, which still writes
-  // live.recent itself), and push/shift through the local mutate
-  // the identical array object, so the local holds exactly what
-  // each repeated read returned.
-  const recent = live.recent;
-  recent.push(bestId);
-  if (recent.length > 5) recent.shift();
-  // Consensus winner, counted by scanning the window directly
-  // instead of building a throwaway counts object and enumerating
-  // it with for..in on every burst: the window holds at most 5 ids,
-  // so the nested scan is at most 25 string comparisons, and it
-  // finds the same winner — an id reaches the >= 3 threshold at its
-  // first occurrence in the window, which is exactly the insertion
-  // order the counts object's keys were enumerated in, and at most
-  // one id in a 5-window can reach 3 anyway.
-  let consensusId = '';
-  for (let a = 0; a < recent.length && !consensusId; a++) {
-    const id = recent[a];
-    if (!id) continue;
-    let n = 0;
-    // The count starts at a, not 0: an id's occurrences before its
-    // first occurrence in the window are by definition none, and
-    // this position is only reached for a first occurrence that
-    // has not already won (an earlier occurrence of the same id
-    // with a total >= 3 would have set consensusId and stopped the
-    // outer loop; one with a total < 3 leaves a suffix count that
-    // is <= that total, so it cannot win here either). So counting
-    // the suffix from a yields exactly the total the old full scan
-    // compared against 3, for the only positions that can decide.
-    for (let b = a; b < recent.length; b++) { if (recent[b] === id) n++; }
-    if (n >= 3) consensusId = id;
-  }
-  if (!best || bestD > FP_WEAK_D) {
-    live.stableId = ''; live.stableN = 0;
-    live.candidates = [];
-    live.tieCount = 0; live.tieD = 0;
-    paintFpCandidates('live');
-    liveSetStatus('Looking… hold one card up, flat and out of glare — the box will find it.');
-    return;
-  }
-  if (bestId === suppressId) {
-    live.stableId = ''; live.stableN = 0;
+  if (best && bestD <= FP_WEAK_D && bestId === suppressId) {
+    live.hold = null;
     live.candidates = [];
     live.tieCount = 0; live.tieD = 0;
     paintFpCandidates('live');
     liveSetStatus('Move the card away to scan the next one.');
     return;
   }
-  live.candidates = resTop.slice(0, 5);
-  // The result's tie count is read once here and reused for the
-  // unique-best test below: the old code re-read res.tieCount
-  // there on every matched burst. Nothing between here and that
-  // test mutates res (it comes straight from fpSearch and the
-  // paint below only reads state), so the local holds exactly
-  // what each repeated read returned.
-  const resTieCount = res.tieCount;
-  live.tieCount = resTieCount; live.tieD = bestD;
+  const top = resTop.map((t) => ({ id: meta[t.i].id, i: t.i, d: t.d }));
+  const usableBest = best && bestD <= FP_WEAK_D
+    ? { id: bestId, i: bestI, d: bestD, unique: res.tieCount === 1 }
+    : null;
+  const step = fpHoldStep(live.hold, usableBest, top);
+  live.hold = step.hold;
+  live.candidates = step.display.slice(0, 5);
+  // Tie line only when the displayed top IS the raw tied best —
+  // a pinned held card above a tied challenger is not itself tied.
+  const topIsRawBest = !!(usableBest && live.hold &&
+    live.hold.id === bestId && !usableBest.unique);
+  live.tieCount = topIsRawBest ? res.tieCount : 0;
+  live.tieD = topIsRawBest ? bestD : 0;
   paintFpCandidates('live');
-  if (resTieCount === 1 && consensusId === bestId) {
-    if (live.stableId === bestId) live.stableN++;
-    else { live.stableId = bestId; live.stableN = 1; }
-    liveSetStatus('Seeing ' + bestMeta.name + ' — hold steady…');
-    if (live.stableN >= 3) {
-      live.stableId = ''; live.stableN = 0; live.recent = [];
-      presentFpMatch({ i: bestI, d: bestD }, 'live');
+  if (step.present && live.hold) {
+    const entry = { i: live.hold.i, d: live.hold.d };
+    live.hold = null;
+    presentFpMatch(entry, 'live');
+    return;
+  }
+  if (live.hold && live.candidates.length) {
+    const heldMeta = meta[live.hold.i];
+    if (usableBest && !usableBest.unique && bestId === live.hold.id) {
+      liveSetStatus('Close match — tap your printing below.');
+    } else {
+      liveSetStatus('Seeing ' + heldMeta.name + ' — hold steady…');
     }
   } else {
-    live.stableId = ''; live.stableN = 0;
-    liveSetStatus('Close match — tap your printing below.');
+    liveSetStatus('Looking… hold one card up, flat and out of glare — the box will find it.');
   }
 }
 
@@ -5601,7 +5725,7 @@ async function presentFpMatch(entry, source) {
   }
   // From the camera, a presented printing is suppressed until it
   // leaves the frame — filed or dismissed alike.
-  if (source === 'live') { live.suppressId = mId; live.suppressMissN = 0; }
+  if (source === 'live') { live.suppressId = mId; live.suppressMissN = 0; live.hold = null; }
   if (!state.binders.length) { try { await loadMyBinders(); } catch (e) { /* the panel explains instead */ } }
   renderFpPresent();
   // v29: fetch the presented printing's full Scryfall record (by id)
@@ -5673,6 +5797,130 @@ function fpPresentWrap() {
   const present = fpPresent;
   if (!present) return null;
   return fpPresentElFor(present.source);
+}
+
+
+/* Same-name printing picker (v39, Jakson: "once I find the card,
+   there should be a button where I can look at all the cards with
+   the same name so that I can choose like the number if the
+   scanner ends up being wrong with the exact number"). The list
+   comes from the on-device pack meta — every printing, every
+   language, art-series variants included, instant and offline —
+   and is enriched in the background from Scryfall (the source the
+   panel already uses for finishes/prices) with set name, rarity
+   and finishes when the network answers. Tapping a printing
+   replaces the found card through the exact candidate-tap flow. */
+const fpSameCache = {};   // name -> { id: scryfallCard } | 'loading' | 'err'
+function fpSameNamePrintings(meta, name, currentI) {
+  const rows = [];
+  for (let i = 0; i < meta.length; i++) {
+    if (meta[i].name === name) rows.push(i);
+  }
+  const cnNum = (cn) => {
+    const n = parseInt(String(cn), 10);
+    return Number.isNaN(n) ? 1e9 : n;
+  };
+  rows.sort((a, b) => {
+    if (a === currentI) return -1;
+    if (b === currentI) return 1;
+    const ma = meta[a], mb = meta[b];
+    const la = ma.lang === 'en' ? 0 : 1, lb = mb.lang === 'en' ? 0 : 1;
+    if (la !== lb) return la - lb;
+    if (ma.set !== mb.set) return ma.set < mb.set ? -1 : 1;
+    const d = cnNum(ma.cn) - cnNum(mb.cn);
+    if (d) return d;
+    return String(ma.cn) < String(mb.cn) ? -1 : 1;
+  });
+  return rows;
+}
+async function fpFetchSameName(name) {
+  if (fpSameCache[name]) return fpSameCache[name] === 'err' ? null : fpSameCache[name];
+  fpSameCache[name] = 'loading';
+  try {
+    const byId = {};
+    let url = 'https://api.scryfall.com/cards/search?unique=prints' +
+      '&include_multilingual=true&include_variations=true&q=' +
+      encodeURIComponent('!"' + name + '"');
+    for (let page = 0; page < 8 && url; page++) {
+      const r = await fetch(url, { headers: { 'Accept': 'application/json' } });
+      if (!r.ok) throw new Error('Scryfall ' + r.status);
+      const json = await r.json();
+      for (const c of json.data || []) byId[c.id] = c;
+      url = json.has_more ? json.next_page : null;
+    }
+    fpSameCache[name] = byId;
+    return byId;
+  } catch (e) {
+    fpSameCache[name] = 'err';
+    return null;
+  }
+}
+function renderFpSameList(wrap, present, m) {
+  const box = wrap.querySelector('[data-fp-same-list]');
+  if (!box) return;
+  const meta = live.pack.meta;
+  const all = fpSameNamePrintings(meta, m.name, present.i);
+  const enrich = fpSameCache[m.name];
+  const byId = enrich && enrich !== 'loading' && enrich !== 'err' ? enrich : null;
+  box.innerHTML =
+    '<div class="muted small" style="margin:.5rem 0 .35rem">All ' + all.length +
+      ' printings of ' + esc(m.name) + ' — tap the one whose set &amp; number match your card.' +
+      (byId ? '' : ' Loading set names &amp; rarity…') + '</div>' +
+    '<input type="search" data-fp-same-filter placeholder="Filter by set, number, language…" ' +
+      'style="width:100%;box-sizing:border-box;padding:.55rem;border-radius:9px;margin-bottom:.45rem">' +
+    '<div class="fp-same-rows" data-fp-same-rows></div>' +
+    '<button type="button" class="btn btn-ghost" data-fp-same-more hidden>Show more printings</button>';
+  const rowsEl = box.querySelector('[data-fp-same-rows]');
+  const moreBtn = box.querySelector('[data-fp-same-more]');
+  const filterEl = box.querySelector('[data-fp-same-filter]');
+  let shown = 120;
+  const paint = () => {
+    const q = filterEl.value.trim().toLowerCase();
+    const rows = q ? all.filter((i) => {
+      const mm = meta[i];
+      const c = byId ? byId[mm.id] : null;
+      return (mm.set + ' #' + mm.cn + ' ' + (mm.lang || '') + ' ' +
+        (c ? (c.set_name || '') + ' ' + (c.rarity || '') : '')).toLowerCase().includes(q);
+    }) : all;
+    rowsEl.innerHTML = '';
+    for (const i of rows.slice(0, shown)) {
+      const mm = meta[i];
+      const c = byId ? byId[mm.id] : null;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'search-hit fp-same-row';
+      const langBadge = mm.lang && mm.lang !== 'en'
+        ? ' · ' + esc(String(mm.lang).toUpperCase()) : '';
+      const finishes = c && Array.isArray(c.finishes) && c.finishes.length
+        ? ' · ' + esc(c.finishes.join('/')) : '';
+      b.innerHTML = '<img src="' + fpImageUri(mm.id) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' +
+        '<span><span class="hit-name">' + esc(String(mm.set).toUpperCase()) + ' · #' + esc(mm.cn) +
+          langBadge + (i === present.i ? ' · scanner pick' : '') + '</span>' +
+        '<span class="hit-sub" style="display:block">' +
+          (c ? esc(c.set_name || '') + (c.rarity ? ' · ' + esc(fpRarityWord(c)) : '') + finishes
+             : 'Tap to use this printing') + '</span></span>';
+      b.addEventListener('click', () => {
+        presentFpMatch({ i, d: present.d }, present.source);
+      });
+      rowsEl.appendChild(b);
+    }
+    if (!rows.length) {
+      rowsEl.innerHTML = '<div class="muted small">No printings match that filter.</div>';
+    }
+    moreBtn.hidden = rows.length <= shown;
+    moreBtn.textContent = 'Show more printings (' + (rows.length - shown) + ' more)';
+  };
+  filterEl.addEventListener('input', () => { shown = 120; paint(); });
+  moreBtn.addEventListener('click', () => { shown += 240; paint(); });
+  paint();
+  if (!byId && enrich !== 'err') {
+    fpFetchSameName(m.name).then(() => {
+      // Only repaint if this presentation and list are still up.
+      if (fpPresent === present && box.isConnected && !box.hidden) {
+        renderFpSameList(wrap, present, m);
+      }
+    });
+  }
 }
 
 function renderFpPresent() {
@@ -5828,12 +6076,24 @@ function renderFpPresent() {
           : '<button type="button" class="btn btn-accent" data-fp-file>File</button>') +
         '<button type="button" class="btn btn-ghost" data-fp-dismiss>' +
           (present.source === 'live' ? '← Back to camera' : 'Dismiss') + '</button>' +
+        (present.filed ? '' :
+          '<button type="button" class="btn btn-ghost" data-fp-same>Same name — pick printing</button>') +
       '</div>' +
+      '<div data-fp-same-list hidden></div>' +
       (binders.length ? '' : '<p class="muted small">You have no binder yet — create one on the home page first.</p>') +
       '<p class="error" data-fp-error hidden></p>' +
     '</div>';
   const fileBtn = wrap.querySelector('[data-fp-file]');
   if (fileBtn) fileBtn.addEventListener('click', fileFpMatch);
+  const sameBtn = wrap.querySelector('[data-fp-same]');
+  if (sameBtn) sameBtn.addEventListener('click', () => {
+    const box = wrap.querySelector('[data-fp-same-list]');
+    if (!box) return;
+    box.hidden = !box.hidden;
+    sameBtn.textContent = box.hidden
+      ? 'Same name — pick printing' : 'Hide same-name printings';
+    if (!box.hidden) renderFpSameList(wrap, present, m);
+  });
   wrap.querySelector('[data-fp-dismiss]').addEventListener('click', () => dismissFpPresent(fpPresent.source));
   if (present.source === 'live') {
     // Look-alike picks ride inside the big-card screen.
@@ -5936,6 +6196,7 @@ function dismissFpPresent(source) {
     // Straight back to scanning: stream never stopped, box cleared,
     // searching state obvious. Same card stays suppressed until it
     // leaves frame; the next different card locks fresh.
+    live.hold = null;
     resetTracking();
     liveSetStatus('Searching — hold the next card up.');
   }

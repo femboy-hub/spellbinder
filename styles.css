@@ -503,7 +503,7 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
    left/top/width/height in % of the stage). The short transition
    smooths the ~6/s detection updates into a glide; the green
    border + lighter dim say "locked on" vs the centre fallback. */
-.live-guide { transition: left .22s ease-out, top .22s ease-out, width .22s ease-out, height .22s ease-out, transform .22s ease-out; } /* v34: longer glide, less jump */
+.live-guide { transition: left .22s ease-out, top .22s ease-out, width .22s ease-out, height .22s ease-out; } /* v34: longer glide, less jump; v39: no transform transition — the guide never rotates */
 .live-guide.tracking {
   aspect-ratio: auto;
   border-color: #35d07f;
@@ -561,3 +561,8 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
   0% { box-shadow: 0 0 0 4px #35d07f, 0 0 42px rgba(53,208,127,.9); }
   100% { box-shadow: var(--shadow-card); }
 }
+
+/* v39 same-name printing picker: scrollable, phone-friendly rows,
+   no horizontal scrolling, big tap targets. */
+.fp-same-rows { max-height: 46dvh; overflow-y: auto; display: grid; gap: .4rem; }
+.fp-same-row { width: 100%; box-sizing: border-box; min-height: 64px; text-align: left; }
