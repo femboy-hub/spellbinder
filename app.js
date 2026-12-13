@@ -1766,6 +1766,8 @@ function paintProfileForm() {
   paintAvatar($('#profile-avatar-preview'), p);
   $('#profile-name').value = p.display_name || '';
   $('#profile-public').checked = !!p.is_public;
+  const aiSel = $('#profile-ai-finder');
+  if (aiSel) aiSel.checked = aiFinderOn();
   const marketSel = $('#profile-market');
   if (marketSel) marketSel.value = MARKETS[p.price_market] ? p.price_market : 'usd_tcgplayer';
   state.selectedColor = p.profile_color || DEFAULT_COLOR;
@@ -3474,15 +3476,24 @@ function fpFrameQuality(px, w, h) {
   let gradSum = 0, gradN = 0, glareN = 0, n = 0;
   for (let y = step; y < h - step; y += step) {
     const row = y * w;
-    for (let x = step; x < w - step; x += step) {
-      const i = (row + x) * 4;
-      const lum = px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
+    let x = step;
+    if (x >= w - step) continue;
+    // The right neighbour sampled here is the next grid point's
+    // own pixel (the grid advances by exactly step), so its
+    // luminance is carried forward instead of recomputed: one of
+    // the three luminance evaluations per grid point was a repeat
+    // of the previous point's lumR, with identical operands.
+    let i = (row + x) * 4;
+    let lum = px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
+    for (; x < w - step; x += step) {
+      i = (row + x) * 4;
       const lumR = px[i + step * 4] * 0.299 + px[i + step * 4 + 1] * 0.587 + px[i + step * 4 + 2] * 0.114;
       const lumD = px[i + step * w * 4] * 0.299 + px[i + step * w * 4 + 1] * 0.587 + px[i + step * w * 4 + 2] * 0.114;
       gradSum += Math.abs(lumR - lum) + Math.abs(lumD - lum);
       gradN++;
       if (lum > 238) glareN++;
       n++;
+      lum = lumR;
     }
   }
   if (!n) return 1;
@@ -3604,6 +3615,145 @@ const live = {
   detectCanvas: null, detectCtx: null, detectGray: null,
   track: null,                        // card-tracking state (createTrackState, v34)
 };
+
+/* ----- AI card finder (trial, v41) -----
+   Opt-in, DEFAULT OFF (Profile switch, stored per device). When on,
+   cardfinder.js + the model lazy-load (never for the default scanner),
+   the AI proposes the card outline on picked frames (max 2 model runs
+   per check, ~1 check/sec), the quad is straightened into the same
+   fingerprint burst, and the existing result UI/picker names it —
+   look-alikes are never auto-filed. Partial card = prompt, no filing.
+   No sane outline or any AI error = the v40 detector runs as usual. */
+const AI_FINDER_KEY = 'spellbinder-ai-cardfinder';
+function aiFinderOn() {
+  try { return localStorage.getItem(AI_FINDER_KEY) === '1'; } catch (e) { return false; }
+}
+const aiFinder = {
+  scriptPromise: null, busy: false, lastCheck: 0, quad: null, agree: 0,
+  partial: false, failed: false, canvas: null, ctx: null, timingEl: null,
+};
+function loadCardfinderScript() {
+  if (window.SpellbinderCardfinder) return Promise.resolve(true);
+  if (!aiFinder.scriptPromise) {
+    aiFinder.scriptPromise = new Promise((resolve) => {
+      const el = document.createElement('script');
+      el.src = 'cardfinder.js';
+      el.onload = () => resolve(!!window.SpellbinderCardfinder);
+      el.onerror = () => resolve(false);
+      document.head.appendChild(el);
+    });
+  }
+  return aiFinder.scriptPromise;
+}
+async function aiFinderPreload(onStatus) {
+  if (!aiFinderOn() || aiFinder.failed) return false;
+  const ok = await loadCardfinderScript();
+  if (!ok) { aiFinder.failed = true; return false; }
+  const ready = await window.SpellbinderCardfinder.ensureLoaded(onStatus);
+  if (!ready) aiFinder.failed = true;
+  return ready;
+}
+function aiFinderTiming(text) {
+  if (!aiFinder.timingEl) aiFinder.timingEl = $('#live-ai-timing');
+  const el = aiFinder.timingEl;
+  if (!el) return;
+  el.hidden = !text;
+  if (text && el.textContent !== text) el.textContent = text;
+}
+function aiFinderReset() {
+  aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = false;
+  aiFinder.busy = false; aiFinder.lastCheck = 0;
+  aiFinderTiming('');
+}
+// Capture the visible frame (max 960px on the long side) as pixels.
+function aiCaptureFrame(video) {
+  const vis = liveVisibleRect(video);
+  if (!vis) return null;
+  const scale = Math.min(1, 960 / Math.max(vis.sw, vis.sh));
+  const W = Math.max(2, Math.round(vis.sw * scale));
+  const H = Math.max(2, Math.round(vis.sh * scale));
+  if (!aiFinder.canvas) { aiFinder.canvas = document.createElement('canvas'); aiFinder.ctx = null; }
+  const c = aiFinder.canvas;
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; aiFinder.ctx = null; }
+  if (!aiFinder.ctx) aiFinder.ctx = c.getContext('2d', { willReadFrequently: true });
+  aiFinder.ctx.drawImage(video, vis.sx, vis.sy, vis.sw, vis.sh, 0, 0, W, H);
+  const img = aiFinder.ctx.getImageData(0, 0, W, H);
+  return { data: img.data, width: W, height: H };
+}
+function aiQuadBox(corners) {
+  const xs = corners.map(c => c[0]), ys = corners.map(c => c[1]);
+  const x = Math.min.apply(null, xs), y = Math.min.apply(null, ys);
+  return { x, y, w: Math.max.apply(null, xs) - x, h: Math.max.apply(null, ys) - y,
+           cx: xs.reduce((a, b) => a + b, 0) / 4, cy: ys.reduce((a, b) => a + b, 0) / 4 };
+}
+// One AI check on a picked frame. Returns true when the AI owns this
+// tick (quad locked or partial prompt); false = run v40 detection.
+function aiDetectTick(video) {
+  if (!aiFinderOn() || aiFinder.failed) return false;
+  const cf = window.SpellbinderCardfinder;
+  if (!cf || !cf.ready()) {
+    aiFinderPreload((m) => liveSetStatus(m)).then((ready) => {
+      if (!ready && aiFinderOn()) {
+        liveSetStatus('AI finder could not load — using the normal scanner.');
+      }
+    });
+    return false;
+  }
+  const now = performance.now();
+  if (aiFinder.busy || now - aiFinder.lastCheck < 1000) return !!aiFinder.quad;
+  const frame = aiCaptureFrame(video);
+  if (!frame) return false;
+  aiFinder.busy = true;
+  aiFinder.lastCheck = now;
+  cf.check(frame).then((res) => {
+    aiFinder.busy = false;
+    if (!live.stream || !aiFinderOn()) return;
+    aiFinderTiming('AI finder trial · last check ' + (res.ms / 1000).toFixed(1) +
+      's · ' + res.runs + (res.runs === 1 ? ' look' : ' looks'));
+    if (res.status === 'ok' && res.det) {
+      const box = aiQuadBox(res.det.corners);
+      const prev = aiFinder.quad ? aiQuadBox(aiFinder.quad) : null;
+      const near = prev && Math.hypot(box.cx - prev.cx, box.cy - prev.cy) < 0.08;
+      aiFinder.agree = near ? aiFinder.agree + 1 : 1;
+      aiFinder.quad = res.det.corners;
+      aiFinder.partial = false;
+      if (!live.track) live.track = createTrackState();
+      live.track.locked = true;
+      live.track.box = box;
+      live.track.miss = 0;
+      live.track.scanReady = aiFinder.agree >= 2;
+      if (!live.track.scanReady) live.burst = null;
+      paintTrackGuide();
+      liveSetStatus(live.track.scanReady
+        ? 'AI locked on — hold steady…' : 'AI found it — hold steady…');
+    } else if (res.status === 'partial') {
+      aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = true;
+      live.burst = null;
+      if (live.track) { live.track.scanReady = false; }
+      liveSetStatus('Card is partly out of frame — show the whole card.');
+    } else {
+      aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = false;
+    }
+  }).catch(() => {
+    aiFinder.busy = false;
+    aiFinder.failed = true;
+    aiFinder.quad = null; aiFinder.agree = 0;
+    liveSetStatus('AI finder hit a problem — using the normal scanner.');
+  });
+  return !!aiFinder.quad || aiFinder.partial;
+}
+// Straightened pixels for the burst when the AI quad is scan-ready,
+// else null (caller uses the v40 crop).
+function aiSamplePixels(video) {
+  if (!aiFinderOn() || aiFinder.failed || !aiFinder.quad) return null;
+  if (!live.track || !live.track.scanReady) return null;
+  const cf = window.SpellbinderCardfinder;
+  if (!cf || !cf.ready()) return null;
+  const frame = aiCaptureFrame(video);
+  if (!frame) return null;
+  const px = cf.warpQuad(frame, aiFinder.quad, FP_TRACK_W, FP_TRACK_H);
+  return px ? { px, w: FP_TRACK_W, h: FP_TRACK_H } : null;
+}
 
 let photoCandidates = [];             // photo path's latest top matches
 let photoCandidatesEl = null;         // cached #photo-candidates element (static in index.html, reused per paint)
@@ -3982,18 +4132,29 @@ function cardRingScore(gray, w, h, box) {
   const angled = box.angle !== undefined && box.cx !== undefined;
   const cos = angled ? Math.cos(box.angle) : 1;
   const sin = angled ? Math.sin(box.angle) : 0;
+  // The box fields and clamp bounds are read/computed once here and
+  // reused by every sample below (same tweak cardTemplateScore got
+  // 2026-12-12): sample() runs 192 times per score, and the old code
+  // re-read four box properties and recomputed w - 1 / h - 1 on each
+  // call. Nothing in this synchronous function mutates box, w or h,
+  // so the locals hold exactly what each repeated read returned, and
+  // every arithmetic expression below keeps its original operands
+  // and evaluation order.
+  const boxX = box.x, boxY = box.y, boxW = box.w, boxH = box.h;
+  const boxCx = box.cx, boxCy = box.cy, boxCw = box.cw, boxCh = box.ch;
+  const maxX = w - 1, maxY = h - 1;
   function sample(u, v) {
     let x, y;
     if (angled) {
-      const dx = (u - 0.5) * box.cw * w, dy = (v - 0.5) * box.ch * h;
-      x = box.cx * w + dx * cos - dy * sin;
-      y = box.cy * h + dx * sin + dy * cos;
+      const dx = (u - 0.5) * boxCw * w, dy = (v - 0.5) * boxCh * h;
+      x = boxCx * w + dx * cos - dy * sin;
+      y = boxCy * h + dx * sin + dy * cos;
     } else {
-      x = (box.x + u * box.w) * w;
-      y = (box.y + v * box.h) * h;
+      x = (boxX + u * boxW) * w;
+      y = (boxY + v * boxH) * h;
     }
-    x = Math.max(0, Math.min(w - 1, Math.round(x)));
-    y = Math.max(0, Math.min(h - 1, Math.round(y)));
+    x = Math.max(0, Math.min(maxX, Math.round(x)));
+    y = Math.max(0, Math.min(maxY, Math.round(y)));
     return gray[y * w + x];
   }
   function stats(u0, u1, v0, v1, nu, nv) {
@@ -4017,6 +4178,36 @@ function cardRingScore(gray, w, h, box) {
     (1 - Math.min(1, borderStd / 46)) * 0.35;
 }
 
+// Reusable scratch for detectCardRect's two edge planes: they are
+// full-frame Float32Arrays (160 x up to 240 at the live detection
+// size) that were allocated — and zero-filled by the engine — on
+// every detection tick (~6/s while scanning), then thrown away.
+// They are now module-level buffers, reallocated only on a size
+// change and reset with fill(0) at the start of each call (a fast
+// native memset, far cheaper than allocating and zeroing two fresh
+// planes; recording written indices to clear sparsely was measured
+// slower once a scene has more than a few hundred edge pixels).
+// Detection is synchronous and never re-enters itself
+// (detectTiltedCard and the template scorers don't call back
+// into detectCardRect), and the planes are read only within the
+// call that filled them (prefixFor/sideSupport), so sharing them
+// across calls changes nothing observable.
+let detectEdgeV = null, detectEdgeH = null;
+// Same reuse for the projection scores and the peak-smoothing
+// buffer: colScore/rowScore were fresh zero-filled Float32Arrays
+// (w and h floats) on every tick, and peaks() allocated its
+// smoothed copy (n floats) twice per tick, all thrown away when
+// the call returned. The score buffers are reset with fill(0)
+// (exactly the state a fresh array starts in); the smoothing
+// buffer needs no reset because peaks() writes every entry
+// sm[0..n-1] before reading any of them, and it is sized to the
+// larger of w/h so both peaks() calls share it in sequence.
+// Same synchrony/no-reentry argument as the edge planes above:
+// detectCardRect never calls itself, and none of these buffers
+// outlive the call that filled them (peaks returns only the
+// picked indices).
+let detectColScore = null, detectRowScore = null, detectPeakSm = null;
+
 // Pure detection on a grayscale plane -> { x, y, w, h, score } in
 // frame fractions, or null. Edge-projection method: vertical-edge
 // strength is summed per column and horizontal-edge strength per
@@ -4028,10 +4219,31 @@ function cardRingScore(gray, w, h, box) {
 // harness can run it on synthetic frames.
 function detectCardRect(gray, w, h) {
   if (!gray || w < 40 || h < 40) return null;
-  const edgeV = new Float32Array(w * h); // |d/dx| where it dominates
-  const edgeH = new Float32Array(w * h); // |d/dy| where it dominates
-  const colScore = new Float32Array(w);
-  const rowScore = new Float32Array(h);
+  const planeLen = w * h;
+  if (!detectEdgeV || detectEdgeV.length !== planeLen) {
+    detectEdgeV = new Float32Array(planeLen);
+    detectEdgeH = new Float32Array(planeLen);
+  } else {
+    detectEdgeV.fill(0);
+    detectEdgeH.fill(0);
+  }
+  const edgeV = detectEdgeV; // |d/dx| where it dominates
+  const edgeH = detectEdgeH; // |d/dy| where it dominates
+  if (!detectColScore || detectColScore.length !== w) {
+    detectColScore = new Float32Array(w);
+  } else {
+    detectColScore.fill(0);
+  }
+  if (!detectRowScore || detectRowScore.length !== h) {
+    detectRowScore = new Float32Array(h);
+  } else {
+    detectRowScore.fill(0);
+  }
+  if (!detectPeakSm || detectPeakSm.length < Math.max(w, h)) {
+    detectPeakSm = new Float32Array(Math.max(w, h));
+  }
+  const colScore = detectColScore;
+  const rowScore = detectRowScore;
   for (let y = 1; y < h - 1; y++) {
     const row = y * w;
     for (let x = 1; x < w - 1; x++) {
@@ -4050,7 +4262,7 @@ function detectCardRect(gray, w, h) {
   // Candidate edge lines: smoothed local maxima, strongest first,
   // kept a few pixels apart so one thick edge yields one candidate.
   function peaks(score, n, minSep, maxN) {
-    const sm = new Float32Array(n);
+    const sm = detectPeakSm; // shared scratch; sm[0..n-1] fully rewritten below
     for (let i = 0; i < n; i++) {
       sm[i] = (score[Math.max(0, i - 1)] + score[i] * 2 + score[Math.min(n - 1, i + 1)]) / 4;
     }
@@ -4102,17 +4314,22 @@ function detectCardRect(gray, w, h) {
   // rectangle — the strongest outline in frame is often a book or
   // box, and the card-layout template (below) gets to judge each.
   const candidates = [];
+  // Frame-size thresholds/area are loop-invariant — compute once
+  // instead of per column/row pair (up to 13^4 combinations).
+  const minBw = w * 0.17, maxBw = w * 0.99;
+  const minBh = h * 0.20, maxBh = h * 0.99;
+  const frameArea = w * h;
   for (const l of cols) for (const r of cols) {
     const bw = r - l;
-    if (bw < w * 0.17 || bw > w * 0.99) continue;
+    if (bw < minBw || bw > maxBw) continue;
     for (const t of rows) for (const b of rows) {
       const bh = b - t;
-      if (bh < h * 0.20 || bh > h * 0.99) continue;
+      if (bh < minBh || bh > maxBh) continue;
       const aspect = bw / bh;
       // Card aspect is 63/88 = 0.716; a slightly rotated card's
       // bounding box runs wider, so allow up to ~0.86.
       if (aspect < 0.57 || aspect > 0.90) continue;
-      const areaFrac = (bw * bh) / (w * h);
+      const areaFrac = (bw * bh) / frameArea;
       if (areaFrac > 0.88) continue;
       const sL = sideSupport(true, l, t, b);
       const sR = sideSupport(true, r, t, b);
@@ -4327,12 +4544,20 @@ function detectTiltedCard(gray, w, h) {
       const x = pts[k], y = pts[k + 1], gx = pts[k + 2], gy = pts[k + 3];
       const u = x * cos + y * sin, v = -x * sin + y * cos;
       const gu = gx * cos - gy * sin, gv = gx * sin + gy * cos;
-      if (Math.abs(gu) > 20 && Math.abs(gu) > Math.abs(gv) * 1.2) {
+      // |gu| / |gv| are read once here and reused by both dominance
+      // tests and the histogram weight: this loop runs over every
+      // strong edge point for each of up to 20 candidate angles, and
+      // the old code recomputed Math.abs(gu) / Math.abs(gv) up to
+      // three times per point. gu/gv never change within the
+      // iteration, so the locals hold exactly what each recomputation
+      // returned and every comparison keeps its original operands.
+      const absGu = Math.abs(gu), absGv = Math.abs(gv);
+      if (absGu > 20 && absGu > absGv * 1.2) {
         const b = Math.floor((u - uMin) / 2);
-        if (b >= 0 && b < uBins) uHist[b] += Math.min(Math.abs(gu), 90);
-      } else if (Math.abs(gv) > 20 && Math.abs(gv) > Math.abs(gu) * 1.2) {
+        if (b >= 0 && b < uBins) uHist[b] += Math.min(absGu, 90);
+      } else if (absGv > 20 && absGv > absGu * 1.2) {
         const b = Math.floor((v - vMin) / 2);
-        if (b >= 0 && b < vBins) vHist[b] += Math.min(Math.abs(gv), 90);
+        if (b >= 0 && b < vBins) vHist[b] += Math.min(absGv, 90);
       }
     }
     function histPeaks(hist, min, maxN) {
@@ -4434,12 +4659,21 @@ function detectTiltedCard(gray, w, h) {
     // the first template dip strands the right-angle candidate
     // at inner size. Smallest-near-best threads both.
     const sized = [];
+    // |cos| / |sin| of the candidate's angle are read once here and
+    // reused for every grown size's bounding box: each c below is a
+    // fresh copy of base, so c.angle is base.angle at the bbox
+    // computation in every iteration (the orientation flip further
+    // down mutates only that iteration's copy), and the old code
+    // recomputed both trig values — four Math.cos/Math.sin calls
+    // plus four Math.abs — for each of the four grown sizes.
+    const absCos = Math.abs(Math.cos(base.angle));
+    const absSin = Math.abs(Math.sin(base.angle));
     for (const k of [1, 1.08, 1.16, 1.25, 1.36]) {
       const c = Object.assign({}, base);
       if (k !== 1) {
         c.cw = base.cw * k; c.ch = base.ch * k;
-        const bboxW = c.cw * w * Math.abs(Math.cos(c.angle)) + c.ch * h * Math.abs(Math.sin(c.angle));
-        const bboxH = c.cw * w * Math.abs(Math.sin(c.angle)) + c.ch * h * Math.abs(Math.cos(c.angle));
+        const bboxW = c.cw * w * absCos + c.ch * h * absSin;
+        const bboxH = c.cw * w * absSin + c.ch * h * absCos;
         c.w = bboxW / w; c.h = bboxH / h;
         c.x = c.cx - c.w / 2; c.y = c.cy - c.h / 2;
         if (c.x < -0.03 || c.y < -0.03 || c.x + c.w > 1.03 || c.y + c.h > 1.03) continue;
@@ -4909,6 +5143,9 @@ function detectLiveCard() {
   if (!live.videoEl) live.videoEl = $('#live-video');
   const video = live.videoEl;
   if (!video || !video.videoWidth || video.readyState < 2) return;
+  // AI trial owns the tick while it has a quad / partial prompt;
+  // otherwise fall through to the v40 detector below.
+  try { if (aiDetectTick(video)) return; } catch (e) { /* AI must never break the scanner */ }
   try {
     const vis = liveVisibleRect(video);
     if (!vis) return;
@@ -5313,6 +5550,8 @@ async function startLive() {
   // measures its real on-screen rect on every sample, so there is
   // no guide geometry left to paint or keep in sync here.
   resetTracking();
+  aiFinderReset();
+  if (aiFinderOn()) aiFinderPreload((m) => liveSetStatus(m));
   liveSetStatus('Hold one card up — the box will find it…');
   live.timer = setInterval(sampleLiveFrame, FP_SAMPLE_MS);
   live.detectTimer = setInterval(detectLiveCard, FP_DETECT_MS);
@@ -5332,6 +5571,7 @@ function stopLive() {
   const timer = live.timer;
   if (timer) { clearInterval(timer); live.timer = null; }
   if (live.detectTimer) { clearInterval(live.detectTimer); live.detectTimer = null; }
+  aiFinderReset();
   resetTracking();
   const stream = live.stream;
   if (stream) { stream.getTracks().forEach(t => t.stop()); live.stream = null; }
@@ -5385,51 +5625,41 @@ function sampleLiveFrame() {
   if (!guide) return;
   live.busy = true;
   try {
-    const crop = liveSampleCrop(video, guide);
-    if (!crop) { live.busy = false; return; }
-    if (!live.canvas) { live.canvas = document.createElement('canvas'); live.ctx = null; }
-    const c = live.canvas;
-    // The crop's source size is read once here and reused for the
-    // drawImage below: the old code read crop.sw / crop.sh a second
-    // time there, on every frame. crop is a fresh plain object from
-    // liveGuideCrop and nothing between here and the draw mutates
-    // it, so the locals hold exactly what the repeated reads returned.
-    const cropSw = crop.sw, cropSh = crop.sh;
-    // Tracked crops warp to a fixed size so burst frames align
-    // under hand shake; the centre-guide fallback keeps its native
-    // crop size exactly as before v32.
-    const W = crop.outW, H = crop.outH;
-    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; live.burst = null; }
-    // Reuse the cached context: getContext() returns the same object
-    // every call, so fetching it per frame is pure overhead.
-    if (!live.ctx) live.ctx = c.getContext('2d', { willReadFrequently: true });
-    const ctx = live.ctx;
-    if (crop.deskew) {
-      const d = crop.deskew;
-      const scale = W / d.cardW;
-      ctx.save();
-      ctx.translate(W / 2, H / 2);
-      ctx.rotate(-d.angle);
-      ctx.scale(scale, scale);
-      ctx.drawImage(video, -d.cx, -d.cy);
-      ctx.restore();
+    // AI trial: straighten by the AI quad when scan-ready; else the
+    // v40 tracked crop exactly as before.
+    let px, W, H, tracked, tryFlip = false;
+    const aiPx = aiSamplePixels(video);
+    if (aiPx) {
+      px = aiPx.px; W = aiPx.w; H = aiPx.h; tracked = true;
     } else {
-      ctx.drawImage(video, crop.sx, crop.sy, cropSw, cropSh, 0, 0, W, H);
+      const crop = liveSampleCrop(video, guide);
+      if (!crop) { live.busy = false; return; }
+      if (!live.canvas) { live.canvas = document.createElement('canvas'); live.ctx = null; }
+      const c = live.canvas;
+      const cropSw = crop.sw, cropSh = crop.sh;
+      W = crop.outW; H = crop.outH;
+      tracked = crop.tracked; tryFlip = !!crop.tryFlip;
+      if (c.width !== W || c.height !== H) { c.width = W; c.height = H; live.burst = null; }
+      if (!live.ctx) live.ctx = c.getContext('2d', { willReadFrequently: true });
+      const ctx = live.ctx;
+      if (crop.deskew) {
+        const d = crop.deskew;
+        const scale = W / d.cardW;
+        ctx.save();
+        ctx.translate(W / 2, H / 2);
+        ctx.rotate(-d.angle);
+        ctx.scale(scale, scale);
+        ctx.drawImage(video, -d.cx, -d.cy);
+        ctx.restore();
+      } else {
+        ctx.drawImage(video, crop.sx, crop.sy, cropSw, cropSh, 0, 0, W, H);
+      }
+      px = ctx.getImageData(0, 0, W, H).data;
     }
-    const img = ctx.getImageData(0, 0, W, H);
-    // The frame's pixel array is read once here and reused for the
-    // burst-buffer sizing below and the accumulation loop: the old
-    // code re-read img.data for its length on every burst start
-    // (twice when the sum buffer was (re)allocated) and again for
-    // the pixels. img is the fresh ImageData snapshot from the
-    // getImageData call above and nothing between here and the
-    // accumulation mutates it, so the local holds exactly the
-    // array each repeated read returned.
-    const px = img.data;
     // Temporal denoise: accumulate FP_BURST consecutive crops and
     // hash their pixel average — sensor grain is per-frame noise, so
     // it cancels while the held-still card does not.
-    if (!live.burst || live.burst.w !== W || live.burst.h !== H || live.burst.tracked !== crop.tracked) {
+    if (!live.burst || live.burst.w !== W || live.burst.h !== H || live.burst.tracked !== tracked) {
       // Reuse the accumulation buffer across bursts when the frame
       // size is unchanged: it holds W*H*4 floats, so reallocating it
       // every burst is pure overhead. fill(0) restores the exact
@@ -5439,7 +5669,7 @@ function sampleLiveFrame() {
       } else {
         live.burstSum.fill(0);
       }
-      live.burst = { sum: live.burstSum, n: 0, wSum: 0, w: W, h: H, tracked: crop.tracked };
+      live.burst = { sum: live.burstSum, n: 0, wSum: 0, w: W, h: H, tracked };
     }
     // The burst object is held in a local for the rest of the
     // frame: the old code re-read live.burst for the sum, the
@@ -5492,7 +5722,7 @@ function sampleLiveFrame() {
     live.burst = null;
     const h = window.Fingerprint.hashCardImage(avg, W, H);
     let res = fpSearch(h.hi, h.lo, 10);
-    if (crop.tryFlip) {
+    if (tryFlip) {
       // 180° rotation of the averaged crop = reversed pixel order.
       if (!live.flipBuf || live.flipBuf.length !== avg.length) {
         live.flipBuf = new Uint8ClampedArray(avg.length);
@@ -7308,6 +7538,20 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#search-form').addEventListener('submit', searchScryfall);
 
   $('#profile-form').addEventListener('submit', saveProfile);
+  $('#profile-ai-finder').addEventListener('change', (e) => {
+    try { localStorage.setItem(AI_FINDER_KEY, e.target.checked ? '1' : '0'); } catch (err) {}
+    aiFinder.failed = false;
+    aiFinderReset();
+    const st = $('#ai-finder-status');
+    if (e.target.checked) {
+      if (st) st.textContent = 'Loading…';
+      aiFinderPreload().then((ready) => {
+        if (st) st.textContent = ready
+          ? 'Ready — it will run in Live scan.'
+          : 'Could not load — Live scan will use the normal scanner.';
+      });
+    } else if (st) st.textContent = '';
+  });
   $('#avatar-input').addEventListener('change', (e) => uploadAvatar(e.target.files[0]));
   $('#profile-color-custom').addEventListener('input', (e) => {
     setThemeControl('accent', e.target.value);

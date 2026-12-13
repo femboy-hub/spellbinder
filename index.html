@@ -331,6 +331,7 @@
         </div>
         <div id="live-panel" hidden>
           <p id="live-status" class="muted small"></p>
+          <p id="live-ai-timing" class="muted small" hidden></p>
           <div id="live-stage" class="live-stage" hidden>
             <video id="live-video" playsinline muted></video>
             <div id="live-guide" class="live-guide"></div>
@@ -471,6 +472,12 @@
             <option value="eur_cardmarket">EUR · Cardmarket</option>
             <option value="jpy_hareruya">JPY · Hareruya</option>
           </select>
+        </label>
+
+        <label class="control check field-row">
+          <input type="checkbox" id="profile-ai-finder">
+          <span><strong>AI card finder (trial)</strong><br>
+          <span class="muted small">Off by default. When on, the live scanner uses an on-device AI to find the card's outline (first use downloads about 6 MB, then it's cached). The normal scanner stays as fallback, and look-alike printings still need your pick. <span id="ai-finder-status"></span></span></span>
         </label>
 
         <label class="control check field-row">

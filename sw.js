@@ -4,9 +4,14 @@
 // API/Auth, Scryfall) are never intercepted or cached.
 // The Phase 7c fingerprint pack (~15 MB) lives in its own cache: it changes
 // at most when a new set releases, so app updates must never evict it.
-const CACHE = 'spellbinder-v40';
+const CACHE = 'spellbinder-v41';
 const PACK_CACHE = 'spellbinder-fingerprint-v1';
 const PACK_FILES = ['fingerprint-pack.bin', 'fingerprint-meta.json'];
+// AI card finder model (v41, opt-in trial): 5.4 MB, fetched only when a
+// member turns the trial on; dedicated cache so app updates never evict
+// it and repeat scans never re-download it.
+const AI_CACHE = 'spellbinder-cardfinder-v1';
+const AI_FILES = ['cardfinder-v2-fp16.onnx'];
 const SHELL = [
   './',
   './index.html',
@@ -31,7 +36,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys.filter((k) => k !== CACHE && k !== PACK_CACHE).map((k) => caches.delete(k))))
+        keys.filter((k) => k !== CACHE && k !== PACK_CACHE && k !== AI_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -44,6 +49,16 @@ self.addEventListener('fetch', (event) => {
   if (PACK_FILES.some((f) => url.pathname.endsWith('/' + f))) {
     event.respondWith(
       caches.open(PACK_CACHE).then((cache) =>
+        cache.match(event.request).then((hit) => hit || fetch(event.request).then((res) => {
+          if (res.ok) cache.put(event.request, res.clone()).catch(() => {});
+          return res;
+        })))
+    );
+    return;
+  }
+  if (AI_FILES.some((f) => url.pathname.endsWith('/' + f))) {
+    event.respondWith(
+      caches.open(AI_CACHE).then((cache) =>
         cache.match(event.request).then((hit) => hit || fetch(event.request).then((res) => {
           if (res.ok) cache.put(event.request, res.clone()).catch(() => {});
           return res;
