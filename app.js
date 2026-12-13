@@ -3744,6 +3744,28 @@ function cardTemplateScore(gray, w, h, box) {
   // v35: a card has BOTH a textured art window and line-structured
   // text; book covers / photos / envelopes have neither.
   score *= 0.40 + 0.60 * Math.min(1, Math.max(artScore, textScore) / 0.42);
+  // v36 fill check (Jakson: box "expanding and getting larger",
+  // drifting off the card): a box that has crept bigger than the
+  // card still contains the whole card, so layout bands alone kept
+  // scoring it. But then the card no longer fills the box — the
+  // side columns are desk, not art/text. Compare texture in the
+  // left/right columns against the centre (a ratio, so blur and
+  // dim light — which flatten everything equally — still pass),
+  // plus edge strength across the box perimeter itself. A tight
+  // box fills; an oversized box is penalised.
+  const occL = stats(0.07, 0.17, 0.14, 0.90, 6, 24).std;
+  const occR = stats(0.83, 0.93, 0.14, 0.90, 6, 24).std;
+  const occC = stats(0.35, 0.65, 0.14, 0.90, 10, 24).std;
+  const occupancy = Math.min(1, Math.min(occL, occR) / Math.max(9, occC * 0.55));
+  const perim = [
+    edgeMean(-0.018, -0.018, 0.08, 0.92, 1, 26, 0.036, 0),
+    edgeMean(1.018, 1.018, 0.08, 0.92, 1, 26, -0.036, 0),
+    edgeMean(0.08, 0.92, -0.014, -0.014, 26, 1, 0, 0.028),
+    edgeMean(0.08, 0.92, 1.014, 1.014, 26, 1, 0, -0.028)
+  ].sort((a, b) => b - a);
+  const perimScore = Math.min(1, ((perim[0] + perim[1] + perim[2]) / 3) / 34);
+  const fillScore = occupancy * 0.65 + perimScore * 0.35;
+  score *= 0.80 + 0.20 * fillScore;
   return Math.max(0, Math.min(1, score));
 }
 
@@ -3862,6 +3884,9 @@ function detectCardRect(gray, w, h) {
       // frame lines, and without a real area term the detector
       // locks onto that inner rectangle and crops the card short.
       const sizeFit = Math.min(1, areaFrac / 0.55);
+      // (v36 note: cutting this size reward made washed-out cards
+      // lock onto inner sub-rectangles; growth is capped in the
+      // tracker anchor instead — see trackStep.)
       const score = top3 * 0.44 + avg * 0.20 + minSide * 0.06 + aspectFit * 0.10 + sizeFit * 0.20;
       if (score >= 0.54) {
         candidates.push({ x: l / w, y: t / h, w: bw / w, h: bh / h, score });
@@ -3890,6 +3915,25 @@ function detectCardRect(gray, w, h) {
     c.final = c.score * 0.68 + c.template * 0.32;
     if (c.template < 0.28 || c.final < 0.56) continue; // v35: real-card-first gates
     if (!best || c.final > best.final) best = c;
+  }
+  // v36 tight-fit refinement: if a centred shrink of the winning
+  // box scores clearly better against the card layout, the winner
+  // was oversized (desk margin included) — take the tight box.
+  // A truly tight box only loses layout when shrunk, so real cards
+  // (incl. glare/finger/blur) are untouched.
+  if (best && best.angle === undefined) {
+    let tight = best;
+    for (const k of [0.94, 0.88, 0.82]) {
+      const cx = best.x + best.w / 2, cy = best.y + best.h / 2;
+      const cand = { x: cx - best.w * k / 2, y: cy - best.h * k / 2,
+                     w: best.w * k, h: best.h * k, score: best.score };
+      cand.template = cardTemplateScore(gray, w, h, cand);
+      if (cand.template >= tight.template + 0.015) {
+        cand.final = cand.score * 0.68 + cand.template * 0.32;
+        tight = cand;
+      }
+    }
+    best = tight;
   }
   // Upright cards score 0.84+ here; a tilted card's axis-aligned
   // outline is weak (~0.75), so only then pay for the tilted search.
@@ -4027,7 +4071,7 @@ function detectTiltedCard(gray, w, h) {
 // detections, a flickering edge line does not.
 function smoothTrackBox(prev, next) {
   if (!prev) return Object.assign({}, next);
-  const a = 0.30, s = 0.16;
+  const a = 0.30;
   function step(from, to, alpha, dead, clamp) {
     let d = (to - from) * alpha;
     if (Math.abs(to - from) < dead) return from;
@@ -4035,18 +4079,27 @@ function smoothTrackBox(prev, next) {
     if (d < -clamp) d = -clamp;
     return from + d;
   }
+  // v36 asymmetric size: growing is slow and tightly clamped,
+  // shrinking is faster. Candidate rectangles creep outward a few
+  // percent per frame (farther desk/binder lines); symmetric
+  // smoothing compounded that into steady expansion. A box that
+  // was too big should snap back in; a box growing must earn it.
+  function sizeStep(from, to) {
+    return to > from ? step(from, to, 0.07, 0.004, 0.006)
+                     : step(from, to, 0.22, 0.004, 0.014);
+  }
   const out = {
     x: step(prev.x, next.x, a, 0.0035, 0.030),
     y: step(prev.y, next.y, a, 0.0035, 0.030),
-    w: step(prev.w, next.w, s, 0.004, 0.018),
-    h: step(prev.h, next.h, s, 0.004, 0.018)
+    w: sizeStep(prev.w, next.w),
+    h: sizeStep(prev.h, next.h)
   };
   if (next.angle !== undefined && prev.angle !== undefined) {
     out.angle = prev.angle + (next.angle - prev.angle) * a;
     out.cx = step(prev.cx, next.cx, a, 0.0035, 0.030);
     out.cy = step(prev.cy, next.cy, a, 0.0035, 0.030);
-    out.cw = step(prev.cw, next.cw, s, 0.004, 0.018);
-    out.ch = step(prev.ch, next.ch, s, 0.004, 0.018);
+    out.cw = sizeStep(prev.cw, next.cw);
+    out.ch = sizeStep(prev.ch, next.ch);
   } else if (next.angle !== undefined) {
     // Adopt tilt gradually too — snapping the deskew on/off between
     // frames was another source of visible jumping.
@@ -4090,6 +4143,8 @@ function createTrackState() {
     stable: 0,          // consecutive agreeing detections on this box
     scanReady: false,   // locked AND stable enough to scan from
     pending: null, pendingN: 0,  // rival candidate proving itself
+    anchor: null,       // v36: box size at lock — growth cap reference
+    lowTpl: 0,          // v36: consecutive locked dets with weak template
     history: [],        // last ≤3 accepted detections (median target)
     event: null         // 'locked' | 'switched' | 'released' this step
   };
@@ -4111,18 +4166,58 @@ function trackStep(st, det) {
   st.event = null;
   const usable = det && (det.template === undefined || det.template >= 0.24);
   if (!usable) {
+    if (det && st.locked && det.template !== undefined && det.template < 0.28) st.lowTpl++;
     st.miss++;
     st.stable = Math.min(st.stable, 1); // brief occlusion: re-prove quickly, don't restart
     st.scanReady = false;
     st.pending = null; st.pendingN = 0;
-    if (st.miss >= 4 && (st.locked || st.box)) {
+    if ((st.miss >= 4 || st.lowTpl >= 3) && (st.locked || st.box)) {
       st.box = null; st.locked = false; st.hits = 0; st.miss = 0;
-      st.history = [];
+      st.history = []; st.anchor = null; st.lowTpl = 0;
       st.event = 'released';
     }
     return st;
   }
   st.miss = 0;
+  // v36 "clicking onto nothing": a lock whose interior stops
+  // looking like a card (template < 0.28 — below every degraded
+  // real card in the harness, blur included) loses scan-readiness
+  // at once and releases after 3 such detections, instead of
+  // sitting on empty desk. Undefined template (harness sequences)
+  // is exempt.
+  if (st.locked && det.template !== undefined && det.template < 0.28) {
+    st.lowTpl++;
+    st.scanReady = false;
+    if (st.lowTpl >= 3) {
+      st.box = null; st.locked = false; st.hits = 0; st.stable = 0;
+      st.history = []; st.anchor = null; st.lowTpl = 0;
+      st.pending = null; st.pendingN = 0;
+      st.event = 'released';
+    }
+    return st;
+  }
+  if (det.template === undefined || det.template >= 0.30) st.lowTpl = 0;
+  // v36 growth cap: while locked, a same-centre candidate may not
+  // resize the box beyond +10% / −18% of its size at lock, however
+  // gradually it creeps (+3%/frame compounded past the old ±45%
+  // agreement tolerance). A genuinely bigger/smaller card must
+  // re-acquire: card leaves frame (release) or moves centre
+  // (rival path) — slow centred creep never re-anchors.
+  if (st.locked && st.anchor && st.box) {
+    const dcx = Math.abs((det.x + det.w / 2) - (st.box.x + st.box.w / 2));
+    const dcy = Math.abs((det.y + det.h / 2) - (st.box.y + st.box.h / 2));
+    if (dcx <= 0.07 && dcy <= 0.07) {
+      det = Object.assign({}, det);
+      const cx = det.x + det.w / 2, cy = det.y + det.h / 2;
+      det.w = Math.max(st.anchor.w * 0.82, Math.min(st.anchor.w * 1.10, det.w));
+      det.h = Math.max(st.anchor.h * 0.82, Math.min(st.anchor.h * 1.10, det.h));
+      det.x = cx - det.w / 2; det.y = cy - det.h / 2;
+      if (det.cw !== undefined) {
+        det.cw = Math.max(st.anchor.w * 0.82, Math.min(st.anchor.w * 1.10, det.cw));
+        det.ch = Math.max(st.anchor.h * 0.82, Math.min(st.anchor.h * 1.10, det.ch));
+      }
+    }
+  }
   if (st.box && trackBoxesAgree(st.box, det)) {
     st.pending = null; st.pendingN = 0;
     st.history.push(det);
@@ -4142,9 +4237,11 @@ function trackStep(st, det) {
     st.stable++;
     if (!st.locked && st.stable >= 2) { // v35: lock on 2 agreeing
       st.locked = true;
+      st.anchor = { w: st.box.w, h: st.box.h }; // v36 growth cap
       st.event = 'locked';
     }
-    st.scanReady = st.locked && st.stable >= 3; // v35: scan on 3rd
+    st.scanReady = st.locked && st.stable >= 3 &&
+      (det.template === undefined || det.template >= 0.28); // v35/v36
     return st;
   }
   // Disagreeing (or first-ever) candidate: it proves itself as a
@@ -4166,6 +4263,7 @@ function trackStep(st, det) {
     st.history = [det];
     if (st.pendingN >= 2) {
       st.locked = true;
+      st.anchor = { w: st.box.w, h: st.box.h }; // v36
       st.event = 'locked';
       st.pending = null; st.pendingN = 0;
     }
@@ -4178,6 +4276,7 @@ function trackStep(st, det) {
     if (!st.locked) st.event = 'locked';
     else st.event = 'switched';
     st.locked = true;
+    st.anchor = { w: st.box.w, h: st.box.h }; // v36: re-acquire re-anchors
     st.scanReady = false; // one more agreeing detection to scan
   }
   return st;
