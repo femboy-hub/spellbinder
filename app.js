@@ -1430,6 +1430,30 @@ function fpOwnedBannerQty(present, ownedQty, finish) {
   return ownedQty || 0;
 }
 
+/* Presented-card suppression (v38): a presented/filed printing stays
+   suppressed until it has really left the frame. The old rule cleared
+   suppression on ANY burst whose best match differed — one blurry or
+   empty burst while Jakson lowered the card cleared it, the same card
+   re-presented as a fresh presentation, and its duplicate banner
+   snapshot now included the copy he had just filed: the warning came
+   back even after the v37 fix. Now: the same card seen again resets
+   the miss count; a DIFFERENT card matched strongly clears at once
+   (next card, rapid-fire intact); anything else (empty/weak/blurry
+   bursts) must persist for 4 consecutive bursts (~3.6 s) before
+   suppression lifts, so a genuine move-away still frees the card. */
+function fpSuppressStep(suppressId, missN, bestId, bestD) {
+  if (!suppressId) return { suppressId: '', missN: 0 };
+  if (bestId === suppressId && bestD <= FP_WEAK_D) {
+    return { suppressId, missN: 0 };
+  }
+  if (bestId && bestId !== suppressId && bestD <= FP_STRONG_D) {
+    return { suppressId: '', missN: 0 };
+  }
+  const n = (missN || 0) + 1;
+  if (n >= 4) return { suppressId: '', missN: 0 };
+  return { suppressId, missN: n };
+}
+
 async function runLookupQuery(q) {
   const box = $('#lookup-results');
   const status = $('#lookup-status');
@@ -2131,7 +2155,29 @@ function enterAuth() {
 async function boot() {
   if ('serviceWorker' in navigator) {
     // Required for Chrome to offer installation; failure just means no prompt.
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    // v38: a page left open across a deploy kept running the old code
+    // (the new worker activates, but the loaded page never reloads) —
+    // Jakson scanned on v36 after v37 shipped. Check for updates
+    // periodically and when the tab resurfaces, and when a new worker
+    // takes over, offer a tap-to-refresh instead of silently staying
+    // stale. Never auto-reload: he may be mid-scan.
+    let swHadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!swHadController) { swHadController = true; return; }
+      if (document.getElementById('sw-update')) return;
+      const bar = document.createElement('button');
+      bar.id = 'sw-update'; bar.type = 'button'; bar.className = 'sw-update';
+      bar.textContent = 'Spellbinder updated — tap to refresh';
+      bar.addEventListener('click', () => location.reload());
+      document.body.appendChild(bar);
+    });
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      const check = () => { reg.update().catch(() => {}); };
+      setInterval(check, 5 * 60 * 1000);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') check();
+      });
+    }).catch(() => {});
   }
   paintInstallButtons();
   const { data } = await sb.auth.getSession();
@@ -3425,7 +3471,7 @@ const live = {
   burstSum: null, avgBuf: null,       // reusable per-burst pixel buffers (same length check before reuse)
   recent: [],                         // last ≤5 samples' best printing ids
   stableId: '', stableN: 0,           // stability streak
-  suppressId: '',                     // presented printing, until it leaves the frame
+  suppressId: '', suppressMissN: 0,   // presented printing, until it really leaves the frame (v38)
   candidates: [],                     // latest top matches [{ i, d }]
   tieCount: 0, tieD: 0,               // printings tied at the best distance (whole pack)
   torchOn: false,
@@ -3953,13 +3999,32 @@ function detectCardRect(gray, w, h) {
   }
   // Upright cards score 0.84+ here; a tilted card's axis-aligned
   // outline is weak (~0.75), so only then pay for the tilted search.
-  if (best && best.score >= 0.82) return best;
+  if (best && best.score >= 0.82 && best.template >= 0.44) return best; // v38: upside-down outline is strong too — template must agree
+  // v38 upside-down: axis outline strong, template weak — try the
+  // same box flipped 180° before paying for the tilted search.
+  if (best && best.angle === undefined && best.template < 0.44) {
+    const flippedAxis = Object.assign({}, best, {
+      angle: Math.PI, cx: best.x + best.w / 2, cy: best.y + best.h / 2,
+      cw: best.w, ch: best.h
+    });
+    const flippedTpl = cardTemplateScore(gray, w, h, flippedAxis);
+    if (flippedTpl > best.template + 0.04) {
+      flippedAxis.template = flippedTpl;
+      flippedAxis.final = flippedAxis.score * 0.68 + flippedTpl * 0.32;
+      return flippedAxis;
+    }
+  }
   const tilted = detectTiltedCard(gray, w, h);
   if (tilted) {
-    tilted.template = cardTemplateScore(gray, w, h, tilted);
-    tilted.final = tilted.score * 0.68 + tilted.template * 0.32;
-    if (tilted.template >= 0.28 && tilted.final >= 0.56 &&
-        (!best || tilted.final > best.final + 0.03)) return tilted;
+    // Template + orientation already judged in detectTiltedCard (v38).
+    if (tilted.template === undefined) {
+      tilted.template = cardTemplateScore(gray, w, h, tilted);
+      tilted.final = tilted.score * 0.68 + tilted.template * 0.32;
+    }
+    if (tilted.template >= 0.40 && tilted.final >= 0.57 && // v38: wider angle search must not lock desk rectangles
+        (!best || tilted.final > best.final + 0.03 ||
+         (best.template < 0.44 && tilted.template > best.template + 0.04 &&
+          tilted.final > best.final - 0.02))) return tilted;
   }
   return best;
 }
@@ -3985,9 +4050,21 @@ function detectTiltedCard(gray, w, h) {
   }
   if (pts.length < 400) return null;
   let best = null;
-  for (let ai = -4; ai <= 4; ai++) {
-    if (ai === 0) continue;
-    const a = ai * 0.045; // ±10 degrees in ~2.6-degree steps
+  const tiltCands = []; // v38: outline alone picks inner rectangles at wrong angles
+  // v38 (Jakson: diagonal and sideways cards): geometry angles cover
+  // the full half-circle — diagonal (±20–60°), sideways (90°) and
+  // upside-down (0° geometry, orientation flipped by the template
+  // check in detectCardRect). Coarse 10° steps, then a ±4° refine
+  // around the winner below. Only runs when the axis-aligned result
+  // is weak, so upright scanning pays nothing.
+  const coarseDeg = [-80, -65, -50, -45, -35, -25, -15, 0,
+                     15, 25, 35, 45, 50, 65, 80, 90];
+  const angleList = coarseDeg.map((d) => d * Math.PI / 180);
+  for (let pass = 0; pass < 2; pass++) {
+   const angles = pass === 0 ? angleList
+     : (best ? [best.angle - 0.07, best.angle - 0.035,
+                best.angle + 0.035, best.angle + 0.07] : []);
+   for (const a of angles) {
     const cos = Math.cos(a), sin = Math.sin(a);
     const uMin = Math.min(0, w * cos, h * sin, w * cos + h * sin);
     const vMin = Math.min(0, -w * sin, h * cos, -w * sin + h * cos);
@@ -4054,7 +4131,7 @@ function detectTiltedCard(gray, w, h) {
         const aspectFit = 1 - Math.min(1, Math.abs(aspect - 0.716) / 0.18);
         const sizeFit = Math.min(1, areaFrac / 0.55);
         const score = top3 * 0.44 + avg * 0.20 + minSide * 0.06 + aspectFit * 0.10 + sizeFit * 0.20;
-        if (!best || score > best.score) {
+        if (score >= 0.55) {
           const cu = (l + r) / 2, cv = (t + b) / 2;
           // Centre back in screen pixels: [u;v] = M [x;y] with
           // M = [[cos,sin],[-sin,cos]], so [x;y] = M^T [u;v].
@@ -4064,16 +4141,60 @@ function detectTiltedCard(gray, w, h) {
           const bboxH = bw * Math.abs(sin) + bh * Math.abs(cos);
           if (cx - bboxW / 2 < -w * 0.03 || cy - bboxH / 2 < -h * 0.03 ||
               cx + bboxW / 2 > w * 1.03 || cy + bboxH / 2 > h * 1.03) continue;
-          best = {
+          const cand = {
             x: (cx - bboxW / 2) / w, y: (cy - bboxH / 2) / h,
             w: bboxW / w, h: bboxH / h, score,
             angle: a, cx: cx / w, cy: cy / h, cw: bw / w, ch: bh / h
           };
+          tiltCands.push(cand);
+          if (!best || score > best.score) best = cand;
         }
       }
     }
+   }
   }
-  return best && best.score >= 0.60 ? best : null; // v35: was 0.82, tilted real cards never cleared it
+  if (!best || best.score < 0.60) return null;
+  // v38: judge the top distinct candidates by card layout (both
+  // orientations — geometry is modulo 180°, the template's title-top/
+  // text-bottom asymmetry picks upright vs upside-down/sideways).
+  tiltCands.sort((p, q) => q.score - p.score);
+  const distinct = [];
+  for (const c of tiltCands) {
+    if (distinct.length >= 16) break;
+    const dup = distinct.some((d) => {
+      let dAng = Math.abs(c.angle - d.angle) % Math.PI;
+      if (dAng > Math.PI / 2) dAng = Math.PI - dAng;
+      return Math.abs(c.cx - d.cx) < 0.05 && Math.abs(c.cy - d.cy) < 0.05 &&
+             Math.abs(c.cw - d.cw) < 0.06 && dAng < 0.16;
+    });
+    if (!dup) distinct.push(c);
+  }
+  let winner = null;
+  for (const base of distinct) {
+    // v38 expansion refinement: the strongest tilted outline is
+    // often an INNER rectangle (art/text frame) at roughly the
+    // card's angle; scaled up to the real card it template-scores
+    // far better. Judge each candidate at its own size and grown
+    // 18% / 36% around its centre, both orientations.
+    for (const k of [1, 1.18, 1.36]) {
+      const c = Object.assign({}, base);
+      if (k !== 1) {
+        c.cw = base.cw * k; c.ch = base.ch * k;
+        const bboxW = c.cw * w * Math.abs(Math.cos(c.angle)) + c.ch * h * Math.abs(Math.sin(c.angle));
+        const bboxH = c.cw * w * Math.abs(Math.sin(c.angle)) + c.ch * h * Math.abs(Math.cos(c.angle));
+        c.w = bboxW / w; c.h = bboxH / h;
+        c.x = c.cx - c.w / 2; c.y = c.cy - c.h / 2;
+        if (c.x < -0.03 || c.y < -0.03 || c.x + c.w > 1.03 || c.y + c.h > 1.03) continue;
+      }
+      c.template = cardTemplateScore(gray, w, h, c);
+      const flipped = Object.assign({}, c, { angle: c.angle + Math.PI });
+      const flippedTpl = cardTemplateScore(gray, w, h, flipped);
+      if (flippedTpl > c.template) { c.angle = flipped.angle; c.template = flippedTpl; }
+      c.final = c.score * 0.45 + c.template * 0.55; // v38: layout outweighs outline for tilted candidates
+      if (!winner || c.final > winner.final) winner = c;
+    }
+  }
+  return winner;
 }
 
 // Exponential smoothing so the box glides with the card instead of
@@ -4101,8 +4222,14 @@ function smoothTrackBox(prev, next) {
   // smoothing compounded that into steady expansion. A box that
   // was too big should snap back in; a box growing must earn it.
   function sizeStep(from, to) {
-    return to > from ? step(from, to, 0.07, 0.004, 0.006)
-                     : step(from, to, 0.22, 0.004, 0.014);
+    // v38 (Jakson: box size stuck, takes too much area when he moves
+    // the card closer/farther — wants super minor adjustments
+    // continuously): growing a little faster (12% of the gap, ≤1%
+    // of frame per detection) and shrinking faster still, smaller
+    // deadband. Creep is still bounded by the anchor cap in
+    // trackStep, which now re-anchors slowly (below).
+    return to > from ? step(from, to, 0.22, 0.0025, 0.012)
+                     : step(from, to, 0.26, 0.0025, 0.018);
   }
   const out = {
     x: step(prev.x, next.x, a, 0.0035, 0.030),
@@ -4111,7 +4238,12 @@ function smoothTrackBox(prev, next) {
     h: sizeStep(prev.h, next.h)
   };
   if (next.angle !== undefined && prev.angle !== undefined) {
-    out.angle = prev.angle + (next.angle - prev.angle) * a;
+    // Equivalent angle (mod 180°) closest to the locked orientation,
+    // so a template orientation flip doesn't spin the box/crop.
+    let dAng = (next.angle - prev.angle) % Math.PI;
+    if (dAng > Math.PI / 2) dAng -= Math.PI;
+    if (dAng < -Math.PI / 2) dAng += Math.PI;
+    out.angle = prev.angle + dAng * a;
     out.cx = step(prev.cx, next.cx, a, 0.0035, 0.030);
     out.cy = step(prev.cy, next.cy, a, 0.0035, 0.030);
     out.cw = sizeStep(prev.cw, next.cw);
@@ -4142,11 +4274,27 @@ function smoothTrackBox(prev, next) {
 // and the scanning-things-that-aren't-cards.
 function trackBoxesAgree(a, b) {
   if (!a || !b) return false;
+  // v38: orientation is modulo 180° for agreement — when the
+  // template margin is tiny (sideways card), detections flip
+  // 90°/270° frame to frame and treating that as a rival prevented
+  // scan-readiness forever. Geometry agreement counts; smoothing
+  // keeps the locked orientation, and the fingerprint burst tries
+  // both rotations when orientation is ambiguous (liveSampleCrop).
+  if (a.angle !== undefined && b.angle !== undefined) {
+    let dAng = Math.abs(b.angle - a.angle) % Math.PI;
+    if (dAng > Math.PI / 2) dAng = Math.PI - dAng;
+    if (dAng > 0.6) return false;
+  }
   const dcx = Math.abs((a.x + a.w / 2) - (b.x + b.w / 2));
   const dcy = Math.abs((a.y + a.h / 2) - (b.y + b.h / 2));
-  if (dcx > 0.11 || dcy > 0.11) return false; // v35: shaking hand
+  // v38: angled candidates vary more frame to frame (inner vs outer
+  // rectangle wins alternate) — wider agreement when either is angled.
+  const angled = a.angle !== undefined || b.angle !== undefined;
+  const cTol = angled ? 0.15 : 0.11;
+  if (dcx > cTol || dcy > cTol) return false; // v35: shaking hand
   const wr = b.w / a.w, hr = b.h / a.h;
-  if (wr < 0.68 || wr > 1.45 || hr < 0.68 || hr > 1.45) return false;
+  const lo = angled ? 0.55 : 0.68, hi = angled ? 1.80 : 1.45;
+  if (wr < lo || wr > hi || hr < lo || hr > hi) return false;
   const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
   const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
   const inter = ix * iy;
@@ -4225,12 +4373,12 @@ function trackStep(st, det) {
     if (dcx <= 0.07 && dcy <= 0.07) {
       det = Object.assign({}, det);
       const cx = det.x + det.w / 2, cy = det.y + det.h / 2;
-      det.w = Math.max(st.anchor.w * 0.82, Math.min(st.anchor.w * 1.10, det.w));
-      det.h = Math.max(st.anchor.h * 0.82, Math.min(st.anchor.h * 1.10, det.h));
+      det.w = Math.max(st.anchor.w * 0.74, Math.min(st.anchor.w * 1.18, det.w));
+      det.h = Math.max(st.anchor.h * 0.74, Math.min(st.anchor.h * 1.18, det.h));
       det.x = cx - det.w / 2; det.y = cy - det.h / 2;
-      if (det.cw !== undefined) {
-        det.cw = Math.max(st.anchor.w * 0.82, Math.min(st.anchor.w * 1.10, det.cw));
-        det.ch = Math.max(st.anchor.h * 0.82, Math.min(st.anchor.h * 1.10, det.ch));
+      if (det.cw !== undefined && st.anchor.cw !== undefined) {
+        det.cw = Math.max(st.anchor.cw * 0.74, Math.min(st.anchor.cw * 1.18, det.cw));
+        det.ch = Math.max(st.anchor.ch * 0.74, Math.min(st.anchor.ch * 1.18, det.ch));
       }
     }
   }
@@ -4253,16 +4401,34 @@ function trackStep(st, det) {
     st.stable++;
     if (!st.locked && st.stable >= 2) { // v35: lock on 2 agreeing
       st.locked = true;
-      st.anchor = { w: st.box.w, h: st.box.h }; // v36 growth cap
+      st.anchor = { w: st.box.w, h: st.box.h, cw: st.box.cw, ch: st.box.ch }; // v36 growth cap
       st.event = 'locked';
     }
     st.scanReady = st.locked && st.stable >= 3 &&
       (det.template === undefined || det.template >= 0.28); // v35/v36
+    // v38 slow re-anchor: while locked on a card whose layout still
+    // scores strongly (template ≥ 0.52 — the card fills the box, so
+    // a size change is the card genuinely moving closer/farther,
+    // not desk margin creeping in, which drags the fill/template
+    // down), the anchor itself drifts 14% of the way toward the
+    // current box each detection. Minor adjustments accumulate;
+    // creep with a weakening template never re-anchors and stays
+    // capped. Undefined template (harness sequences) is exempt,
+    // matching the low-template rule above.
+    if (st.locked && st.anchor &&
+        (det.template === undefined || det.template >= 0.52)) {
+      st.anchor.w += (st.box.w - st.anchor.w) * 0.14;
+      st.anchor.h += (st.box.h - st.anchor.h) * 0.14;
+      if (st.anchor.cw !== undefined && st.box.cw !== undefined) {
+        st.anchor.cw += (st.box.cw - st.anchor.cw) * 0.14;
+        st.anchor.ch += (st.box.ch - st.anchor.ch) * 0.14;
+      }
+    }
     return st;
   }
   // Disagreeing (or first-ever) candidate: it proves itself as a
   // pending rival while the current box stays exactly where it was.
-  if (st.box && st.locked) st.stable = Math.min(st.stable, 1);
+  if (st.box && st.locked) st.stable = Math.min(st.stable, 2); // v38: one rival det shouldn't restart stability
   st.scanReady = false;
   if (st.pending && trackBoxesAgree(st.pending, det)) {
     st.pending = smoothTrackBox(st.pending, det);
@@ -4279,7 +4445,7 @@ function trackStep(st, det) {
     st.history = [det];
     if (st.pendingN >= 2) {
       st.locked = true;
-      st.anchor = { w: st.box.w, h: st.box.h }; // v36
+      st.anchor = { w: st.box.w, h: st.box.h, cw: st.box.cw, ch: st.box.ch }; // v36
       st.event = 'locked';
       st.pending = null; st.pendingN = 0;
     }
@@ -4292,7 +4458,7 @@ function trackStep(st, det) {
     if (!st.locked) st.event = 'locked';
     else st.event = 'switched';
     st.locked = true;
-    st.anchor = { w: st.box.w, h: st.box.h }; // v36: re-acquire re-anchors
+    st.anchor = { w: st.box.w, h: st.box.h, cw: st.box.cw, ch: st.box.ch }; // v36: re-acquire re-anchors
     st.scanReady = false; // one more agreeing detection to scan
   }
   return st;
@@ -4322,11 +4488,22 @@ function paintTrackGuide() {
   if (!guide) return;
   const box = live.track && live.track.locked && live.track.miss < 2 ? live.track.box : null; // v35: no box until found, no stale box
   if (box) {
-    guide.style.left = (box.x * 100).toFixed(2) + '%';
-    guide.style.top = (box.y * 100).toFixed(2) + '%';
-    guide.style.width = (box.w * 100).toFixed(2) + '%';
-    guide.style.height = (box.h * 100).toFixed(2) + '%';
-    guide.style.transform = 'none';
+    if (box.angle !== undefined && box.cx !== undefined &&
+        Math.abs(Math.sin(box.angle)) > 0.03) {
+      // v38: rotated rectangle hugging a diagonal/sideways card.
+      guide.style.left = (box.cx * 100).toFixed(2) + '%';
+      guide.style.top = (box.cy * 100).toFixed(2) + '%';
+      guide.style.width = (box.cw * 100).toFixed(2) + '%';
+      guide.style.height = (box.ch * 100).toFixed(2) + '%';
+      guide.style.transform = 'translate(-50%, -50%) rotate(' +
+        (box.angle * 180 / Math.PI).toFixed(1) + 'deg)';
+    } else {
+      guide.style.left = (box.x * 100).toFixed(2) + '%';
+      guide.style.top = (box.y * 100).toFixed(2) + '%';
+      guide.style.width = (box.w * 100).toFixed(2) + '%';
+      guide.style.height = (box.h * 100).toFixed(2) + '%';
+      guide.style.transform = 'none';
+    }
     guide.classList.add('tracking');
   } else {
     guide.style.left = ''; guide.style.top = '';
@@ -4423,6 +4600,9 @@ function liveSampleCrop(video, guide) {
       if (b.angle !== undefined && Math.abs(b.angle) > 0.02) {
         // Deskew: rotate the frame back by the card's tilt so the
         // art window lands where the fingerprint expects it.
+        // Orientation ambiguous at strong rotation: fingerprint
+        // burst also tries the 180°-rotated crop (see sampleLiveFrame).
+        crop.tryFlip = Math.abs(Math.sin(b.angle)) > 0.5 || Math.cos(b.angle) < 0;
         crop.deskew = {
           angle: b.angle,
           cx: vis.sx + b.cx * vis.sw,
@@ -4721,7 +4901,7 @@ async function startLive() {
   live.burst = null;
   live.recent = [];
   live.stableId = ''; live.stableN = 0;
-  live.suppressId = '';
+  live.suppressId = ''; live.suppressMissN = 0;
   live.candidates = [];
   paintFpCandidates('live');
   live.torchOn = false;
@@ -4939,7 +5119,24 @@ function sampleLiveFrame() {
     }
     live.burst = null;
     const h = window.Fingerprint.hashCardImage(avg, W, H);
-    handleLiveSample(fpSearch(h.hi, h.lo, 10));
+    let res = fpSearch(h.hi, h.lo, 10);
+    if (crop.tryFlip) {
+      // 180° rotation of the averaged crop = reversed pixel order.
+      if (!live.flipBuf || live.flipBuf.length !== avg.length) {
+        live.flipBuf = new Uint8ClampedArray(avg.length);
+      }
+      const fb = live.flipBuf, nPx = W * H;
+      for (let i = 0; i < nPx; i++) {
+        const s4 = i * 4, d4 = (nPx - 1 - i) * 4;
+        fb[d4] = avg[s4]; fb[d4 + 1] = avg[s4 + 1]; fb[d4 + 2] = avg[s4 + 2];
+      }
+      const fh = window.Fingerprint.hashCardImage(fb, W, H);
+      const fres = fpSearch(fh.hi, fh.lo, 10);
+      const bestD = res.top[0] ? res.top[0].d : 999;
+      const fBestD = fres.top[0] ? fres.top[0].d : 999;
+      if (fBestD < bestD) res = fres;
+    }
+    handleLiveSample(res);
   } catch (e) { /* one bad frame must never kill the loop */ }
   live.busy = false;
 }
@@ -4990,7 +5187,11 @@ function handleLiveSample(res) {
   // the local), so the local holds exactly what each repeated
   // read returned.
   let suppressId = live.suppressId;
-  if (suppressId && bestId !== suppressId) { live.suppressId = ''; suppressId = ''; }
+  if (suppressId) {
+    const step = fpSuppressStep(suppressId, live.suppressMissN, bestId, bestD);
+    live.suppressId = step.suppressId; live.suppressMissN = step.missN;
+    suppressId = step.suppressId;
+  }
   // The consensus window array is held in a local for the push /
   // trim and the counting scan below: the old code re-read
   // live.recent on every access — the push, the length check, the
@@ -5382,7 +5583,17 @@ async function presentFpMatch(entry, source) {
   // exactly what each repeated read returned, including the fetch
   // after the binder-load await below.
   const mId = m.id;
-  fpPresent = { source, i: entryI, d: entry.d, filed: false, card: null, sel: null, ownedBefore: null };
+  // v38: re-tapping the same printing in the candidate picks after
+  // filing it must not mint a fresh unfiled presentation — that
+  // snapshot the post-filing owned count and warned about the copy
+  // just filed. Carry the filed state (and pre-filing snapshot) over.
+  const prevPresent = fpPresent;
+  const carryFiled = !!(prevPresent && prevPresent.filed && prevPresent.i === entryI);
+  fpPresent = { source, i: entryI, d: entry.d,
+    filed: carryFiled,
+    card: carryFiled ? prevPresent.card : null,
+    sel: carryFiled ? prevPresent.sel : null,
+    ownedBefore: carryFiled ? prevPresent.ownedBefore : null };
   if (source === 'live') {
     // v35 found feedback: short buzz + flash, big-card screen.
     try { if (navigator.vibrate) navigator.vibrate(60); } catch (e) {}
@@ -5390,7 +5601,7 @@ async function presentFpMatch(entry, source) {
   }
   // From the camera, a presented printing is suppressed until it
   // leaves the frame — filed or dismissed alike.
-  if (source === 'live') live.suppressId = mId;
+  if (source === 'live') { live.suppressId = mId; live.suppressMissN = 0; }
   if (!state.binders.length) { try { await loadMyBinders(); } catch (e) { /* the panel explains instead */ } }
   renderFpPresent();
   // v29: fetch the presented printing's full Scryfall record (by id)

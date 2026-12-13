@@ -307,6 +307,7 @@ input:focus, select:focus, textarea:focus {
 .search-hit .hit-owned { color: var(--accent); font-size: .83rem; font-weight: 600; }
 .pick-panel { margin-top: .8rem; background: var(--surface); border: 1px solid var(--accent); border-radius: var(--radius); padding: .9rem; box-shadow: var(--shadow-card); }
 .pick-panel .pick-row { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; }
+.sw-update { position: fixed; left: 50%; bottom: 1rem; transform: translateX(-50%); z-index: 9999; padding: .65rem 1rem; border: 1px solid var(--accent); border-radius: 999px; background: var(--surface); color: var(--accent); font-weight: 700; font-size: .95rem; box-shadow: 0 4px 18px rgba(0,0,0,.35); cursor: pointer; }
 .fp-owned-banner { margin-top: .6rem; padding: .55rem .7rem; border: 1px solid var(--accent); border-radius: var(--radius-sm); color: var(--accent); font-weight: 600; font-size: .9rem; }
 
 /* ---------- card grid ---------- */
@@ -502,7 +503,7 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
    left/top/width/height in % of the stage). The short transition
    smooths the ~6/s detection updates into a glide; the green
    border + lighter dim say "locked on" vs the centre fallback. */
-.live-guide { transition: left .22s ease-out, top .22s ease-out, width .22s ease-out, height .22s ease-out; } /* v34: longer glide, less jump */
+.live-guide { transition: left .22s ease-out, top .22s ease-out, width .22s ease-out, height .22s ease-out, transform .22s ease-out; } /* v34: longer glide, less jump */
 .live-guide.tracking {
   aspect-ratio: auto;
   border-color: #35d07f;
