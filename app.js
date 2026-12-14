@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v46'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v47'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -3722,6 +3722,7 @@ function aiFinderOn() {
 const aiFinder = {
   scriptPromise: null, busy: false, lastCheck: 0, quad: null, agree: 0,
   partial: false, failed: false, canvas: null, ctx: null, timingEl: null, debugEl: null,
+  flipBuf: null, // reused 180°-flip scratch for aiSampleResult (never retained)
   quadAt: 0, // when the quad was last confirmed by a model check (v42)
 };
 function loadCardfinderScript() {
@@ -3937,7 +3938,14 @@ function aiSampleResult(video) {
   // 4+ (exam: random flip bests sit at d 12-16, so a small win is
   // noise, not orientation evidence).
   {
-    const fb = new Uint8ClampedArray(exactPx.length);
+    // Reuse the flip scratch across samples (the v40 path already
+    // does this with live.flipBuf): the loop below rewrites every
+    // byte and hashCardImage reads it synchronously without
+    // retaining it, so sharing the buffer changes nothing.
+    if (!aiFinder.flipBuf || aiFinder.flipBuf.length !== exactPx.length) {
+      aiFinder.flipBuf = new Uint8ClampedArray(exactPx.length);
+    }
+    const fb = aiFinder.flipBuf;
     const nPx = 252 * 352;
     for (let i = 0; i < nPx; i++) {
       const s4 = i * 4, d4 = (nPx - 1 - i) * 4;
@@ -3957,7 +3965,7 @@ function aiSampleResult(video) {
     top, hashes,
     // v46 words-first: OCR re-warps this frame bigger (630x880)
     // on the first stable sample of each presentation.
-    warpSource: { frame, quad: aiFinder.quad, flipped },
+    warpSource: { frame, quad: aiFinder.quad, flipped, video },
     tieCount: flipped ? tieCount
       : Math.max(aggTies, top[0].d <= FP_STRONG_D ? 1 : tieCount),
     debug: { quality, flipped },
@@ -4053,6 +4061,107 @@ function fpArtDistance(i, hashes) {
   }
   return best;
 }
+
+/* ----- v47 tags (Jakson's idea, soft-only) -----
+   tags-sidecar.bin: 2 bytes/printing in pack order, built from
+   Scryfall bulk join (120,045/120,045): byte0 colour-identity
+   bits WUBRG + P/T + legendary, byte1 type bits. Used ONLY as a
+   small soft penalty when the detected frame colour disagrees,
+   plus no-pool rescue re-ranking. NEVER a hard filter: detected
+   tags hard-filtering measured 14->9 on exam stills, soft
+   penalty 2 measured 14->16 (oracle tags would be 14->26). */
+const tagSidecar = { data: null, promise: null };
+function loadTagSidecar() {
+  if (tagSidecar.data || tagSidecar.promise) return tagSidecar.promise;
+  tagSidecar.promise = fetch('tags-sidecar.bin')
+    .then((r) => (r.ok ? r.arrayBuffer() : null))
+    .then((buf) => { if (buf) tagSidecar.data = new Uint8Array(buf); })
+    .catch(() => { /* tags are a bonus; absence changes nothing */ });
+  return tagSidecar.promise;
+}
+// Crude frame-colour read from the warp's side frame strips.
+// Returns 0-4 (WUBRG), 5 = colourless/gold-ish, or null when not
+// confident. Detection is weak on special frames by design of
+// the exam; that is exactly why it only ever adds penalty 2.
+function detectFrameColor(px, w, h) {
+  try {
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let y = Math.floor(h * 0.25); y < h * 0.75; y += 7) {
+      for (const fx of [0.035, 0.955]) {
+        const x = Math.floor(w * fx);
+        const s4 = (y * w + x) * 4;
+        r += px[s4]; g += px[s4 + 1]; b += px[s4 + 2]; n++;
+      }
+    }
+    if (!n) return null;
+    r /= n; g /= n; b /= n;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    const sat = mx ? (mx - mn) / mx : 0;
+    if (mx > 205 && sat < 0.18) return 0;          // pale/white frame
+    if (mx < 70 && sat < 0.35) return 2;           // black frame
+    if (sat < 0.14) return 5;                      // grey/colourless
+    if (sat < 0.30) return null;                   // not confident
+    if (r === mx && g > b + 25 && r > g + 25) return 5; // gold/multicolour
+    if (r === mx) return 3;                        // red
+    if (g === mx) return 4;                        // green
+    return 1;                                      // blue
+  } catch (e) { return null; }
+}
+function tagPenalty(i, frameColor) {
+  if (frameColor == null || !tagSidecar.data) return 0;
+  const ci = tagSidecar.data[i * 2] & 31;
+  if (frameColor === 5) return ci === 0 ? 0 : 2;
+  if (ci === 0) return 0; // lands/colourless: frame colour lies
+  return (ci & (1 << frameColor)) ? 0 : 2;
+}
+
+/* ----- v47 camera readout + manual lens cycle (trial mode) -----
+   The grain complaint cannot be settled offline: the debug line
+   now shows what the phone actually delivers (resolution/fps/
+   lens label), and the lens button cycles rear lenses so a
+   silently-wrong ultra-wide pick is empirically testable. */
+function updateCameraDebug(stream) {
+  try {
+    const track = stream && stream.getVideoTracks()[0];
+    if (!track) { live.cameraDebug = ''; return; }
+    const st = typeof track.getSettings === 'function' ? track.getSettings() : {};
+    live.cameraDebug = (st.width || '?') + 'x' + (st.height || '?') +
+      (st.frameRate ? '@' + Math.round(st.frameRate) : '') +
+      ' "' + String(track.label || st.deviceId || 'lens').slice(0, 42) + '"' +
+      (st.facingMode ? ' ' + st.facingMode : '');
+  } catch (e) { live.cameraDebug = ''; }
+}
+async function cycleScannerLens() {
+  if (!live.stream) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const inputs = devices.filter((d) => d.kind === 'videoinput' &&
+      !/front|user|face/i.test(d.label || ''));
+    if (inputs.length < 2) { liveSetStatus('Only one rear lens is visible to the browser.'); return; }
+    const cur = live.stream.getVideoTracks()[0];
+    const curId = cur && cur.getSettings && cur.getSettings().deviceId;
+    let idx = inputs.findIndex((d) => d.deviceId === curId);
+    idx = (idx + 1) % inputs.length;
+    const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: Object.assign({ deviceId: { exact: inputs[idx].deviceId } }, size),
+      audio: false });
+    applyContinuousCameraModes(stream);
+    const old = live.stream;
+    live.stream = stream;
+    if (old) old.getTracks().forEach((t) => t.stop());
+    if (!live.videoEl) live.videoEl = $('#live-video');
+    live.videoEl.srcObject = stream;
+    try { await live.videoEl.play(); } catch (e) { /* playsinline */ }
+    live.hold = null; live.burst = null; live.torchOn = false;
+    aiFinderReset(); resetTracking();
+    updateCameraDebug(stream);
+    liveSetStatus('Lens ' + (idx + 1) + '/' + inputs.length + ': ' + live.cameraDebug);
+  } catch (e) {
+    liveSetStatus('That lens refused to open — staying on the current one.');
+  }
+}
+
 async function ocrAttempt(warpSource) {
   if (ocrRescue.busy || ocrRescue.failed || !live.pack) return;
   const gen = ocrRescue.generation;
@@ -4070,10 +4179,15 @@ async function ocrAttempt(warpSource) {
     ocrRescue.prepared = true;
     if (!live.stream || !aiFinderOn() || gen !== ocrRescue.generation) return;
     const cf = window.SpellbinderCardfinder;
-    let px = cf.warpQuad(warpSource.frame, warpSource.quad, 630, 880, 0);
+    // v47 camera pixel path: OCR frame at native visible
+    // resolution (the 1280 cap + 630 warp starved bottom text to
+    // 6-11px); warp 945x1320, prep targets scaled in ocr.js.
+    const ocrFrame = (warpSource.video && aiCaptureFrame(warpSource.video, 2560)) ||
+      warpSource.frame;
+    let px = cf.warpQuad(ocrFrame, warpSource.quad, 945, 1320, 0);
     if (!px) return;
     if (warpSource.flipped) {
-      const fb = new Uint8ClampedArray(px.length), nPx = 630 * 880;
+      const fb = new Uint8ClampedArray(px.length), nPx = 945 * 1320;
       for (let i = 0; i < nPx; i++) {
         const s4 = i * 4, d4 = (nPx - 1 - i) * 4;
         fb[d4] = px[s4]; fb[d4 + 1] = px[s4 + 1];
@@ -4081,25 +4195,60 @@ async function ocrAttempt(warpSource) {
       }
       px = fb;
     }
-    const read = await ocr.readCard(px, 630, 880);
+    if (!ocrRescue.index) ocrRescue.index = ocr.buildIndex(live.pack.meta);
+    const read = await ocr.readCard(px, 945, 1320, ocrRescue.index);
     if (!read || !live.stream || !aiFinderOn() ||
         gen !== ocrRescue.generation) return;
-    if (!ocrRescue.index) ocrRescue.index = ocr.buildIndex(live.pack.meta);
     const meta = live.pack.meta;
-    const bottomHits = ocr.lookupBottom(ocrRescue.index, ocr.parseBottom(read.bottomText));
-    const nameMatch = ocr.fuzzyName(ocrRescue.index, read.nameText, 0.6);
-    ocrRescue.debugText = 'OCR bottom "' + read.bottomText.replace(/\s+/g, ' ').slice(0, 40) +
-      '" name "' + read.nameText.replace(/\s+/g, ' ').slice(0, 40) + '"' +
+    // v47 union pool: every read contributes candidates; a false
+    // bottom hit no longer overrides a correct name read (the
+    // shipped fusion flaw). Art distance picks within the union.
+    const bottomHits = [];
+    for (const t of read.bottomTexts) {
+      for (const i of ocr.lookupBottom(ocrRescue.index, ocr.parseBottom(t))) {
+        if (!bottomHits.includes(i)) bottomHits.push(i);
+      }
+    }
+    const nameMatches = [];
+    for (const t of read.nameTexts) {
+      const m = ocr.fuzzyName(ocrRescue.index, t, 0.6);
+      if (m && !nameMatches.some((x) => x.name === m.name)) nameMatches.push(m);
+    }
+    const nameMatch = nameMatches.slice().sort((a, b) => b.sim - a.sim)[0] || null;
+    ocrRescue.debugText = 'OCR ' + read.reads.length + ' reads' +
+      (read.earlyExit ? ' (agree, early exit)' : '') +
+      ' bottom "' + read.bottomTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) +
+      '" name "' + read.nameTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) + '"' +
       (nameMatch ? ' -> ' + nameMatch.name + ' ' + nameMatch.sim.toFixed(2) : '') +
-      (bottomHits.length ? ' -> ' + bottomHits.map((i) => meta[i].set.toUpperCase() + ' #' + meta[i].cn).join(',') : '') +
+      (bottomHits.length ? ' -> ' + bottomHits.slice(0, 6).map((i) => meta[i].set.toUpperCase() + ' #' + meta[i].cn).join(',') : '') +
       ' · ' + (read.ms / 1000).toFixed(1) + 's';
-    // Narrow by words, pick by art.
-    const pool = bottomHits.length ? bottomHits
-      : (nameMatch ? nameMatch.idx : []);
-    if (!pool.length) { ocrRescue.result = null; return; }
+    const poolSet = new Set(bottomHits);
+    for (const m of nameMatches) for (const i of m.idx) poolSet.add(i);
+    const pool = Array.from(poolSet);
     const hashes = ocrRescue.lastHashes;
+    // v47 tags, SOFT ONLY: frame-colour mismatch adds a small
+    // penalty in scoring; never a hard filter (detected-tag hard
+    // filtering measured 14->9, soft penalty 14->16).
+    const frameColor = detectFrameColor(px, 945, 1320);
+    if (!pool.length) {
+      // No-pool rescue: re-rank the global art top by soft tag
+      // penalty only; no pin, no present, tap-to-pick unchanged.
+      if (frameColor != null && ocrRescue.lastTopIdx && ocrRescue.lastTopIdx.length) {
+        const ranked = ocrRescue.lastTopIdx.map((e) => ({
+          i: e.i, d: e.d, score: e.d + tagPenalty(e.i, frameColor) }))
+          .sort((a, b) => a.score - b.score);
+        if (ranked[0].i !== ocrRescue.lastTopIdx[0].i) {
+          ocrRescue.result = { entry: { i: ranked[0].i, d: ranked[0].d },
+            alternates: [], pin: false, disagree: false, at: performance.now() };
+          live.candidates = mergeOcrCandidates(live.candidates);
+          paintFpCandidates('live');
+        }
+      }
+      return;
+    }
     const scored = pool.map((i) => ({ i, d: fpArtDistance(i, hashes) }))
-      .sort((a, b) => a.d - b.d);
+      .map((e) => ({ ...e, score: e.d + tagPenalty(e.i, frameColor) }))
+      .sort((a, b) => a.score - b.score || a.d - b.d);
     const pick = scored[0];
     const pickMeta = meta[pick.i];
     if (pickMeta.id === live.suppressId) return;
@@ -5943,6 +6092,9 @@ async function startLive() {
   live.stopEl.hidden = false;
   // Torch toggle only when the running track reports the capability.
   const track = stream.getVideoTracks()[0];
+  updateCameraDebug(stream); // v47 delivered-settings readout
+  const lensBtn = $('#live-lens');
+  if (lensBtn) lensBtn.hidden = !aiFinderOn();
   const torchBtn = liveTorchEl();
   if (torchBtn) {
     torchBtn.hidden = !(track && scannerTrackCaps(track).torch === true);
@@ -5956,7 +6108,8 @@ async function startLive() {
   aiFinderReset();
   if (aiFinderOn()) {
     aiFinderPreload((m) => liveSetStatus(m));
-    ocrPreload((m) => liveSetStatus(m)); // v46 words-first: warm reader now
+    ocrPreload((m) => liveSetStatus(m)); // words-first: warm reader now
+    loadTagSidecar(); // v47 soft tags, bonus only
   }
   liveSetStatus('Hold one card up — the box will find it…');
   live.timer = setInterval(sampleLiveFrame, FP_SAMPLE_MS);
@@ -5991,6 +6144,7 @@ function stopLive() {
   if (!live.stopEl) live.stopEl = $('#live-stop');
   const stop = live.stopEl; if (stop) stop.hidden = true;
   const torch = liveTorchEl(); if (torch) torch.hidden = true;
+  const lensB = $('#live-lens'); if (lensB) lensB.hidden = true;
   if (!live.toggleEl) live.toggleEl = $('#live-toggle');
   const tog = live.toggleEl; if (tog) tog.disabled = false;
   // The presentation record is read once here and reused for its
@@ -6232,7 +6386,8 @@ function handleLiveSample(res, aiMode) {
       ' · quality ' + (dbg.quality != null ? dbg.quality.toFixed(2) : '?') +
       (dbg.flipped ? ' · flipped' : '') +
       ' · hold ' + (live.hold ? live.hold.name : '—') +
-      (ocrRescue.debugText ? ' · ' + ocrRescue.debugText : ''));
+      (ocrRescue.debugText ? ' · ' + ocrRescue.debugText : '') +
+      (live.cameraDebug ? ' · cam ' + live.cameraDebug : ''));
   }
   // Words first (v46, AI mode only): OCR fires on the first
   // stable sample of this presentation, whatever the fingerprint
@@ -6245,6 +6400,7 @@ function handleLiveSample(res, aiMode) {
   if (aiMode) {
     ocrRescue.lastHashes = res.hashes || ocrRescue.lastHashes;
     ocrRescue.lastTopNames = top.slice(0, 5).map((t) => t.name);
+    ocrRescue.lastTopIdx = top.slice(0, 5).map((t) => ({ i: t.i, d: t.d }));
     ocrRescue.lastGlobalD = best ? bestD : 99;
     const weak = !usableBest || bestD > FP_STRONG_D || !live.hold;
     const nowMs = performance.now();
@@ -6259,7 +6415,7 @@ function handleLiveSample(res, aiMode) {
       ocrAttempt(res.warpSource);
     }
     wordsPending = ocrRescue.busy && !!ocrRescue.pendingSince &&
-      nowMs - ocrRescue.pendingSince < 3000;
+      nowMs - ocrRescue.pendingSince < 5000;
     escalate = weak && ocrRescue.weakSince &&
       nowMs - ocrRescue.weakSince >= 10000 && !ocrRescue.result;
   }
@@ -8087,6 +8243,8 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#photo-file-cam').addEventListener('change', onPhotoInput);
   $('#photo-file-pick').addEventListener('change', onPhotoInput);
   $('#live-torch').addEventListener('click', toggleLiveTorch);
+  const lensBtnEl = $('#live-lens');
+  if (lensBtnEl) lensBtnEl.addEventListener('click', cycleScannerLens);
   $('#live-stage').addEventListener('click', (e) => {
     if (!live.stream) return;
     // Reuse the sampler's cached #live-video element: it is static

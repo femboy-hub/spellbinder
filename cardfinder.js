@@ -187,6 +187,15 @@
   // img: {data:Uint8ClampedArray RGBA, width, height} -> CHW float tensor
   // data + letterbox params. Grey 114 padding, bilinear resize, /255 —
   // identical to eval/evaluate.py letterbox().
+  // Horizontal-pass scratch plane, reused across calls (grow-only:
+  // full-frame and centre-crop letterboxes alternate within one
+  // check, so an exact-size cache would reallocate on every call).
+  // It is internal to letterboxTensor — written by the horizontal
+  // pass, read by the vertical pass of the same synchronous call,
+  // never returned or retained — so sharing it changes nothing
+  // observable; the used region is re-zeroed before each use,
+  // exactly the state a fresh Float32Array starts in.
+  let letterboxTmp = null;
   function letterboxTensor(img) {
     const w = img.width, h = img.height;
     const s = Math.min(SIZE / w, SIZE / h);
@@ -222,7 +231,12 @@
     };
     const wx = axisWeights(w, nw), wy = axisWeights(h, nh);
     // Horizontal pass: tmp[nw x h x 3]
-    const tmp = new Float32Array(nw * h * 3);
+    const tmpNeed = nw * h * 3;
+    if (!letterboxTmp || letterboxTmp.length < tmpNeed) {
+      letterboxTmp = new Float32Array(tmpNeed);
+    }
+    const tmp = letterboxTmp;
+    tmp.fill(0, 0, tmpNeed);
     for (let y = 0; y < h; y++) {
       const rowOff = y * w * 4;
       for (let x = 0; x < nw; x++) {
@@ -236,17 +250,25 @@
         }
       }
     }
+    const plane = SIZE * SIZE;
     for (let y = 0; y < nh; y++) {
       const { idx, wts } = wy[y];
+      const dstRow = (y + padY) * SIZE + padX;
       for (let x = 0; x < nw; x++) {
-        const dst = (y + padY) * SIZE + (x + padX);
-        for (let c = 0; c < 3; c++) {
-          let v = 0;
-          for (let k = 0; k < idx.length; k++) {
-            v += tmp[(idx[k] * nw + x) * 3 + c] * wts[k];
-          }
-          out[c * SIZE * SIZE + dst] = v / 255;
+        // One tap loop for all three channels (the tap offsets and
+        // weights are channel-independent); each channel still sums
+        // its taps in the same k order, so values are identical.
+        let v0 = 0, v1 = 0, v2 = 0;
+        for (let k = 0; k < idx.length; k++) {
+          const so = (idx[k] * nw + x) * 3, wt = wts[k];
+          v0 += tmp[so] * wt;
+          v1 += tmp[so + 1] * wt;
+          v2 += tmp[so + 2] * wt;
         }
+        const dst = dstRow + x;
+        out[dst] = v0 / 255;
+        out[plane + dst] = v1 / 255;
+        out[2 * plane + dst] = v2 / 255;
       }
     }
     return { data: out, s, padX, padY };
