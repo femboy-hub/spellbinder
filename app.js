@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v43'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v44'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -3599,9 +3599,12 @@ function fpFrameQuality(px, w, h) {
 // Muse app's honesty rule: when printings tie at the best distance,
 // say so and let the member pick — never declare a winner.
 function fpStrengthWord(d) {
-  if (d <= FP_STRONG_D) return 'Strong';
-  if (d <= FP_WEAK_D) return 'Close';
-  return 'Weak';
+  // v44 honesty fix: d 11-16 is what degraded/glare hashes score
+  // against random cards (Guildgate video) — calling that "Close"
+  // misled. Only d<=10 is close; 11-16 is a weak match.
+  if (d <= FP_STRONG_D) return 'Close';
+  if (d <= 16) return 'Weak';
+  return 'Very weak';
 }
 function fpTieLine(source, d) {
   // The source test is evaluated once here and reused for both
@@ -3754,6 +3757,7 @@ function aiFinderReset() {
   aiFinder.busy = false; aiFinder.lastCheck = 0; aiFinder.quadAt = 0;
   aiFinderTiming('');
   aiFinderDebug('');
+  ocrReset();
 }
 // Trial debug line (v43): what the AI sample actually saw — top
 // name/distance, tie count, margin, hold state — so a wrong-name
@@ -3833,7 +3837,7 @@ function aiDetectTick(video) {
       // (corners jumped), both mean: new outline, fresh naming.
       if (prev && (!near ||
           Math.hypot(box.cx - prev.cx, box.cy - prev.cy) > 0.08)) {
-        live.hold = null; live.burst = null;
+        live.hold = null; live.burst = null; ocrReset();
       }
       aiFinder.quad = near
         ? res.det.corners.map((c, i) => [
@@ -3853,12 +3857,12 @@ function aiDetectTick(video) {
         ? 'AI locked on — hold steady…' : 'AI found it — hold steady…');
     } else if (res.status === 'partial') {
       aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = true;
-      live.burst = null; live.hold = null; // v43: partial check drops the pin
+      live.burst = null; live.hold = null; ocrReset(); // v43: partial check drops the pin
       if (live.track) { live.track.scanReady = false; }
       liveSetStatus('Card is partly out of frame — show the whole card.');
     } else {
       aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = false;
-      live.hold = null; // v43: no-card check drops the pin
+      live.hold = null; ocrReset(); // v43: no-card check drops the pin
     }
   }).catch(() => {
     aiFinder.busy = false;
@@ -3893,6 +3897,7 @@ function aiSampleResult(video) {
   const bestByI = new Map();
   let tieCount = 1;
   let exactPx = null;
+  const hashes = []; // v44: retained for OCR-narrowed art distance
   for (const inset of [-0.01, 0, 0.01]) {
     // 252x352: exam-identical naming to 504x704 at a third of the
     // warp cost — three insets must fit the 300ms sample tick.
@@ -3900,6 +3905,7 @@ function aiSampleResult(video) {
     if (!px) continue;
     if (inset === 0) exactPx = px;
     const h = window.Fingerprint.hashCardImage(px, 252, 352);
+    hashes.push(h);
     const res = fpSearch(h.hi, h.lo, 10);
     for (const t of res.top) {
       const cur = bestByI.get(t.i);
@@ -3946,12 +3952,151 @@ function aiSampleResult(video) {
   }
   const aggTies = top.filter((t) => t.d === top[0].d).length;
   return {
-    top,
+    top, hashes,
+    // v44 OCR rescue re-warps this frame bigger (630x880) only if
+    // the scan turns out weak; easy scans never pay for it.
+    warpSource: { frame, quad: aiFinder.quad, flipped },
     tieCount: flipped ? tieCount
       : Math.max(aggTies, top[0].d <= FP_STRONG_D ? 1 : tieCount),
     debug: { quality, flipped },
   };
 }
+
+/* ----- OCR rescue (v44, Jakson's words-then-art design) -----
+   "Read the name only and then it looks at the art. It uses the
+   name to figure out what card am I looking at and then it uses
+   the artwork to search for all the art types." When fingerprint
+   naming is weak (best d>10, or no pin after ~2 s) in AI mode,
+   ocr.js + tesseract.js lazy-load (~8.8 MB one-time, SW-cached)
+   and read the bottom-left set+collector line and the name band
+   off a bigger straightened warp. Bottom-line hits narrow to
+   exact printings; a fuzzy name narrows to that name's printings;
+   either way the fingerprint art distance — computed against
+   ONLY the narrowed pool, even if that printing ranked nowhere
+   globally — picks the printing. Safeguards (prototype: 2/46 OCR
+   false hits): OCR never auto-files; pinning needs fingerprint
+   agreement (art d<=16 within the narrowed pool, or OCR name in
+   the fingerprint top-5); presenting needs exact-printing OCR
+   with same-name art d<=16, or a confident name read with art
+   d<=10. Otherwise the OCR pick is a candidate row labelled
+   "Read from card text" and the member's tap decides. v40 mode
+   has no trusted straightened warp, so OCR stays AI-mode only. */
+const ocrRescue = {
+  scriptPromise: null, index: null, busy: false, failed: false,
+  weakSince: 0, weakStreak: 0, lastTry: 0, result: null,
+  debugText: '', lastHashes: null, lastTopNames: [],
+};
+function ocrReset() {
+  ocrRescue.weakSince = 0; ocrRescue.weakStreak = 0;
+  ocrRescue.result = null; ocrRescue.debugText = '';
+  ocrRescue.lastHashes = null; ocrRescue.lastTopNames = [];
+}
+function loadOcrScript() {
+  if (window.SpellbinderOcr) return Promise.resolve(true);
+  if (!ocrRescue.scriptPromise) {
+    ocrRescue.scriptPromise = new Promise((resolve) => {
+      const el = document.createElement('script');
+      el.src = 'ocr.js';
+      el.onload = () => resolve(!!window.SpellbinderOcr);
+      el.onerror = () => resolve(false);
+      document.head.appendChild(el);
+    });
+  }
+  return ocrRescue.scriptPromise;
+}
+// Art distance of one pack printing against the retained sample
+// hashes (best across insets) — the name-narrowed comparison.
+function fpArtDistance(i, hashes) {
+  const words = live.pack.words;
+  let best = 64;
+  for (const h of hashes || []) {
+    const d = fpPopcount((words[i * 2] ^ h.hi) >>> 0) +
+              fpPopcount((words[i * 2 + 1] ^ h.lo) >>> 0);
+    if (d < best) best = d;
+  }
+  return best;
+}
+async function ocrAttempt(warpSource) {
+  if (ocrRescue.busy || ocrRescue.failed || !live.pack) return;
+  ocrRescue.busy = true;
+  ocrRescue.lastTry = performance.now();
+  try {
+    if (!await loadOcrScript()) { ocrRescue.failed = true; return; }
+    const ocr = window.SpellbinderOcr;
+    if (!await ocr.ensureLoaded((m) => liveSetStatus(m))) {
+      ocrRescue.failed = true; return;
+    }
+    if (!live.stream || !aiFinderOn()) return;
+    const cf = window.SpellbinderCardfinder;
+    let px = cf.warpQuad(warpSource.frame, warpSource.quad, 630, 880, 0);
+    if (!px) return;
+    if (warpSource.flipped) {
+      const fb = new Uint8ClampedArray(px.length), nPx = 630 * 880;
+      for (let i = 0; i < nPx; i++) {
+        const s4 = i * 4, d4 = (nPx - 1 - i) * 4;
+        fb[d4] = px[s4]; fb[d4 + 1] = px[s4 + 1];
+        fb[d4 + 2] = px[s4 + 2]; fb[d4 + 3] = 255;
+      }
+      px = fb;
+    }
+    const read = await ocr.readCard(px, 630, 880);
+    if (!read || !live.stream || !aiFinderOn()) return;
+    if (!ocrRescue.index) ocrRescue.index = ocr.buildIndex(live.pack.meta);
+    const meta = live.pack.meta;
+    const bottomHits = ocr.lookupBottom(ocrRescue.index, ocr.parseBottom(read.bottomText));
+    const nameMatch = ocr.fuzzyName(ocrRescue.index, read.nameText, 0.6);
+    ocrRescue.debugText = 'OCR bottom "' + read.bottomText.replace(/\s+/g, ' ').slice(0, 40) +
+      '" name "' + read.nameText.replace(/\s+/g, ' ').slice(0, 40) + '"' +
+      (nameMatch ? ' -> ' + nameMatch.name + ' ' + nameMatch.sim.toFixed(2) : '') +
+      (bottomHits.length ? ' -> ' + bottomHits.map((i) => meta[i].set.toUpperCase() + ' #' + meta[i].cn).join(',') : '') +
+      ' · ' + (read.ms / 1000).toFixed(1) + 's';
+    // Narrow by words, pick by art.
+    const pool = bottomHits.length ? bottomHits
+      : (nameMatch ? nameMatch.idx : []);
+    if (!pool.length) { ocrRescue.result = null; return; }
+    const hashes = ocrRescue.lastHashes;
+    const scored = pool.map((i) => ({ i, d: fpArtDistance(i, hashes) }))
+      .sort((a, b) => a.d - b.d);
+    const pick = scored[0];
+    const pickMeta = meta[pick.i];
+    if (pickMeta.id === live.suppressId) return;
+    const nameInTop5 = ocrRescue.lastTopNames.includes(pickMeta.name);
+    const exactOcr = bottomHits.length === 1 && bottomHits[0] === pick.i;
+    const strongPresent = (exactOcr && pick.d <= 16) ||
+      (nameMatch && nameMatch.sim >= 0.75 && pick.d <= 10);
+    const pin = strongPresent ||
+      (pick.d <= 16 && (bottomHits.length > 0 || nameInTop5));
+    ocrRescue.result = {
+      entry: { i: pick.i, d: pick.d, ocr: true },
+      alternates: scored.slice(1, 4).map((e) => ({ i: e.i, d: e.d, ocr: true })),
+      pin, at: performance.now(),
+    };
+    if (pin) {
+      live.hold = { id: pickMeta.id, i: pick.i, d: pick.d,
+        name: pickMeta.name, votes: 4, missN: 0, weakN: 0,
+        chalName: '', chalN: 0, bornAt: performance.now() };
+    }
+    if (strongPresent && !(fpPresent && fpPresent.source === 'live')) {
+      const entry = { i: pick.i, d: pick.d };
+      ocrRescue.result = null; live.hold = null;
+      presentFpMatch(entry, 'live');
+      return;
+    }
+    live.candidates = mergeOcrCandidates(live.candidates);
+    paintFpCandidates('live');
+    liveSetStatus('Read from card text: ' + pickMeta.name +
+      ' — tap it if that\'s your card.');
+  } catch (e) { /* OCR failure must never break scanning */ }
+  finally { ocrRescue.busy = false; }
+}
+function mergeOcrCandidates(list) {
+  const r = ocrRescue.result;
+  if (!r) return list;
+  const out = [r.entry];
+  for (const e of list) if (e.i !== r.entry.i) out.push(e);
+  return out.slice(0, 5);
+}
+
 let photoCandidates = [];             // photo path's latest top matches
 let photoCandidatesEl = null;         // cached #photo-candidates element (static in index.html, reused per paint)
 let photoStatusEl = null;             // cached #photo-status element (static in index.html, reused per status update)
@@ -5270,7 +5415,7 @@ function trackStep(st, det) {
   return st;
 }
 if (typeof window !== 'undefined') {
-  window.SpellbinderScanner = { APP_VERSION, detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings, fpFrameQuality, langFullName, fpMetaFromCard, fpFetchLanguages };
+  window.SpellbinderScanner = { APP_VERSION, detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings, fpFrameQuality, langFullName, fpMetaFromCard, fpFetchLanguages, fpStrengthWord, fpArtDistance, ocrRescue };
 }
 
 // The slice of the stream actually visible in the preview element
@@ -6007,7 +6152,7 @@ function handleLiveSample(res, aiMode) {
     ? { now: performance.now(), pinMaxD: 14, pinMargin: 2 }
     : { now: performance.now() });
   live.hold = step.hold;
-  live.candidates = step.display.slice(0, 5);
+  live.candidates = mergeOcrCandidates(step.display.slice(0, 5));
   // Tie line only when the displayed top IS the raw tied best —
   // a pinned held card above a tied challenger is not itself tied.
   const topIsRawBest = !!(usableBest && live.hold &&
@@ -6022,7 +6167,33 @@ function handleLiveSample(res, aiMode) {
       ' · ties ' + res.tieCount + ' · margin ' + margin +
       ' · quality ' + (dbg.quality != null ? dbg.quality.toFixed(2) : '?') +
       (dbg.flipped ? ' · flipped' : '') +
-      ' · hold ' + (live.hold ? live.hold.name : '—'));
+      ' · hold ' + (live.hold ? live.hold.name : '—') +
+      (ocrRescue.debugText ? ' · ' + ocrRescue.debugText : ''));
+  }
+  // OCR rescue trigger + failure escalation (v44, AI mode only):
+  // weak = best d>10 or nothing pinned. Two weak samples running
+  // (or ~2 s unpinned) fires one OCR read of this frame's warp;
+  // retries at most every 4 s while still weak. After ~10 s weak
+  // with no OCR pick, say so plainly instead of "hold steady".
+  let escalate = false;
+  if (aiMode) {
+    ocrRescue.lastHashes = res.hashes || ocrRescue.lastHashes;
+    ocrRescue.lastTopNames = top.slice(0, 5).map((t) => t.name);
+    const weak = !usableBest || bestD > FP_STRONG_D || !live.hold;
+    const nowMs = performance.now();
+    if (weak) {
+      if (!ocrRescue.weakSince) ocrRescue.weakSince = nowMs;
+      ocrRescue.weakStreak++;
+    } else {
+      ocrRescue.weakSince = 0; ocrRescue.weakStreak = 0;
+    }
+    if (weak && res.warpSource && !ocrRescue.busy && !ocrRescue.failed &&
+        (ocrRescue.weakStreak >= 2 || nowMs - ocrRescue.weakSince >= 2000) &&
+        nowMs - ocrRescue.lastTry >= 4000) {
+      ocrAttempt(res.warpSource);
+    }
+    escalate = weak && ocrRescue.weakSince &&
+      nowMs - ocrRescue.weakSince >= 10000 && !ocrRescue.result;
   }
   if (step.present && live.hold) {
     const entry = { i: live.hold.i, d: live.hold.d };
@@ -6034,7 +6205,9 @@ function handleLiveSample(res, aiMode) {
     const heldMeta = meta[live.hold.i];
     if (usableBest && !usableBest.unique &&
         bestMeta.name === live.hold.name) {
-      liveSetStatus('Close match — tap your printing below.');
+      liveSetStatus(bestD <= FP_STRONG_D
+        ? 'Close match — tap your printing below.'
+        : 'Weak match — tap your printing below, or move closer.');
     } else {
       liveSetStatus('Seeing ' + heldMeta.name + ' — hold steady…');
     }
@@ -6042,6 +6215,9 @@ function handleLiveSample(res, aiMode) {
     liveSetStatus('Checking ' + bestMeta.name + ' — hold steady…');
   } else {
     liveSetStatus('Looking… hold one card up, flat and out of glare — the box will find it.');
+  }
+  if (escalate) {
+    liveSetStatus('Can\'t identify yet — move closer / reduce glare.');
   }
 }
 
@@ -6171,7 +6347,7 @@ function paintFpCandidates(source) {
     cachedByEntry.push(cc);
     metaByEntry.push(mm);
     distByEntry.push(entryD);
-    paintSig += '|' + entryI + ':' + entryD + ':' + (cc ? String(cc.rarity || '') : '');
+    paintSig += '|' + entryI + ':' + entryD + (entry.ocr ? 'o' : '') + ':' + (cc ? String(cc.rarity || '') : '');
   }
   if (paintSig === fpCandidatesSig[source] && wrap.childNodes.length) return;
   // The set code's upper-case form and the rarity word for each
@@ -6261,6 +6437,7 @@ function paintFpCandidates(source) {
       '<span class="hit-sub" style="display:block">' + escSetByEntry[entryIdx] + ' · #' + escCnByEntry[entryIdx] +
       langBadge +
       (cached ? ' · ' + escRarityByEntry[entryIdx] : '') +
+      (entry.ocr ? ' · Read from card text' : '') +
       ' · ' + fpStrengthWord(entryD) + ' match · distance ' + entryD + '</span></span>';
     b.addEventListener('click', () => presentFpMatch(entry, source));
     wrap.appendChild(b);

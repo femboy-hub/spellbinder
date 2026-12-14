@@ -4,7 +4,7 @@
 // API/Auth, Scryfall) are never intercepted or cached.
 // The Phase 7c fingerprint pack (~15 MB) lives in its own cache: it changes
 // at most when a new set releases, so app updates must never evict it.
-const CACHE = 'spellbinder-v43';
+const CACHE = 'spellbinder-v44';
 const PACK_CACHE = 'spellbinder-fingerprint-v1';
 const PACK_FILES = ['fingerprint-pack.bin', 'fingerprint-meta.json'];
 // AI card finder model (v41, opt-in trial): 5.4 MB, fetched only when a
@@ -12,6 +12,18 @@ const PACK_FILES = ['fingerprint-pack.bin', 'fingerprint-meta.json'];
 // it and repeat scans never re-download it.
 const AI_CACHE = 'spellbinder-cardfinder-v1';
 const AI_FILES = ['cardfinder-v2-fp16.onnx'];
+// OCR rescue (v44): tesseract.js runtime/core from jsDelivr +
+// eng traineddata, fetched ONLY on a weak scan; dedicated cache so
+// the ~8.8 MB one-time download never repeats and app updates
+// never evict it. Cross-origin, but version-pinned immutable CDN
+// files, so cache-first is safe.
+const OCR_CACHE = 'spellbinder-ocr-v1';
+function isOcrAsset(url) {
+  return (url.hostname === 'cdn.jsdelivr.net' &&
+          (url.pathname.includes('/tesseract.js@') ||
+           url.pathname.includes('/tesseract.js-core@'))) ||
+         url.hostname === 'tessdata.projectnaptha.com';
+}
 const SHELL = [
   './',
   './index.html',
@@ -36,14 +48,26 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys.filter((k) => k !== CACHE && k !== PACK_CACHE && k !== AI_CACHE).map((k) => caches.delete(k))))
+        keys.filter((k) => k !== CACHE && k !== PACK_CACHE && k !== AI_CACHE && k !== OCR_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (event.request.method !== 'GET') return;
+  if (url.origin !== self.location.origin) {
+    if (isOcrAsset(url)) {
+      event.respondWith(
+        caches.open(OCR_CACHE).then((cache) =>
+          cache.match(event.request).then((hit) => hit || fetch(event.request).then((res) => {
+            if (res.ok) cache.put(event.request, res.clone()).catch(() => {});
+            return res;
+          })))
+      );
+    }
+    return;
+  }
   // Fingerprint pack: cache-first from its dedicated cache, forever — the
   // page fetches it lazily on first Live scan open and never again.
   if (PACK_FILES.some((f) => url.pathname.endsWith('/' + f))) {
