@@ -1,6 +1,8 @@
-/* Spellbinder OCR rescue (v44) — lazy-loaded ONLY when a scan is
-   weak (fingerprint best distance >10 or no pin after ~2 s in AI
-   trial mode). Nothing here loads on an easy scan.
+/* Spellbinder word reader (v46) — WORDS FIRST, then art
+   (Jakson 2026-12-13 20:24 EST, superseding v44 words-when-weak).
+   In AI trial mode the worker preloads when the scanner opens
+   and OCR runs on the first stable sample of every presentation.
+   Switch off loads zero OCR.
 
    Jakson's design (2026-12-13): read the words, then look at the
    art. The name (or bottom-left set + collector number) narrows
@@ -15,7 +17,7 @@
 
    Engine: tesseract.js 5.1.1 (eng LSTM) from jsDelivr, worker +
    core + traineddata cache-first via the service worker after the
-   first weak scan (~8.8 MB one-time). Pure parse/match helpers are
+   first preload (~8.8 MB one-time). Pure parse/match helpers are
    exported for the Node exam harness. */
 'use strict';
 
@@ -230,7 +232,7 @@
     if (loadPromise) return loadPromise;
     loadPromise = (async () => {
       try {
-        if (onStatus) onStatus('Reading the card text… (one-time download)');
+        if (onStatus) onStatus('Preparing word reader… (one-time download)');
         if (typeof Tesseract === 'undefined') await loadScript(TESS_BASE + 'tesseract.min.js');
         worker = await Tesseract.createWorker('eng', 1, {
           workerPath: TESS_BASE + 'worker.min.js',

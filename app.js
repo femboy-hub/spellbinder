@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v45'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v46'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -3854,7 +3854,9 @@ function aiDetectTick(video) {
       if (!live.track.scanReady) live.burst = null;
       paintTrackGuide();
       liveSetStatus(live.track.scanReady
-        ? 'AI locked on — hold steady…' : 'AI found it — hold steady…');
+        ? (ocrRescue.result ? 'AI locked on — hold steady…'
+           : 'Reading card text…')
+        : 'AI found it — hold steady…');
     } else if (res.status === 'partial') {
       aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = true;
       live.burst = null; live.hold = null; ocrReset(); // v43: partial check drops the pin
@@ -3897,7 +3899,7 @@ function aiSampleResult(video) {
   const bestByI = new Map();
   let tieCount = 1;
   let exactPx = null;
-  const hashes = []; // v44: retained for OCR-narrowed art distance
+  const hashes = []; // retained for words-narrowed art distance
   for (const inset of [-0.01, 0, 0.01]) {
     // 252x352: exam-identical naming to 504x704 at a third of the
     // warp cost — three insets must fit the 300ms sample tick.
@@ -3953,8 +3955,8 @@ function aiSampleResult(video) {
   const aggTies = top.filter((t) => t.d === top[0].d).length;
   return {
     top, hashes,
-    // v44 OCR rescue re-warps this frame bigger (630x880) only if
-    // the scan turns out weak; easy scans never pay for it.
+    // v46 words-first: OCR re-warps this frame bigger (630x880)
+    // on the first stable sample of each presentation.
     warpSource: { frame, quad: aiFinder.quad, flipped },
     tieCount: flipped ? tieCount
       : Math.max(aggTies, top[0].d <= FP_STRONG_D ? 1 : tieCount),
@@ -3962,31 +3964,45 @@ function aiSampleResult(video) {
   };
 }
 
-/* ----- OCR rescue (v44, Jakson's words-then-art design) -----
-   "Read the name only and then it looks at the art. It uses the
-   name to figure out what card am I looking at and then it uses
-   the artwork to search for all the art types." When fingerprint
-   naming is weak (best d>10, or no pin after ~2 s) in AI mode,
-   ocr.js + tesseract.js lazy-load (~8.8 MB one-time, SW-cached)
-   and read the bottom-left set+collector line and the name band
-   off a bigger straightened warp. Bottom-line hits narrow to
-   exact printings; a fuzzy name narrows to that name's printings;
-   either way the fingerprint art distance — computed against
-   ONLY the narrowed pool, even if that printing ranked nowhere
-   globally — picks the printing. Safeguards (prototype: 2/46 OCR
-   false hits): OCR never auto-files; pinning needs fingerprint
-   agreement (art d<=16 within the narrowed pool, or OCR name in
-   the fingerprint top-5); presenting needs exact-printing OCR
-   with same-name art d<=16, or a confident name read with art
-   d<=10. Otherwise the OCR pick is a candidate row labelled
-   "Read from card text" and the member's tap decides. v40 mode
-   has no trusted straightened warp, so OCR stays AI-mode only. */
+/* ----- Words first, then art (v46, Jakson's explicit order) -----
+   "It needs to start with the words and then do the art."
+   (2026-12-13 20:24 EST, superseding v44 words-when-weak: the
+   rescue fired late or never, so scanning felt unchanged.) In AI
+   mode the tesseract worker preloads in the background when the
+   scanner opens (or the trial switch flips on), and OCR runs on
+   the FIRST stable sample of every card presentation — before
+   fingerprint weakness is even judged. Bottom-left set+collector
+   narrows to exact printings; a fuzzy name narrows to that name's
+   printings; fingerprint art distance within ONLY the narrowed
+   pool picks the printing/art variant. Global fingerprint still
+   runs every sample as agreement/fallback: no usable words ->
+   current fingerprint flow; words vs strong global art disagree
+   -> both candidates shown labelled, never auto-filed.
+   Safeguards unchanged: OCR never auto-files; pin needs words+art
+   agreement (art d<=16 in pool, or OCR name in global top-5);
+   present needs exact-printing OCR with art d<=16, or confident
+   name with art d<=10. Otherwise "Read from card text" row.
+   Once per stable presentation (cached); re-read only on card
+   swap / quad centre move >0.08 / agreement reset (ocrReset),
+   throttled >=2 s between reads. Presentation is held while the
+   first read is in flight (cap ~3 s) so words genuinely go
+   first; easy scans pay the read (~0.35 s VM, est. 0.5-1.5 s
+   phone) — that is the order Jakson asked for. v40 mode has no
+   trusted straightened warp, so words-first stays AI-mode only;
+   switch off loads zero OCR. */
 const ocrRescue = {
   scriptPromise: null, index: null, busy: false, failed: false,
   weakSince: 0, weakStreak: 0, lastTry: 0, result: null,
   debugText: '', lastHashes: null, lastTopNames: [],
+  generation: 0,        // bumped on every presentation reset; stale reads die
+  attempted: false,     // words already read for this presentation
+  pendingSince: 0,      // when the in-flight first read started (present gate)
+  preloadPromise: null, prepared: false, lastGlobalD: 99,
 };
 function ocrReset() {
+  ocrRescue.generation++;
+  ocrRescue.attempted = false;
+  ocrRescue.pendingSince = 0;
   ocrRescue.weakSince = 0; ocrRescue.weakStreak = 0;
   ocrRescue.result = null; ocrRescue.debugText = '';
   ocrRescue.lastHashes = null; ocrRescue.lastTopNames = [];
@@ -4004,6 +4020,27 @@ function loadOcrScript() {
   }
   return ocrRescue.scriptPromise;
 }
+// v46: warm the word reader in the background as soon as AI mode
+// is on (scanner open / switch flip) so the first card does not
+// eat the ~8.8 MB download + worker init. Status shows preparing
+// once; switch off never calls this, so zero OCR loads then.
+function ocrPreload(onStatus) {
+  if (!aiFinderOn() || ocrRescue.failed || ocrRescue.prepared) {
+    return Promise.resolve(ocrRescue.prepared);
+  }
+  if (ocrRescue.preloadPromise) return ocrRescue.preloadPromise;
+  ocrRescue.preloadPromise = (async () => {
+    try {
+      if (!await loadOcrScript()) { ocrRescue.failed = true; return false; }
+      const ok = await window.SpellbinderOcr.ensureLoaded(onStatus);
+      ocrRescue.prepared = !!ok;
+      if (!ok) ocrRescue.failed = true;
+      return ocrRescue.prepared;
+    } catch (e) { ocrRescue.failed = true; return false; }
+    finally { ocrRescue.preloadPromise = null; }
+  })();
+  return ocrRescue.preloadPromise;
+}
 // Art distance of one pack printing against the retained sample
 // hashes (best across insets) — the name-narrowed comparison.
 function fpArtDistance(i, hashes) {
@@ -4018,15 +4055,20 @@ function fpArtDistance(i, hashes) {
 }
 async function ocrAttempt(warpSource) {
   if (ocrRescue.busy || ocrRescue.failed || !live.pack) return;
+  const gen = ocrRescue.generation;
   ocrRescue.busy = true;
-  ocrRescue.lastTry = performance.now();
+  ocrRescue.attempted = true;
+  ocrRescue.pendingSince = performance.now();
+  ocrRescue.lastTry = ocrRescue.pendingSince;
+  liveSetStatus('Reading card text…');
   try {
     if (!await loadOcrScript()) { ocrRescue.failed = true; return; }
     const ocr = window.SpellbinderOcr;
     if (!await ocr.ensureLoaded((m) => liveSetStatus(m))) {
       ocrRescue.failed = true; return;
     }
-    if (!live.stream || !aiFinderOn()) return;
+    ocrRescue.prepared = true;
+    if (!live.stream || !aiFinderOn() || gen !== ocrRescue.generation) return;
     const cf = window.SpellbinderCardfinder;
     let px = cf.warpQuad(warpSource.frame, warpSource.quad, 630, 880, 0);
     if (!px) return;
@@ -4040,7 +4082,8 @@ async function ocrAttempt(warpSource) {
       px = fb;
     }
     const read = await ocr.readCard(px, 630, 880);
-    if (!read || !live.stream || !aiFinderOn()) return;
+    if (!read || !live.stream || !aiFinderOn() ||
+        gen !== ocrRescue.generation) return;
     if (!ocrRescue.index) ocrRescue.index = ocr.buildIndex(live.pack.meta);
     const meta = live.pack.meta;
     const bottomHits = ocr.lookupBottom(ocrRescue.index, ocr.parseBottom(read.bottomText));
@@ -4062,14 +4105,20 @@ async function ocrAttempt(warpSource) {
     if (pickMeta.id === live.suppressId) return;
     const nameInTop5 = ocrRescue.lastTopNames.includes(pickMeta.name);
     const exactOcr = bottomHits.length === 1 && bottomHits[0] === pick.i;
-    const strongPresent = (exactOcr && pick.d <= 16) ||
-      (nameMatch && nameMatch.sim >= 0.75 && pick.d <= 10);
-    const pin = strongPresent ||
-      (pick.d <= 16 && (bottomHits.length > 0 || nameInTop5));
+    // Strong disagreement: global art is confident about a
+    // DIFFERENT card while the words point elsewhere. Show both
+    // labelled (mergeOcrCandidates), pin/present neither.
+    const globalTopName = ocrRescue.lastTopNames[0] || '';
+    const disagree = !!globalTopName && globalTopName !== pickMeta.name &&
+      ocrRescue.lastGlobalD <= FP_STRONG_D && !nameInTop5;
+    const strongPresent = !disagree && ((exactOcr && pick.d <= 16) ||
+      (nameMatch && nameMatch.sim >= 0.75 && pick.d <= 10));
+    const pin = !disagree && (strongPresent ||
+      (pick.d <= 16 && (bottomHits.length > 0 || nameInTop5)));
     ocrRescue.result = {
       entry: { i: pick.i, d: pick.d, ocr: true },
       alternates: scored.slice(1, 4).map((e) => ({ i: e.i, d: e.d, ocr: true })),
-      pin, at: performance.now(),
+      pin, disagree, at: performance.now(),
     };
     if (pin) {
       live.hold = { id: pickMeta.id, i: pick.i, d: pick.d,
@@ -4084,16 +4133,28 @@ async function ocrAttempt(warpSource) {
     }
     live.candidates = mergeOcrCandidates(live.candidates);
     paintFpCandidates('live');
-    liveSetStatus('Read from card text: ' + pickMeta.name +
-      ' — tap it if that\'s your card.');
+    liveSetStatus(disagree
+      ? 'Words say ' + pickMeta.name + ', art says ' + globalTopName +
+        ' — tap your card.'
+      : 'Read from card text: ' + pickMeta.name +
+        ' — tap it if that\'s your card.');
   } catch (e) { /* OCR failure must never break scanning */ }
-  finally { ocrRescue.busy = false; }
+  finally {
+    ocrRescue.busy = false;
+    if (gen === ocrRescue.generation) ocrRescue.pendingSince = 0;
+  }
 }
 function mergeOcrCandidates(list) {
   const r = ocrRescue.result;
   if (!r) return list;
   const out = [r.entry];
-  for (const e of list) if (e.i !== r.entry.i) out.push(e);
+  for (const e of list) {
+    if (e.i === r.entry.i) continue;
+    // On words-vs-art disagreement the best global-art row is
+    // labelled too, so both claims are visible side by side.
+    out.push(r.disagree && out.length === 1
+      ? { i: e.i, d: e.d, art: true } : e);
+  }
   return out.slice(0, 5);
 }
 
@@ -5893,7 +5954,10 @@ async function startLive() {
   // no guide geometry left to paint or keep in sync here.
   resetTracking();
   aiFinderReset();
-  if (aiFinderOn()) aiFinderPreload((m) => liveSetStatus(m));
+  if (aiFinderOn()) {
+    aiFinderPreload((m) => liveSetStatus(m));
+    ocrPreload((m) => liveSetStatus(m)); // v46 words-first: warm reader now
+  }
   liveSetStatus('Hold one card up — the box will find it…');
   live.timer = setInterval(sampleLiveFrame, FP_SAMPLE_MS);
   live.detectTimer = setInterval(detectLiveCard, FP_DETECT_MS);
@@ -6170,15 +6234,18 @@ function handleLiveSample(res, aiMode) {
       ' · hold ' + (live.hold ? live.hold.name : '—') +
       (ocrRescue.debugText ? ' · ' + ocrRescue.debugText : ''));
   }
-  // OCR rescue trigger + failure escalation (v44, AI mode only):
-  // weak = best d>10 or nothing pinned. Two weak samples running
-  // (or ~2 s unpinned) fires one OCR read of this frame's warp;
-  // retries at most every 4 s while still weak. After ~10 s weak
-  // with no OCR pick, say so plainly instead of "hold steady".
+  // Words first (v46, AI mode only): OCR fires on the first
+  // stable sample of this presentation, whatever the fingerprint
+  // distance — no waiting for weakness. Once per presentation
+  // (attempted flag, cleared by ocrReset on swap/reset), reads
+  // throttled >=2 s apart. Weakness tracking stays only for the
+  // ~10 s "can't identify" escalation.
   let escalate = false;
+  let wordsPending = false;
   if (aiMode) {
     ocrRescue.lastHashes = res.hashes || ocrRescue.lastHashes;
     ocrRescue.lastTopNames = top.slice(0, 5).map((t) => t.name);
+    ocrRescue.lastGlobalD = best ? bestD : 99;
     const weak = !usableBest || bestD > FP_STRONG_D || !live.hold;
     const nowMs = performance.now();
     if (weak) {
@@ -6187,15 +6254,20 @@ function handleLiveSample(res, aiMode) {
     } else {
       ocrRescue.weakSince = 0; ocrRescue.weakStreak = 0;
     }
-    if (weak && res.warpSource && !ocrRescue.busy && !ocrRescue.failed &&
-        (ocrRescue.weakStreak >= 2 || nowMs - ocrRescue.weakSince >= 2000) &&
-        nowMs - ocrRescue.lastTry >= 4000) {
+    if (res.warpSource && !ocrRescue.attempted && !ocrRescue.busy &&
+        !ocrRescue.failed && nowMs - ocrRescue.lastTry >= 2000) {
       ocrAttempt(res.warpSource);
     }
+    wordsPending = ocrRescue.busy && !!ocrRescue.pendingSince &&
+      nowMs - ocrRescue.pendingSince < 3000;
     escalate = weak && ocrRescue.weakSince &&
       nowMs - ocrRescue.weakSince >= 10000 && !ocrRescue.result;
   }
-  if (step.present && live.hold) {
+  // Words genuinely first: while the first read of this
+  // presentation is in flight (cap ~3 s in wordsPending), the
+  // art-only presentation waits. fpHoldStep re-offers present on
+  // the next agreeing sample, so nothing is lost by waiting.
+  if (step.present && live.hold && !wordsPending) {
     const entry = { i: live.hold.i, d: live.hold.d };
     live.hold = null;
     presentFpMatch(entry, 'live');
@@ -6216,7 +6288,9 @@ function handleLiveSample(res, aiMode) {
   } else {
     liveSetStatus('Looking… hold one card up, flat and out of glare — the box will find it.');
   }
-  if (escalate) {
+  if (wordsPending) {
+    liveSetStatus('Reading card text…');
+  } else if (escalate) {
     liveSetStatus('Can\'t identify yet — move closer / reduce glare.');
   }
 }
@@ -6347,7 +6421,7 @@ function paintFpCandidates(source) {
     cachedByEntry.push(cc);
     metaByEntry.push(mm);
     distByEntry.push(entryD);
-    paintSig += '|' + entryI + ':' + entryD + (entry.ocr ? 'o' : '') + ':' + (cc ? String(cc.rarity || '') : '');
+    paintSig += '|' + entryI + ':' + entryD + (entry.ocr ? 'o' : '') + (entry.art ? 'a' : '') + ':' + (cc ? String(cc.rarity || '') : '');
   }
   if (paintSig === fpCandidatesSig[source] && wrap.childNodes.length) return;
   // The set code's upper-case form and the rarity word for each
@@ -6438,6 +6512,7 @@ function paintFpCandidates(source) {
       langBadge +
       (cached ? ' · ' + escRarityByEntry[entryIdx] : '') +
       (entry.ocr ? ' · Read from card text' : '') +
+      (entry.art ? ' · Art match' : '') +
       ' · ' + fpStrengthWord(entryD) + ' match · distance ' + entryD + '</span></span>';
     b.addEventListener('click', () => presentFpMatch(entry, source));
     wrap.appendChild(b);
@@ -8095,7 +8170,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const st = $('#ai-finder-status');
     if (e.target.checked) {
       if (st) st.textContent = 'Loading…';
-      aiFinderPreload().then((ready) => {
+      Promise.all([aiFinderPreload(), ocrPreload()]).then(([ready]) => {
         if (st) st.textContent = ready
           ? 'Ready — it will run in Live scan.'
           : 'Could not load — Live scan will use the normal scanner.';
