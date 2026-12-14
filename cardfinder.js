@@ -1,4 +1,4 @@
-/* Spellbinder AI card finder (trial, v42) — lazy-loaded ONLY when the
+/* Spellbinder AI card finder (trial, v43) — lazy-loaded ONLY when the
    member turns on "AI card finder (trial)" in Profile. Nothing in this
    file runs for the default scanner.
 

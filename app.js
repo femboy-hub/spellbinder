@@ -2,6 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
+const APP_VERSION = 'v43'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -1465,91 +1466,142 @@ function fpSuppressStep(suppressId, missN, bestId, bestD) {
   return { suppressId, missN: n };
 }
 
-/* Held result (v39, Jakson: "my card will keep showing up as the
-   top result but then it'll switch because our scanner is so
-   fidgety with where it's scanning" — one of his biggest
-   problems). The raw best match flickers burst to burst as the box
-   jitters, and the old rules repainted the candidate list from
-   that raw best every burst and reset the stability streak on any
-   disagreement, so the top result visibly swapped and presentation
-   kept restarting. Now the first decent result is HELD: it stays
-   pinned as the top candidate and keeps its votes through flicker
-   (a challenger burst neither adds nor resets votes), and
-   a different card must prove itself before it can take over —
-   win 3 bursts running, or win 2 while beating the held card's
-   current distance by 6+, or win 2 while the held card has fallen
-   out of the top matches entirely. Harder to leave a held result
-   than to enter one; first lock is unchanged (the first decent
-   burst still shows immediately). Presentation needs 4 held wins
-   with the latest burst a unique best — a clean run presents on
-   burst 4 (faster than the old consensus+streak's 5), a flickery
-   run presents as soon as the held card has genuinely won 4.
-   Ties never present and never steal the hold: look-alikes stay a
-   member pick, exactly as before. Pure step function so the
-   harness can drive flicker sequences through it. */
-function fpHoldStep(hold, best, top) {
-  // best: { id, i, d, unique } | null (no/weak match this burst)
-  // top:  [{ id, i, d }] this burst's top matches (may be [])
+/* Held result (v39, reworked v43 after Jakson live 2026-12-13:
+   Orzhov Guildgate kept showing a white vampire with the AI trial
+   on). v39 pinned the first decent result (d<=26) and made a
+   challenger prove itself per-PRINTING: tied bests never counted,
+   and same-name printings alternating as best reset the challenger
+   count every burst, so a wrong first pin could sit there forever
+   while the right card tied/alternated underneath it. v43:
+   - Identity is the card NAME, for held and challenger alike.
+     A tied best whose whole tied group is one name counts as a
+     name-level win (same-name printings tying is the normal case
+     for guildgates/basics); a tie across different names still
+     never counts and never presents.
+   - Takeover: 2 name-level wins, or 1 win beating the held
+     name's current distance by 6+.
+   - Expiry: a hold drops after 3 consecutive samples where the
+     held name is absent from the top 5 or its best distance is
+     over 16 while another name is winning, and no hold lives
+     past ~10 s. A degraded-hash random pin therefore dies in
+     about a second instead of squatting.
+   - Pin entry is gated by opts (AI mode: best d<=14 and margin
+     >=2 over the second distinct name; weaker samples show
+     candidates unpinned). Default opts keep the v40 entry rule
+     (first decent d<=26 pins) so the switch-off path only gains
+     the name-level/expiry fixes.
+   - Presentation still needs 4 held wins and a printing-unique
+     latest best: look-alike printings stay a member pick.
+   Pure step function so the harness can replay flicker/tie/
+   alternation sequences through it.
+   best: { id, i, d, name, unique, nameUnique, margin } | null
+   top:  [{ id, i, d, name }] this sample's top matches (may be [])
+   opts: { now, pinMaxD, pinMargin, maxAgeMs } */
+function fpHoldStep(hold, best, top, opts) {
+  opts = opts || {};
+  const now = opts.now != null ? opts.now : Date.now();
+  const pinMaxD = opts.pinMaxD != null ? opts.pinMaxD : 26;
+  const pinMargin = opts.pinMargin != null ? opts.pinMargin : 0;
+  const maxAgeMs = opts.maxAgeMs != null ? opts.maxAgeMs : 10000;
+  const rows = top || [];
+  const nameOf = (t) => (t && t.name) || (t && t.id) || '';
   const display = (pinned) => {
-    const rows = [];
-    if (pinned) rows.push({ i: pinned.i, d: pinned.d });
-    for (const t of top || []) {
+    const out = [];
+    if (pinned) out.push({ i: pinned.i, d: pinned.d });
+    for (const t of rows) {
       if (pinned && t.id === pinned.id) continue;
-      rows.push({ i: t.i, d: t.d });
+      out.push({ i: t.i, d: t.d });
     }
-    return rows;
+    return out;
   };
+  // Name-level uniqueness/margin derived from the top list when the
+  // caller did not supply whole-pack values.
+  let nameUnique = false, margin = 99;
+  if (best) {
+    const tied = rows.filter((t) => t.d === best.d);
+    nameUnique = best.nameUnique != null ? !!best.nameUnique
+      : (!!best.unique || (tied.length > 0 &&
+          tied.every((t) => nameOf(t) === nameOf(best))));
+    if (best.margin != null) margin = best.margin;
+    else {
+      const second = rows.find((t) => nameOf(t) !== nameOf(best));
+      margin = second ? second.d - best.d : 99;
+    }
+  }
+  const pinEligible = !!best && best.d <= pinMaxD && margin >= pinMargin;
+  const freshHold = (votes) => ({
+    id: best.id, i: best.i, d: best.d, name: nameOf(best),
+    votes, missN: 0, weakN: 0, chalName: '', chalN: 0, bornAt: now,
+  });
+  // Expiry first: age cap, then weak/absent streak (only while a
+  // different name is winning — a held card still winning weakly
+  // in v40 mode must not be expired out from under its own votes).
+  if (hold && hold.bornAt != null && now - hold.bornAt > maxAgeMs) hold = null;
+  if (hold && best && nameOf(best) !== (hold.name || hold.id)) {
+    const heldRows = rows.filter((t) => nameOf(t) === (hold.name || hold.id));
+    const heldInTop5 = rows.slice(0, 5)
+      .some((t) => nameOf(t) === (hold.name || hold.id));
+    const heldD = heldRows.length
+      ? Math.min.apply(null, heldRows.map((t) => t.d)) : null;
+    if (!heldInTop5 || heldD === null || heldD > 16) hold.weakN = (hold.weakN || 0) + 1;
+    else hold.weakN = 0;
+    if (hold.weakN >= 3) hold = null;
+  }
   if (!best) {
     if (!hold) return { hold: null, display: [], present: false, switched: false };
     hold.missN++; // votes keep: 4 misses in a row drop the hold
     if (hold.missN >= 4) {
       return { hold: null, display: [], present: false, switched: false };
     }
-    // Brief weak/empty flicker: keep showing the held card for the
-    // first two misses so the list doesn't blink out and back.
     return { hold, display: hold.missN <= 2 ? display(hold) : [],
              present: false, switched: false };
   }
   if (!hold) {
-    const fresh = { id: best.id, i: best.i, d: best.d,
-                    votes: best.unique ? 1 : 0, missN: 0,
-                    chalId: '', chalN: 0 };
+    if (!pinEligible) {
+      // Weak/ambiguous sample: show candidates, pin nothing.
+      return { hold: null, display: display(null),
+               present: false, switched: false };
+    }
+    const fresh = freshHold(nameUnique ? 1 : 0);
     return { hold: fresh, display: display(fresh),
              present: false, switched: false };
   }
   hold.missN = 0;
-  if (best.id === hold.id) {
-    hold.i = best.i; hold.d = best.d;
-    hold.chalId = ''; hold.chalN = 0;
-    if (best.unique) hold.votes++;
+  if (nameOf(best) === (hold.name || hold.id)) {
+    // Same name winning (printing may alternate): follow the best
+    // printing, keep counting. Presentation votes only grow on a
+    // name-unique win and present only on a printing-unique one.
+    hold.id = best.id; hold.i = best.i; hold.d = best.d;
+    hold.name = nameOf(best); hold.weakN = 0;
+    hold.chalName = ''; hold.chalN = 0;
+    if (nameUnique) hold.votes++;
     return { hold, display: display(hold),
              present: !!(best.unique && hold.votes >= 4),
              switched: false };
   }
-  // A challenger burst. Ties don't count toward a takeover.
-  if (!best.unique) {
+  // Challenger. A tie across different names never counts.
+  if (!nameUnique) {
     return { hold, display: display(hold), present: false, switched: false };
   }
-  if (hold.chalId === best.id) hold.chalN++;
-  else { hold.chalId = best.id; hold.chalN = 1; }
-  const heldNow = (top || []).find((t) => t.id === hold.id);
-  const heldD = heldNow ? heldNow.d : null;
-  const proven = hold.chalN >= 3 ||
-    (hold.chalN >= 2 && heldD === null) ||
-    (hold.chalN >= 2 && heldD !== null && best.d <= heldD - 6) ||
-    (hold.chalN >= 2 && best.d <= FP_STRONG_D &&
-     heldD !== null && heldD > FP_WEAK_D);
+  if (hold.chalName === nameOf(best)) hold.chalN++;
+  else { hold.chalName = nameOf(best); hold.chalN = 1; }
+  const heldRows = rows.filter((t) => nameOf(t) === (hold.name || hold.id));
+  const heldD = heldRows.length
+    ? Math.min.apply(null, heldRows.map((t) => t.d)) : null;
+  const proven = hold.chalN >= 2 ||
+    (heldD !== null && best.d <= heldD - 6);
   if (proven) {
-    const next = { id: best.id, i: best.i, d: best.d,
-                   votes: hold.chalN, missN: 0, chalId: '', chalN: 0 };
+    if (!pinEligible) {
+      // Challenger proved the pin wrong but is itself too weak to
+      // pin (AI entry gate): drop the pin, show candidates raw.
+      return { hold: null, display: display(null),
+               present: false, switched: true };
+    }
+    const next = freshHold(hold.chalN);
     return { hold: next, display: display(next),
              present: false, switched: true };
   }
-  // Challenger burst: votes neither grow nor reset — each held
-  // win is real evidence, and resetting/decaying on flicker was
-  // what kept presentation restarting (weak/empty misses above
-  // still decay, and 4 in a row drop the hold entirely).
-  if (heldNow) hold.d = heldNow.d;
+  if (heldD !== null) hold.d = heldD;
   return { hold, display: display(hold), present: false, switched: false };
 }
 
@@ -2254,6 +2306,12 @@ function enterAuth() {
 }
 
 async function boot() {
+  // Visible version (v43): Profile + scanner status, so "which
+  // version are you on?" is answerable at a glance after a deploy.
+  ['#app-version-profile', '#app-version-scanner'].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.textContent = APP_VERSION;
+  });
   if ('serviceWorker' in navigator) {
     // Required for Chrome to offer installation; failure just means no prompt.
     // v38: a page left open across a deploy kept running the old code
@@ -2268,11 +2326,30 @@ async function boot() {
       if (document.getElementById('sw-update')) return;
       const bar = document.createElement('button');
       bar.id = 'sw-update'; bar.type = 'button'; bar.className = 'sw-update';
-      bar.textContent = 'Spellbinder updated — tap to refresh';
+      bar.textContent = 'Spellbinder updated (you are on ' + APP_VERSION +
+        ') — tap to refresh';
       bar.addEventListener('click', () => location.reload());
       document.body.appendChild(bar);
     });
     navigator.serviceWorker.register('./sw.js').then((reg) => {
+      // v43: also prompt when a new worker finishes installing
+      // while this page stays open (controllerchange covers the
+      // takeover; this covers waiting-worker states).
+      reg.addEventListener('updatefound', () => {
+        const nw = reg.installing;
+        if (!nw) return;
+        nw.addEventListener('statechange', () => {
+          if (nw.state === 'installed' && navigator.serviceWorker.controller &&
+              !document.getElementById('sw-update')) {
+            const bar = document.createElement('button');
+            bar.id = 'sw-update'; bar.type = 'button'; bar.className = 'sw-update';
+            bar.textContent = 'Spellbinder updated (you are on ' + APP_VERSION +
+              ') — tap to refresh';
+            bar.addEventListener('click', () => location.reload());
+            document.body.appendChild(bar);
+          }
+        });
+      });
       const check = () => { reg.update().catch(() => {}); };
       setInterval(check, 5 * 60 * 1000);
       document.addEventListener('visibilitychange', () => {
@@ -3641,7 +3718,7 @@ function aiFinderOn() {
 }
 const aiFinder = {
   scriptPromise: null, busy: false, lastCheck: 0, quad: null, agree: 0,
-  partial: false, failed: false, canvas: null, ctx: null, timingEl: null,
+  partial: false, failed: false, canvas: null, ctx: null, timingEl: null, debugEl: null,
   quadAt: 0, // when the quad was last confirmed by a model check (v42)
 };
 function loadCardfinderScript() {
@@ -3676,6 +3753,17 @@ function aiFinderReset() {
   aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = false;
   aiFinder.busy = false; aiFinder.lastCheck = 0; aiFinder.quadAt = 0;
   aiFinderTiming('');
+  aiFinderDebug('');
+}
+// Trial debug line (v43): what the AI sample actually saw — top
+// name/distance, tie count, margin, hold state — so a wrong-name
+// report comes with evidence instead of a guess. AI mode only.
+function aiFinderDebug(text) {
+  if (!aiFinder.debugEl) aiFinder.debugEl = $('#live-ai-debug');
+  const el = aiFinder.debugEl;
+  if (!el) return;
+  el.hidden = !text;
+  if (text && el.textContent !== text) el.textContent = text;
 }
 // Capture the visible frame (max 960px on the long side) as pixels.
 function aiCaptureFrame(video, maxSide) {
@@ -3738,8 +3826,14 @@ function aiDetectTick(video) {
       const near = prev && Math.hypot(box.cx - prev.cx, box.cy - prev.cy) < 0.08 &&
         cornerErr < 0.035;
       aiFinder.agree = near ? aiFinder.agree + 1 : 1;
-      if (prev && Math.hypot(box.cx - prev.cx, box.cy - prev.cy) > 0.18) {
-        live.hold = null; live.burst = null; // a different card moved in
+      // v43: any break in outline continuity drops the held result.
+      // The old reset needed a >0.18 centre jump, which a card swap
+      // in the same hand position never produces — the wrong pin
+      // survived the swap. Centre move >0.08, or agreement reset
+      // (corners jumped), both mean: new outline, fresh naming.
+      if (prev && (!near ||
+          Math.hypot(box.cx - prev.cx, box.cy - prev.cy) > 0.08)) {
+        live.hold = null; live.burst = null;
       }
       aiFinder.quad = near
         ? res.det.corners.map((c, i) => [
@@ -3759,16 +3853,17 @@ function aiDetectTick(video) {
         ? 'AI locked on — hold steady…' : 'AI found it — hold steady…');
     } else if (res.status === 'partial') {
       aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = true;
-      live.burst = null;
+      live.burst = null; live.hold = null; // v43: partial check drops the pin
       if (live.track) { live.track.scanReady = false; }
       liveSetStatus('Card is partly out of frame — show the whole card.');
     } else {
       aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = false;
+      live.hold = null; // v43: no-card check drops the pin
     }
   }).catch(() => {
     aiFinder.busy = false;
     aiFinder.failed = true;
-    aiFinder.quad = null; aiFinder.agree = 0;
+    aiFinder.quad = null; aiFinder.agree = 0; live.hold = null;
     liveSetStatus('AI finder hit a problem — using the normal scanner.');
   });
   return !!aiFinder.quad || aiFinder.partial;
@@ -3797,12 +3892,13 @@ function aiSampleResult(video) {
   if (!frame) return null;
   const bestByI = new Map();
   let tieCount = 1;
+  let exactPx = null;
   for (const inset of [-0.01, 0, 0.01]) {
-    // 252x352: exam-identical naming to 504x704 (12/46 top-1,
-    // 14/46 top-5 both) at a third of the warp cost — three insets
-    // must fit the 300ms sample tick on a phone.
+    // 252x352: exam-identical naming to 504x704 at a third of the
+    // warp cost — three insets must fit the 300ms sample tick.
     const px = cf.warpQuad(frame, aiFinder.quad, 252, 352, inset);
     if (!px) continue;
+    if (inset === 0) exactPx = px;
     const h = window.Fingerprint.hashCardImage(px, 252, 352);
     const res = fpSearch(h.hi, h.lo, 10);
     for (const t of res.top) {
@@ -3810,16 +3906,51 @@ function aiSampleResult(video) {
       if (cur === undefined || t.d < cur) bestByI.set(t.i, t.d);
     }
     if (res.top.length && res.tieCount > 1) {
-      // Remember a real whole-pack tie at this hash's best distance;
-      // resolved against the aggregated best below.
       tieCount = Math.max(tieCount, res.tieCount);
     }
   }
-  if (!bestByI.size) return null;
-  const top = Array.from(bestByI, ([i, d]) => ({ i, d }))
+  if (!bestByI.size || !exactPx) return null;
+  // Quality gate (v43): a blurred/glare-washed warp hashes to a
+  // random name at a plausible-looking distance (d 12-16) — those
+  // samples pinned the vampire. fpFrameQuality on the exact warp:
+  // exam stills scored 0.166-0.63 (correct ones >=0.24); below
+  // 0.15 the frame is not evidence, so it does not vote at all
+  // (skip, not a miss — the hold is neither fed nor starved).
+  const quality = fpFrameQuality(exactPx, 252, 352);
+  if (quality < 0.15) {
+    return { skip: true, debug: { quality, skipped: true } };
+  }
+  let top = Array.from(bestByI, ([i, d]) => ({ i, d }))
     .sort((a, b) => a.d - b.d).slice(0, 10);
+  let flipped = false;
+  // Flip-180 check (v43): the model can hand back an upside-down
+  // outline; v40 tried both rotations, AI mode never did. Hash the
+  // rotated exact warp and use it only when it beats upright by
+  // 4+ (exam: random flip bests sit at d 12-16, so a small win is
+  // noise, not orientation evidence).
+  {
+    const fb = new Uint8ClampedArray(exactPx.length);
+    const nPx = 252 * 352;
+    for (let i = 0; i < nPx; i++) {
+      const s4 = i * 4, d4 = (nPx - 1 - i) * 4;
+      fb[d4] = exactPx[s4]; fb[d4 + 1] = exactPx[s4 + 1];
+      fb[d4 + 2] = exactPx[s4 + 2]; fb[d4 + 3] = 255;
+    }
+    const fh = window.Fingerprint.hashCardImage(fb, 252, 352);
+    const fres = fpSearch(fh.hi, fh.lo, 10);
+    if (fres.top.length && top.length && fres.top[0].d <= top[0].d - 4) {
+      top = fres.top;
+      tieCount = fres.tieCount;
+      flipped = true;
+    }
+  }
   const aggTies = top.filter((t) => t.d === top[0].d).length;
-  return { top, tieCount: Math.max(aggTies, top[0].d <= FP_STRONG_D ? 1 : tieCount) };
+  return {
+    top,
+    tieCount: flipped ? tieCount
+      : Math.max(aggTies, top[0].d <= FP_STRONG_D ? 1 : tieCount),
+    debug: { quality, flipped },
+  };
 }
 let photoCandidates = [];             // photo path's latest top matches
 let photoCandidatesEl = null;         // cached #photo-candidates element (static in index.html, reused per paint)
@@ -5139,7 +5270,7 @@ function trackStep(st, det) {
   return st;
 }
 if (typeof window !== 'undefined') {
-  window.SpellbinderScanner = { detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings, fpFrameQuality, langFullName, fpMetaFromCard, fpFetchLanguages };
+  window.SpellbinderScanner = { APP_VERSION, detectCardRect, smoothTrackBox, cardTemplateScore, createTrackState, trackStep, strongCardAngle, fpHoldStep, fpSameNamePrintings, fpFrameQuality, langFullName, fpMetaFromCard, fpFetchLanguages };
 }
 
 // The slice of the stream actually visible in the preview element
@@ -5697,7 +5828,13 @@ function sampleLiveFrame() {
     // window). Held-result voting across samples is unchanged.
     const aiRes = aiSampleResult(video);
     if (aiRes) {
-      handleLiveSample(aiRes);
+      if (aiRes.skip) {
+        aiFinderDebug('AI debug · ' + APP_VERSION +
+          ' · frame skipped (quality ' +
+          (aiRes.debug ? aiRes.debug.quality.toFixed(2) : '?') + ')');
+      } else {
+        handleLiveSample(aiRes, true);
+      }
       live.busy = false;
       return;
     }
@@ -5820,7 +5957,7 @@ function sampleLiveFrame() {
 // prove itself over multiple bursts before it can switch the top
 // result, and presentation needs 4 held wins with a unique best —
 // a single frame's fluke can neither present nor replace the card.
-function handleLiveSample(res) {
+function handleLiveSample(res, aiMode) {
   const meta = live.pack.meta;
   const resTop = res.top;
   const best = resTop[0] || null;
@@ -5842,20 +5979,51 @@ function handleLiveSample(res) {
     liveSetStatus('Move the card away to scan the next one.');
     return;
   }
-  const top = resTop.map((t) => ({ id: meta[t.i].id, i: t.i, d: t.d }));
+  const top = resTop.map((t) => ({ id: meta[t.i].id, i: t.i, d: t.d,
+                                   name: meta[t.i].name }));
+  // Name-level uniqueness (v43): a tied group that is all one card
+  // name is a name win, not an ambiguity. Whole-pack tieCount must
+  // fit inside the tied rows we can see, else an unseen name could
+  // be in the tie and it stays ambiguous.
+  let nameUnique = false, margin = 99;
+  if (best) {
+    const tied = top.filter((t) => t.d === bestD);
+    nameUnique = res.tieCount === 1 ||
+      (tied.length >= res.tieCount &&
+       tied.every((t) => t.name === bestMeta.name));
+    const second = top.find((t) => t.name !== bestMeta.name);
+    margin = second ? second.d - bestD : 99;
+  }
   const usableBest = best && bestD <= FP_WEAK_D
-    ? { id: bestId, i: bestI, d: bestD, unique: res.tieCount === 1 }
+    ? { id: bestId, i: bestI, d: bestD, name: bestMeta.name,
+        unique: res.tieCount === 1, nameUnique, margin }
     : null;
-  const step = fpHoldStep(live.hold, usableBest, top);
+  // AI entry gate (v43): degraded AI warps return random names at
+  // d 12-16, so pinning needs d<=14 AND margin>=2 over the second
+  // distinct name (exam tuning in the v43 ship notes). v40 keeps
+  // its first-decent-result entry; both share name-level takeover
+  // and expiry inside fpHoldStep.
+  const step = fpHoldStep(live.hold, usableBest, top, aiMode
+    ? { now: performance.now(), pinMaxD: 14, pinMargin: 2 }
+    : { now: performance.now() });
   live.hold = step.hold;
   live.candidates = step.display.slice(0, 5);
   // Tie line only when the displayed top IS the raw tied best —
   // a pinned held card above a tied challenger is not itself tied.
   const topIsRawBest = !!(usableBest && live.hold &&
-    live.hold.id === bestId && !usableBest.unique);
+    live.hold.name === bestMeta.name && !usableBest.unique);
   live.tieCount = topIsRawBest ? res.tieCount : 0;
   live.tieD = topIsRawBest ? bestD : 0;
   paintFpCandidates('live');
+  if (aiMode) {
+    const dbg = res.debug || {};
+    aiFinderDebug('AI debug · ' + APP_VERSION + ' · top ' +
+      (best ? bestMeta.name + ' d=' + bestD : 'none') +
+      ' · ties ' + res.tieCount + ' · margin ' + margin +
+      ' · quality ' + (dbg.quality != null ? dbg.quality.toFixed(2) : '?') +
+      (dbg.flipped ? ' · flipped' : '') +
+      ' · hold ' + (live.hold ? live.hold.name : '—'));
+  }
   if (step.present && live.hold) {
     const entry = { i: live.hold.i, d: live.hold.d };
     live.hold = null;
@@ -5864,11 +6032,14 @@ function handleLiveSample(res) {
   }
   if (live.hold && live.candidates.length) {
     const heldMeta = meta[live.hold.i];
-    if (usableBest && !usableBest.unique && bestId === live.hold.id) {
+    if (usableBest && !usableBest.unique &&
+        bestMeta.name === live.hold.name) {
       liveSetStatus('Close match — tap your printing below.');
     } else {
       liveSetStatus('Seeing ' + heldMeta.name + ' — hold steady…');
     }
+  } else if (usableBest && live.candidates.length) {
+    liveSetStatus('Checking ' + bestMeta.name + ' — hold steady…');
   } else {
     liveSetStatus('Looking… hold one card up, flat and out of glare — the box will find it.');
   }
