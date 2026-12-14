@@ -344,6 +344,7 @@
     if (!H) return null;
     const out = new Uint8ClampedArray(outW * outH * 4);
     const sd = src.data, sw = src.width, sh = src.height;
+    const swm1 = sw - 1, shm1 = sh - 1;
     for (let y = 0; y < outH; y++) {
       const v = (y + 0.5) / outH;
       for (let x = 0; x < outW; x++) {
@@ -354,17 +355,22 @@
         const x0 = Math.floor(sx), y0 = Math.floor(sy);
         const fx = sx - x0, fy = sy - y0;
         const dst = (y * outW + x) * 4;
-        for (let c = 0; c < 3; c++) {
-          let val = 0;
-          const taps = [[x0, y0, (1 - fx) * (1 - fy)], [x0 + 1, y0, fx * (1 - fy)],
-                        [x0, y0 + 1, (1 - fx) * fy], [x0 + 1, y0 + 1, fx * fy]];
-          for (const [tx, ty, tw] of taps) {
-            const cx = Math.max(0, Math.min(sw - 1, tx));
-            const cy = Math.max(0, Math.min(sh - 1, ty));
-            val += sd[(cy * sw + cx) * 4 + c] * tw;
-          }
-          out[dst + c] = val;
-        }
+        // Clamped tap coordinates, source offsets and bilinear
+        // weights are the same for all three channels: compute them
+        // once per pixel instead of rebuilding a taps array (and
+        // re-clamping) per channel. Tap order and arithmetic are
+        // unchanged, so every output byte is identical.
+        const cx0 = Math.max(0, Math.min(swm1, x0));
+        const cx1 = Math.max(0, Math.min(swm1, x0 + 1));
+        const cy0 = Math.max(0, Math.min(shm1, y0));
+        const cy1 = Math.max(0, Math.min(shm1, y0 + 1));
+        const o00 = (cy0 * sw + cx0) * 4, o10 = (cy0 * sw + cx1) * 4;
+        const o01 = (cy1 * sw + cx0) * 4, o11 = (cy1 * sw + cx1) * 4;
+        const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy, w11 = fx * fy;
+        out[dst]     = sd[o00]     * w00 + sd[o10]     * w10 + sd[o01]     * w01 + sd[o11]     * w11;
+        out[dst + 1] = sd[o00 + 1] * w00 + sd[o10 + 1] * w10 + sd[o01 + 1] * w01 + sd[o11 + 1] * w11;
+        out[dst + 2] = sd[o00 + 2] * w00 + sd[o10 + 2] * w10 + sd[o01 + 2] * w01 + sd[o11 + 2] * w11;
         out[dst + 3] = 255;
       }
     }
