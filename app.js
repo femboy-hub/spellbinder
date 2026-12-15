@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v47'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v48'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -4003,6 +4003,7 @@ const ocrRescue = {
   weakSince: 0, weakStreak: 0, lastTry: 0, result: null,
   debugText: '', lastHashes: null, lastTopNames: [],
   generation: 0,        // bumped on every presentation reset; stale reads die
+  flipBuf: null,        // reused 180°-flip scratch for ocrAttempt (never retained past an attempt)
   attempted: false,     // words already read for this presentation
   pendingSince: 0,      // when the in-flight first read started (present gate)
   preloadPromise: null, prepared: false, lastGlobalD: 99,
@@ -4187,7 +4188,16 @@ async function ocrAttempt(warpSource) {
     let px = cf.warpQuad(ocrFrame, warpSource.quad, 945, 1320, 0);
     if (!px) return;
     if (warpSource.flipped) {
-      const fb = new Uint8ClampedArray(px.length), nPx = 945 * 1320;
+      // Reuse the flip scratch across attempts instead of
+      // allocating a fresh 945x1320x4 buffer per flipped
+      // presentation: the loop below rewrites every byte, the
+      // busy guard above means only one attempt runs at a time,
+      // and px is only read inside this attempt (readCard +
+      // detectFrameColor), never retained past it.
+      if (!ocrRescue.flipBuf || ocrRescue.flipBuf.length !== px.length) {
+        ocrRescue.flipBuf = new Uint8ClampedArray(px.length);
+      }
+      const fb = ocrRescue.flipBuf, nPx = 945 * 1320;
       for (let i = 0; i < nPx; i++) {
         const s4 = i * 4, d4 = (nPx - 1 - i) * 4;
         fb[d4] = px[s4]; fb[d4 + 1] = px[s4 + 1];
@@ -4214,9 +4224,17 @@ async function ocrAttempt(warpSource) {
       const m = ocr.fuzzyName(ocrRescue.index, t, 0.6);
       if (m && !nameMatches.some((x) => x.name === m.name)) nameMatches.push(m);
     }
+    // v48 rescue: Paddle name read (only present when the 4-read
+    // pool was empty) unions in via the spaceless matcher.
+    for (const r of read.reads) {
+      if (r.kind !== 'paddle-name') continue;
+      const m = ocr.fuzzyNameSpaceless(ocrRescue.index, r.text, 0.6);
+      if (m && !nameMatches.some((x) => x.name === m.name)) nameMatches.push(m);
+    }
     const nameMatch = nameMatches.slice().sort((a, b) => b.sim - a.sim)[0] || null;
     ocrRescue.debugText = 'OCR ' + read.reads.length + ' reads' +
       (read.earlyExit ? ' (agree, early exit)' : '') +
+      (read.rescue ? ' (rescue)' : '') +
       ' bottom "' + read.bottomTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) +
       '" name "' + read.nameTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) + '"' +
       (nameMatch ? ' -> ' + nameMatch.name + ' ' + nameMatch.sim.toFixed(2) : '') +
@@ -4246,9 +4264,17 @@ async function ocrAttempt(warpSource) {
       }
       return;
     }
-    const scored = pool.map((i) => ({ i, d: fpArtDistance(i, hashes) }))
-      .map((e) => ({ ...e, score: e.d + tagPenalty(e.i, frameColor) }))
-      .sort((a, b) => a.score - b.score || a.d - b.d);
+    // One map, not two: the old chain built an intermediate
+    // { i, d } object (plus its array) for every pool entry, then
+    // spread-copied each into the scored object and threw the
+    // intermediate away. Name pools run to hundreds of printings
+    // (961 for Forest), so that was hundreds of dead objects per
+    // OCR read. fpArtDistance and tagPenalty are both pure reads,
+    // so interleaving them per entry changes nothing observable.
+    const scored = pool.map((i) => {
+      const d = fpArtDistance(i, hashes);
+      return { i, d, score: d + tagPenalty(i, frameColor) };
+    }).sort((a, b) => a.score - b.score || a.d - b.d);
     const pick = scored[0];
     const pickMeta = meta[pick.i];
     if (pickMeta.id === live.suppressId) return;

@@ -1,4 +1,4 @@
-/* Spellbinder word reader (v47) — WORDS FIRST, then art
+/* Spellbinder word reader (v48) — WORDS FIRST, then art
    (Jakson 2026-12-13 20:24 EST, superseding v44 words-when-weak).
    In AI trial mode the worker preloads when the scanner opens
    and OCR runs on the first stable sample of every presentation.
@@ -37,6 +37,18 @@
   // (pool contamination), so exactly these four.
   const NAME_CROP_WIDE = { x0: 0.02, x1: 0.98, y0: 0.01, y1: 0.11 };
   const BOTTOM_CROP = { x0: 0.02, x1: 0.75, y0: 0.90, y1: 0.998 }; // collector + artist lines; psm 6 (exam: 17/46 hits vs 0 for tight crop/psm7)
+  // v48 combined empty-pool rescue (adopted 2026-12-15, exam
+  // 30->33/46, 0 regressions): ONLY when the 4-read union pool is
+  // empty, two extra reads — wide-bottom strip (psm6) + PaddleOCR
+  // name reader matched spaceless. Never fires on a working read,
+  // so it cannot contaminate one.
+  const BOTTOM_CROP_WIDE = { x0: 0.02, x1: 0.98, y0: 0.90, y1: 0.998 };
+  const ORT_VERSION = '1.20.1';
+  const ORT_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VERSION + '/dist/';
+  const PADDLE_MODEL = 'paddle-en-rec.onnx';
+  // en_PP-OCRv4_rec dictionary (95 chars); CTC index 0 = blank,
+  // 1..95 = these, 96 = space.
+  const PADDLE_DICT = '0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~!"#$%&\'()*+,-./ ';
 
   /* ---------- pixel prep: crop -> grayscale autocontrast upscale -- */
   // px: RGBA Uint8ClampedArray of a warped card w x h. Returns
@@ -183,12 +195,20 @@
   // meta: [{id,name,set,cn,lang}] (fingerprint pack meta)
   function buildIndex(meta) {
     const bySetCn = new Map(), byName = new Map(), byToken = new Map(), realSets = new Set();
+    // normName is a pure function of the name, and printings share
+    // names heavily (120,045 pack rows, ~38.8k distinct names), so
+    // memoise it per distinct name instead of re-running the
+    // normalize/regex chain for every printing. This build runs
+    // on the first words-first OCR attempt of a session, in front
+    // of the first word read.
+    const normCache = new Map();
     meta.forEach((m, i) => {
       realSets.add(m.set);
       const key = m.set + '|' + String(m.cn).replace(/^0+(?=\d)/, '');
       if (!bySetCn.has(key)) bySetCn.set(key, []);
       bySetCn.get(key).push(i);
-      const nn = normName(m.name);
+      let nn = normCache.get(m.name);
+      if (nn === undefined) { nn = normName(m.name); normCache.set(m.name, nn); }
       if (!byName.has(nn)) byName.set(nn, { name: m.name, idx: [] });
       byName.get(nn).idx.push(i);
     });
@@ -199,7 +219,15 @@
         byToken.get(tok).push(nn);
       }
     }
-    return { bySetCn, byName, byToken, realSets, metaName: (i) => meta[i] && meta[i].name };
+    // tokenKeys/tokenRows: the token index as parallel arrays, in
+    // byToken's insertion order. fuzzyName's short-token neighbour
+    // scan walks all ~21k tokens per short query token; iterating
+    // the Map allocates a [key, value] pair per entry per scan,
+    // while the arrays are built once here and indexed directly.
+    return { bySetCn, byName, byToken, realSets,
+             tokenKeys: Array.from(byToken.keys()),
+             tokenRows: Array.from(byToken.values()),
+             metaName: (i) => meta[i] && meta[i].name };
   }
   // Exact printing lookup from parsed bottom line. Returns pack
   // indexes (may be several languages of same set+number).
@@ -230,6 +258,60 @@
     }
     return prev[lb];
   }
+  // Edit distance <= 1 test without the DP table: equal lengths
+  // need at most one substitution (Hamming <= 1); lengths one
+  // apart need the shorter to match the longer with one skipped
+  // character. Exactly equivalent to levenshtein(a, b) <= 1, but
+  // allocates nothing and exits at the second mismatch — the
+  // short-token neighbour scan in fuzzyName runs this against
+  // every token in the index.
+  function withinOneEdit(a, b) {
+    const la = a.length, lb = b.length;
+    if (Math.abs(la - lb) > 1) return false;
+    if (la === lb) {
+      let diff = 0;
+      for (let i = 0; i < la; i++) {
+        if (a[i] !== b[i] && ++diff > 1) return false;
+      }
+      return true;
+    }
+    const s = la < lb ? a : b, l = la < lb ? b : a;
+    let i = 0, j = 0, skipped = false;
+    while (i < s.length) {
+      if (s[i] === l[j]) { i++; j++; }
+      else if (!skipped) { skipped = true; j++; }
+      else return false;
+    }
+    return true;
+  }
+  // Exact edit distance when it is below `limit`; otherwise some
+  // value >= limit, returned as soon as a whole DP row proves the
+  // final distance cannot come back under it (the row minimum
+  // never exceeds the final distance: an optimal alignment of the
+  // full strings restricts to an alignment of the row's prefix
+  // costing no more). fuzzyName only needs to know whether a
+  // candidate beats the current best, so candidates that cannot
+  // stop paying for the rest of the table.
+  function levenshteinBelow(a, b, limit) {
+    if (a === b) return 0;
+    const la = a.length, lb = b.length;
+    if (!la) return lb; if (!lb) return la;
+    let prev = new Uint16Array(lb + 1), cur = new Uint16Array(lb + 1);
+    for (let j = 0; j <= lb; j++) prev[j] = j;
+    for (let i = 1; i <= la; i++) {
+      cur[0] = i;
+      let rowMin = i;
+      for (let j = 1; j <= lb; j++) {
+        const v = Math.min(prev[j] + 1, cur[j - 1] + 1,
+                          prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        cur[j] = v;
+        if (v < rowMin) rowMin = v;
+      }
+      if (rowMin >= limit) return rowMin;
+      const t = prev; prev = cur; cur = t;
+    }
+    return prev[lb];
+  }
   function nameSimilarity(a, b) {
     const na = normName(a), nb = normName(b);
     if (!na || !nb) return 0;
@@ -247,22 +329,76 @@
       if (rows) for (const r of rows) cand.add(r);
       // one-edit token neighbours for short tokens OCR mangles
       if (tok.length <= 5) {
-        for (const [t, rows2] of index.byToken) {
-          if (Math.abs(t.length - tok.length) <= 1 && levenshtein(t, tok) <= 1) {
-            for (const r of rows2) cand.add(r);
+        // Same tokens, same order as iterating index.byToken (so
+        // candidate insertion order — and therefore tie-breaking —
+        // is unchanged); the parallel arrays just avoid allocating
+        // a Map entry pair per token per scan. The fallback covers
+        // an index built without them.
+        const tKeys = index.tokenKeys || Array.from(index.byToken.keys());
+        const tRows = index.tokenRows || Array.from(index.byToken.values());
+        for (let ti = 0; ti < tKeys.length; ti++) {
+          if (withinOneEdit(tKeys[ti], tok)) {
+            for (const r of tRows[ti]) cand.add(r);
           }
         }
       }
     }
     let best = null;
+    const nnLen = nn.length;
     for (const c of cand) {
-      const sim = 1 - levenshtein(nn, c) / Math.max(nn.length, c.length);
+      // Length bound: edit distance is at least the length
+      // difference, so this candidate's similarity cannot exceed
+      // 1 - |nnLen - c.length| / max. If that bound does not beat
+      // the current best, the full distance cannot either (ties
+      // keep the earlier candidate), so skip computing it. Common
+      // tokens ("the") pull in thousands of candidates; most are
+      // pruned here once a decent match is found.
+      if (best && 1 - Math.abs(nnLen - c.length) / Math.max(nnLen, c.length) <= best.sim) continue;
+      const maxLen = Math.max(nnLen, c.length);
+      // Beating the best needs sim > best.sim, i.e. distance below
+      // (1 - best.sim) * maxLen; at or above that bound the exact
+      // distance cannot change the outcome (ties keep the earlier
+      // candidate), so let the DP bail out early. The guard below
+      // compares against the same bound, so a bailed-out distance
+      // is never turned into a similarity.
+      const limit = best ? (1 - best.sim) * maxLen : Infinity;
+      const dist = levenshteinBelow(nn, c, limit);
+      if (dist >= limit) continue;
+      const sim = 1 - dist / maxLen;
       if (!best || sim > best.sim) {
         const entry = index.byName.get(c);
         best = { name: entry.name, idx: entry.idx.slice(), sim };
       }
     }
     return best && best.sim >= (minSim != null ? minSim : 0.6) ? best : null;
+  }
+
+  // Spaceless name match for the Paddle rescue read: it often
+  // drops spaces ("SwifteingGreaves"), and shipped fuzzyName only
+  // scored 10/46 standalone on its output vs 18/46 spaceless —
+  // this matcher is load-bearing. Best nameSimilarity over
+  // space-stripped normName of distinct pack names, >= 0.6.
+  // Length-bound pruning keeps the 38k-name scan cheap; it runs
+  // only on empty-pool presentations.
+  function fuzzyNameSpaceless(index, text, minSim) {
+    const q = normName(parseNameText(text)).replace(/ /g, '');
+    if (q.length < 3) return null;
+    const thr = minSim != null ? minSim : 0.6;
+    let best = null;
+    for (const [nn, entry] of index.byName) {
+      const c = nn.replace(/ /g, '');
+      const maxLen = Math.max(q.length, c.length);
+      if (1 - Math.abs(q.length - c.length) / maxLen < thr) continue;
+      if (best && 1 - Math.abs(q.length - c.length) / maxLen <= best.sim) continue;
+      const limit = best ? (1 - best.sim) * maxLen : Infinity;
+      const dist = levenshteinBelow(q, c, limit);
+      if (dist >= limit) continue;
+      const sim = 1 - dist / maxLen;
+      if (!best || sim > best.sim) {
+        best = { name: entry.name, idx: entry.idx.slice(), sim };
+      }
+    }
+    return best && best.sim >= thr ? best : null;
   }
 
   /* ---------- worker (browser only) ------------------------------ */
@@ -289,6 +425,9 @@
           corePath: CORE_BASE,
           langPath: LANG_BASE,
         });
+        // v48: preload the Paddle rescue model with the word
+        // reader; its failure never fails the word reader.
+        ensurePaddleLoaded();
         return true;
       } catch (e) {
         loadFailed = true; worker = null;
@@ -297,6 +436,76 @@
     })();
     return loadPromise;
   }
+  /* ---------- PaddleOCR rescue name reader (v48) ----------------- */
+  let paddleSession = null, paddlePromise = null, paddleFailed = false;
+  // Preloaded alongside the word reader in AI mode (7.7MB model,
+  // SW-cached after first fetch) so an empty-pool rescue never
+  // pays a download mid-scan. Failure only disables the rescue;
+  // the normal 4-read path never depends on it.
+  function ensurePaddleLoaded() {
+    if (paddleSession) return Promise.resolve(true);
+    if (paddleFailed) return Promise.resolve(false);
+    if (paddlePromise) return paddlePromise;
+    paddlePromise = (async () => {
+      try {
+        if (typeof ort === 'undefined') await loadScript(ORT_BASE + 'ort.min.js');
+        ort.env.wasm.wasmPaths = ORT_BASE;
+        ort.env.wasm.numThreads = 1;
+        paddleSession = await ort.InferenceSession.create(PADDLE_MODEL, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all',
+        });
+        return true;
+      } catch (e) { paddleFailed = true; paddleSession = null; return false; }
+    })();
+    return paddlePromise;
+  }
+  // Name crop + 10px white pad, height 48 (width clamped 16-640),
+  // normalized (x/255 - 0.5)/0.5, CTC greedy decode — exactly the
+  // preprocessing the exam measured (run_paddle.py).
+  async function paddleReadName(px, w, h) {
+    if (!paddleSession) return null;
+    const x0 = Math.floor(NAME_CROP.x0 * w), x1 = Math.ceil(NAME_CROP.x1 * w);
+    const y0 = Math.floor(NAME_CROP.y0 * h), y1 = Math.ceil(NAME_CROP.y1 * h);
+    const cw = x1 - x0 + 20, ch = y1 - y0 + 20;
+    const nw = Math.max(16, Math.min(640, Math.round(48 * cw / ch)));
+    const data = new Float32Array(3 * 48 * nw);
+    for (let y = 0; y < 48; y++) {
+      const sy = Math.min(ch - 1, Math.floor((y + 0.5) * ch / 48)) - 10;
+      for (let x = 0; x < nw; x++) {
+        const sx = Math.min(cw - 1, Math.floor((x + 0.5) * cw / nw)) - 10;
+        let r = 255, g = 255, b = 255;
+        if (sx >= 0 && sy >= 0 && sx < x1 - x0 && sy < y1 - y0) {
+          const s = ((y0 + sy) * w + (x0 + sx)) * 4;
+          r = px[s]; g = px[s + 1]; b = px[s + 2];
+        }
+        const d = y * nw + x;
+        data[d] = (r / 255 - 0.5) / 0.5;
+        data[48 * nw + d] = (g / 255 - 0.5) / 0.5;
+        data[2 * 48 * nw + d] = (b / 255 - 0.5) / 0.5;
+      }
+    }
+    const tensor = new ort.Tensor('float32', data, [1, 3, 48, nw]);
+    const feeds = {};
+    feeds[paddleSession.inputNames[0]] = tensor;
+    const out = (await paddleSession.run(feeds))[paddleSession.outputNames[0]];
+    const steps = out.dims[1], classes = out.dims[2];
+    let text = '', last = -1, confSum = 0, confN = 0;
+    for (let i = 0; i < steps; i++) {
+      let bi = 0, bv = -Infinity;
+      for (let c = 0; c < classes; c++) {
+        const v = out.data[i * classes + c];
+        if (v > bv) { bv = v; bi = c; }
+      }
+      if (bi !== 0 && bi !== last && bi <= PADDLE_DICT.length + 1) {
+        text += bi <= PADDLE_DICT.length ? PADDLE_DICT[bi - 1] : ' '; confSum += bv; confN++;
+      }
+      last = bi;
+    }
+    return { kind: 'paddle-name', text: text.trim(),
+             conf: confN ? confSum / confN * 100 : 0 };
+  }
+
   function pixelsToDataUrl(img) {
     const c = document.createElement('canvas');
     c.width = img.width; c.height = img.height;
@@ -312,9 +521,9 @@
     if (!worker) return null;
     const t0 = performance.now();
     const reads = [];
-    async function one(kind, img, psm) {
+    async function one(kind, dataUrl, psm) {
       await worker.setParameters({ tessedit_pageseg_mode: psm });
-      const r = await worker.recognize(pixelsToDataUrl(img));
+      const r = await worker.recognize(dataUrl);
       const rec = { kind, text: (r.data.text || '').trim(), conf: r.data.confidence };
       reads.push(rec);
       return rec;
@@ -322,8 +531,14 @@
     try {
       // Prep targets scaled with the 945x1320 warp (v47 camera
       // pixel path): name 1500w, bottom 1250w.
-      const nameWide = await one('name', prepCrop(px, w, h, NAME_CROP_WIDE, 1500), '6');
-      const bottomShip = await one('bottom', prepCrop(px, w, h, BOTTOM_CROP, 1250), '6');
+      const nameWide = await one('name',
+        pixelsToDataUrl(prepCrop(px, w, h, NAME_CROP_WIDE, 1500)), '6');
+      // The psm-11 bottom re-read below uses the identical crop:
+      // prep + PNG-encode it once here and reuse the data URL, so
+      // a non-agreeing presentation does not redo both for the
+      // same pixels (only the page-seg mode differs).
+      const bottomUrl = pixelsToDataUrl(prepCrop(px, w, h, BOTTOM_CROP, 1250));
+      const bottomShip = await one('bottom', bottomUrl, '6');
       // Early exit: first name + bottom already agree on one card
       // (bottom hits all carry the fuzzy-matched name) — the two
       // extra reads cannot change the pool, skip them for latency.
@@ -338,13 +553,37 @@
         }
       }
       if (!agree) {
-        await one('name', prepCrop(px, w, h, NAME_CROP, 1500, { otsu: true }), '7');
-        await one('bottom', prepCrop(px, w, h, BOTTOM_CROP, 1250), '11');
+        await one('name',
+          pixelsToDataUrl(prepCrop(px, w, h, NAME_CROP, 1500, { otsu: true })), '7');
+        await one('bottom', bottomUrl, '11');
+      }
+      // v48 combined rescue: only when the union pool the caller
+      // would build is EMPTY (no bottom hits, no fuzzy name).
+      // Both extra reads then run (exam measured both together;
+      // no sequential shortcut). Rescue reads are flagged so the
+      // caller unions them the same way, Paddle via spaceless.
+      let rescue = false;
+      if (!agree && index) {
+        const poolEmpty = !reads.some((r) =>
+          (r.kind === 'bottom' &&
+            lookupBottom(index, parseBottom(r.text)).length) ||
+          (r.kind === 'name' && fuzzyName(index, r.text, 0.6)));
+        if (poolEmpty) {
+          rescue = true;
+          await one('bottom',
+            pixelsToDataUrl(prepCrop(px, w, h, BOTTOM_CROP_WIDE, 1667)), '6');
+          try {
+            if (await ensurePaddleLoaded()) {
+              const pr = await paddleReadName(px, w, h);
+              if (pr) reads.push(pr);
+            }
+          } catch (e) { /* rescue failure never breaks scanning */ }
+        }
       }
       const nameTexts = reads.filter((r) => r.kind === 'name').map((r) => r.text);
       const bottomTexts = reads.filter((r) => r.kind === 'bottom').map((r) => r.text);
       return {
-        reads, nameTexts, bottomTexts, earlyExit: agree,
+        reads, nameTexts, bottomTexts, earlyExit: agree, rescue,
         bottomText: bottomTexts[0] || '', nameText: nameTexts[0] || '',
         ms: performance.now() - t0,
       };
@@ -353,8 +592,9 @@
 
   const api = {
     ensureLoaded, readCard, prepCrop, parseBottom, parseNameText,
-    buildIndex, lookupBottom, fuzzyName, nameSimilarity, normName,
-    NAME_CROP, NAME_CROP_WIDE, BOTTOM_CROP,
+    buildIndex, lookupBottom, fuzzyName, fuzzyNameSpaceless,
+    nameSimilarity, normName, ensurePaddleLoaded,
+    NAME_CROP, NAME_CROP_WIDE, BOTTOM_CROP, BOTTOM_CROP_WIDE,
     ready: () => !!worker, failed: () => loadFailed,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

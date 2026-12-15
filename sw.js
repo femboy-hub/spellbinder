@@ -4,14 +4,14 @@
 // API/Auth, Scryfall) are never intercepted or cached.
 // The Phase 7c fingerprint pack (~15 MB) lives in its own cache: it changes
 // at most when a new set releases, so app updates must never evict it.
-const CACHE = 'spellbinder-v47';
+const CACHE = 'spellbinder-v48';
 const PACK_CACHE = 'spellbinder-fingerprint-v1';
 const PACK_FILES = ['fingerprint-pack.bin', 'fingerprint-meta.json', 'tags-sidecar.bin'];
 // AI card finder model (v41, opt-in trial): 5.4 MB, fetched only when a
 // member turns the trial on; dedicated cache so app updates never evict
 // it and repeat scans never re-download it.
 const AI_CACHE = 'spellbinder-cardfinder-v1';
-const AI_FILES = ['cardfinder-v2-fp16.onnx'];
+const AI_FILES = ['cardfinder-v2-fp16.onnx', 'paddle-en-rec.onnx']; // + v48 Paddle rescue model
 // Word reader (v46 words-first): tesseract.js runtime/core from
 // jsDelivr + eng traineddata, preloaded only in AI trial mode;
 // dedicated cache so
