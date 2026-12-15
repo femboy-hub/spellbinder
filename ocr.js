@@ -1,4 +1,4 @@
-/* Spellbinder word reader (v48) — WORDS FIRST, then art
+/* Spellbinder word reader (v49) — WORDS FIRST, then art
    (Jakson 2026-12-13 20:24 EST, superseding v44 words-when-weak).
    In AI trial mode the worker preloads when the scanner opens
    and OCR runs on the first stable sample of every presentation.
@@ -43,6 +43,16 @@
   // name reader matched spaceless. Never fires on a working read,
   // so it cannot contaminate one.
   const BOTTOM_CROP_WIDE = { x0: 0.02, x1: 0.98, y0: 0.90, y1: 0.998 };
+  // v49 dual-crop type-line reader (adopted 2026-12-15, exam
+  // 23/46 coverage, 0 wrong keywords): Paddle reads the type
+  // line at two heights — standard frame + lower special/
+  // borderless frame — fuzzy keyword match, SOFT tag penalty
+  // only in app.js, never a hard filter, never auto-file.
+  const TYPE_CROP_A = { x0: 0.02, x1: 0.98, y0: 0.535, y1: 0.585 };
+  const TYPE_CROP_C = { x0: 0.02, x1: 0.98, y0: 0.565, y1: 0.615 };
+  const TYPE_KEYWORDS = { creature: 1, land: 2, artifact: 4,
+    enchantment: 8, instant: 16, sorcery: 32, planeswalker: 64,
+    battle: 128, kindred: 0 };
   const ORT_VERSION = '1.20.1';
   const ORT_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VERSION + '/dist/';
   const PADDLE_MODEL = 'paddle-en-rec.onnx';
@@ -463,10 +473,10 @@
   // Name crop + 10px white pad, height 48 (width clamped 16-640),
   // normalized (x/255 - 0.5)/0.5, CTC greedy decode — exactly the
   // preprocessing the exam measured (run_paddle.py).
-  async function paddleReadName(px, w, h) {
+  async function paddleReadCrop(px, w, h, crop, kind) {
     if (!paddleSession) return null;
-    const x0 = Math.floor(NAME_CROP.x0 * w), x1 = Math.ceil(NAME_CROP.x1 * w);
-    const y0 = Math.floor(NAME_CROP.y0 * h), y1 = Math.ceil(NAME_CROP.y1 * h);
+    const x0 = Math.floor(crop.x0 * w), x1 = Math.ceil(crop.x1 * w);
+    const y0 = Math.floor(crop.y0 * h), y1 = Math.ceil(crop.y1 * h);
     const cw = x1 - x0 + 20, ch = y1 - y0 + 20;
     const nw = Math.max(16, Math.min(640, Math.round(48 * cw / ch)));
     const data = new Float32Array(3 * 48 * nw);
@@ -502,8 +512,60 @@
       }
       last = bi;
     }
-    return { kind: 'paddle-name', text: text.trim(),
+    return { kind: kind || 'paddle-name', text: text.trim(),
              conf: confN ? confSum / confN * 100 : 0 };
+  }
+
+  function paddleReadName(px, w, h) {
+    return paddleReadCrop(px, w, h, NAME_CROP, 'paddle-name');
+  }
+  // Fuzzy type-keyword match, exact port of the exam harness
+  // (typeline-dual run_dual.py): spaceless alpha text, exact
+  // substring, plus for keywords length>=7 a sliding window
+  // (len-2..len) with Levenshtein ratio >= 0.70.
+  function lev(a, b) {
+    let dp = []; for (let j = 0; j <= b.length; j++) dp.push(j);
+    for (let i = 1; i <= a.length; i++) {
+      const nd = [i];
+      for (let j = 1; j <= b.length; j++) {
+        nd.push(Math.min(dp[j] + 1, nd[j - 1] + 1,
+          dp[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)));
+      }
+      dp = nd;
+    }
+    return dp[b.length];
+  }
+  function matchTypeKeywords(texts) {
+    const found = [];
+    for (const t of texts || []) {
+      const flat = String(t || '').toLowerCase().replace(/[^a-z]/g, '');
+      if (!flat) continue;
+      for (const kw of Object.keys(TYPE_KEYWORDS)) {
+        if (found.includes(kw)) continue;
+        if (flat.includes(kw)) { found.push(kw); continue; }
+        const L = kw.length;
+        if (L < 7) continue;
+        let hit = false;
+        for (const wl of [L - 2, L - 1, L]) {
+          for (let i = 0; i + wl <= flat.length && !hit; i++) {
+            if (1 - lev(flat.slice(i, i + wl), kw) / L >= 0.70) hit = true;
+          }
+          if (hit) break;
+        }
+        if (hit) found.push(kw);
+      }
+    }
+    return found;
+  }
+  // Two Paddle line reads; failure returns [] (bonus only).
+  async function paddleReadType(px, w, h) {
+    try {
+      if (!await ensurePaddleLoaded()) return { types: [], texts: [] };
+      const a = await paddleReadCrop(px, w, h, TYPE_CROP_A, 'paddle-type');
+      const c = await paddleReadCrop(px, w, h, TYPE_CROP_C, 'paddle-type');
+      const texts = [a && a.text, c && c.text].filter(Boolean);
+      return { types: matchTypeKeywords(texts), texts };
+    } catch (e) { return { types: [], texts: [] }; }
   }
 
   function pixelsToDataUrl(img) {
@@ -580,10 +642,16 @@
           } catch (e) { /* rescue failure never breaks scanning */ }
         }
       }
+      // v49 type-line: skip only on agree (pool is one card,
+      // a soft tag cannot change the pick); otherwise two
+      // extra Paddle reads (~0.3s VM) for the soft penalty.
+      let typeRead = { types: [], texts: [] };
+      if (!agree) typeRead = await paddleReadType(px, w, h);
       const nameTexts = reads.filter((r) => r.kind === 'name').map((r) => r.text);
       const bottomTexts = reads.filter((r) => r.kind === 'bottom').map((r) => r.text);
       return {
         reads, nameTexts, bottomTexts, earlyExit: agree, rescue,
+        types: typeRead.types, typeTexts: typeRead.texts,
         bottomText: bottomTexts[0] || '', nameText: nameTexts[0] || '',
         ms: performance.now() - t0,
       };
@@ -593,7 +661,8 @@
   const api = {
     ensureLoaded, readCard, prepCrop, parseBottom, parseNameText,
     buildIndex, lookupBottom, fuzzyName, fuzzyNameSpaceless,
-    nameSimilarity, normName, ensurePaddleLoaded,
+    nameSimilarity, normName, ensurePaddleLoaded, matchTypeKeywords,
+    TYPE_KEYWORDS, TYPE_CROP_A, TYPE_CROP_C,
     NAME_CROP, NAME_CROP_WIDE, BOTTOM_CROP, BOTTOM_CROP_WIDE,
     ready: () => !!worker, failed: () => loadFailed,
   };

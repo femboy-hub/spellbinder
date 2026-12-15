@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v48'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v49'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -4108,6 +4108,23 @@ function detectFrameColor(px, w, h) {
     return 1;                                      // blue
   } catch (e) { return null; }
 }
+// v49 type-line soft tag: penalty 2 (same size as frame
+// colour; offline sizing on frozen exam pools: 33/46 at every
+// penalty 0-10, so it only breaks near-ties) when a detected
+// type keyword's bit is missing from the printing's type bits
+// (sidecar byte1). Soft only, never a hard filter.
+const TYPE_BITS = { creature: 1, land: 2, artifact: 4,
+  enchantment: 8, instant: 16, sorcery: 32, planeswalker: 64,
+  battle: 128 };
+function typePenalty(i, types) {
+  if (!types || !types.length || !tagSidecar.data) return 0;
+  const tb = tagSidecar.data[i * 2 + 1];
+  for (const t of types) {
+    const bit = TYPE_BITS[t];
+    if (bit && !(tb & bit)) return 2;
+  }
+  return 0;
+}
 function tagPenalty(i, frameColor) {
   if (frameColor == null || !tagSidecar.data) return 0;
   const ci = tagSidecar.data[i * 2] & 31;
@@ -4235,6 +4252,8 @@ async function ocrAttempt(warpSource) {
     ocrRescue.debugText = 'OCR ' + read.reads.length + ' reads' +
       (read.earlyExit ? ' (agree, early exit)' : '') +
       (read.rescue ? ' (rescue)' : '') +
+      (read.types && read.types.length
+        ? ' type ' + read.types.join('+') : '') +
       ' bottom "' + read.bottomTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) +
       '" name "' + read.nameTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) + '"' +
       (nameMatch ? ' -> ' + nameMatch.name + ' ' + nameMatch.sim.toFixed(2) : '') +
@@ -4251,9 +4270,11 @@ async function ocrAttempt(warpSource) {
     if (!pool.length) {
       // No-pool rescue: re-rank the global art top by soft tag
       // penalty only; no pin, no present, tap-to-pick unchanged.
-      if (frameColor != null && ocrRescue.lastTopIdx && ocrRescue.lastTopIdx.length) {
+      if ((frameColor != null || (read.types && read.types.length)) &&
+          ocrRescue.lastTopIdx && ocrRescue.lastTopIdx.length) {
         const ranked = ocrRescue.lastTopIdx.map((e) => ({
-          i: e.i, d: e.d, score: e.d + tagPenalty(e.i, frameColor) }))
+          i: e.i, d: e.d, score: e.d + tagPenalty(e.i, frameColor) +
+            typePenalty(e.i, read.types) }))
           .sort((a, b) => a.score - b.score);
         if (ranked[0].i !== ocrRescue.lastTopIdx[0].i) {
           ocrRescue.result = { entry: { i: ranked[0].i, d: ranked[0].d },
@@ -4273,7 +4294,8 @@ async function ocrAttempt(warpSource) {
     // so interleaving them per entry changes nothing observable.
     const scored = pool.map((i) => {
       const d = fpArtDistance(i, hashes);
-      return { i, d, score: d + tagPenalty(i, frameColor) };
+      return { i, d, score: d + tagPenalty(i, frameColor) +
+        typePenalty(i, read.types) };
     }).sort((a, b) => a.score - b.score || a.d - b.d);
     const pick = scored[0];
     const pickMeta = meta[pick.i];
