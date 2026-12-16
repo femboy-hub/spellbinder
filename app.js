@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v50'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v51'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -4247,7 +4247,13 @@ async function ocrAttempt(warpSource) {
     // v48 rescue BASE Paddle read (empty pool only) unions at
     // the 0.6 floor. v50 DOWN read: ungated 0.6 in rescue,
     // sim >= 0.7 gate when the base pool was non-empty.
+    // v51 truncated-prefix union: a Paddle read that passes its
+    // gate also unions every longer name it is a strict
+    // space-stripped prefix of (>= 6 chars) — a truncated title
+    // no longer loses truth to a shorter wrong fuzzy match.
     let downDebug = '';
+    let prefixDebug = '';
+    const prefixIdx = [];
     for (const r of read.reads) {
       if (r.kind !== 'paddle-name' && r.kind !== 'paddle-name-down') continue;
       const thr = (r.kind === 'paddle-name-down' && !read.rescue) ? 0.7 : 0.6;
@@ -4258,12 +4264,20 @@ async function ocrAttempt(warpSource) {
           (m ? ' -> ' + m.name + ' ' + m.sim.toFixed(2) : ' -> no match') +
           (read.rescue ? ' (rescue)' : gatedIn ? ' (gated in)' : ' (gated out)');
       }
-      if (gatedIn && !nameMatches.some((x) => x.name === m.name)) nameMatches.push(m);
+      if (gatedIn) {
+        if (!nameMatches.some((x) => x.name === m.name)) nameMatches.push(m);
+        const pfx = ocr.prefixNamePrintings(ocrRescue.index, r.text);
+        if (pfx.names) {
+          for (const i of pfx.idx) prefixIdx.push(i);
+          prefixDebug += ' prefix "' + pfx.q + '" +' + pfx.names +
+            ' names/' + pfx.idx.length + ' printings';
+        }
+      }
     }
     const nameMatch = nameMatches.slice().sort((a, b) => b.sim - a.sim)[0] || null;
     ocrRescue.debugText = 'OCR ' + read.reads.length + ' reads' +
       (read.earlyExit ? ' (agree, early exit)' : '') +
-      (read.rescue ? ' (rescue)' : '') + downDebug +
+      (read.rescue ? ' (rescue)' : '') + downDebug + prefixDebug +
       (read.types && read.types.length
         ? ' type ' + read.types.join('+') : '') +
       ' bottom "' + read.bottomTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) +
@@ -4273,6 +4287,7 @@ async function ocrAttempt(warpSource) {
       ' · ' + (read.ms / 1000).toFixed(1) + 's';
     const poolSet = new Set(bottomHits);
     for (const m of nameMatches) for (const i of m.idx) poolSet.add(i);
+    for (const i of prefixIdx) poolSet.add(i);
     const pool = Array.from(poolSet);
     const hashes = ocrRescue.lastHashes;
     // v47 tags, SOFT ONLY: frame-colour mismatch adds a small

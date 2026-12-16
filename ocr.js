@@ -1,4 +1,4 @@
-/* Spellbinder word reader (v50) — WORDS FIRST, then art
+/* Spellbinder word reader (v51) — WORDS FIRST, then art
    (Jakson 2026-12-13 20:24 EST, superseding v44 words-when-weak).
    In AI trial mode the worker preloads when the scanner opens
    and OCR runs on the first stable sample of every presentation.
@@ -242,9 +242,17 @@
     // scan walks all ~21k tokens per short query token; iterating
     // the Map allocates a [key, value] pair per entry per scan,
     // while the arrays are built once here and indexed directly.
+    // prefixKeys/prefixRows (v51 truncated-prefix union): distinct
+    // names by space-stripped normName, sorted, so a truncated
+    // Paddle read can binary-search its whole prefix family.
+    const prefixPairs = Array.from(byName.entries())
+      .map(([nn, entry]) => [nn.replace(/ /g, ''), entry])
+      .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
     return { bySetCn, byName, byToken, realSets,
              tokenKeys: Array.from(byToken.keys()),
              tokenRows: Array.from(byToken.values()),
+             prefixKeys: prefixPairs.map((p) => p[0]),
+             prefixRows: prefixPairs.map((p) => p[1]),
              metaName: (i) => meta[i] && meta[i].name };
   }
   // Exact printing lookup from parsed bottom line. Returns pack
@@ -417,6 +425,37 @@
       }
     }
     return best && best.sim >= thr ? best : null;
+  }
+
+  // v51 truncated-prefix name union (PFX-PADDLE, adopted
+  // 2026-12-16, exam 37/46 vs v50 36/46, 0 regressions): a Paddle
+  // name read that already passed its sim gate in app.js may be a
+  // truncated title ("lightnin" fuzzy-matched Lightning, truth
+  // Lightning Bolt never entered the pool). When the space-stripped
+  // read is at least 6 chars and a strict prefix of longer card
+  // names, return ALL those names' printings to union into the
+  // pool alongside the single best fuzzy match; art distance picks
+  // within the pool, look-alikes stay picks, never auto-file. No
+  // cap — the tested design has none. Binary search over the
+  // sorted spaceless names built in buildIndex.
+  function prefixNamePrintings(index, text) {
+    const q = normName(text).replace(/ /g, '');
+    if (q.length < 6 || !index.prefixKeys) return { q, names: 0, idx: [] };
+    const keys = index.prefixKeys;
+    let lo = 0, hi = keys.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (keys[mid] < q) lo = mid + 1; else hi = mid;
+    }
+    const idx = [];
+    let names = 0;
+    for (let j = lo; j < keys.length && keys[j].startsWith(q); j++) {
+      if (keys[j].length > q.length) {
+        names++;
+        for (const i of index.prefixRows[j].idx) idx.push(i);
+      }
+    }
+    return { q, names, idx };
   }
 
   /* ---------- worker (browser only) ------------------------------ */
@@ -678,6 +717,7 @@
   const api = {
     ensureLoaded, readCard, prepCrop, parseBottom, parseNameText,
     buildIndex, lookupBottom, fuzzyName, fuzzyNameSpaceless,
+    prefixNamePrintings,
     nameSimilarity, normName, ensurePaddleLoaded, matchTypeKeywords,
     TYPE_KEYWORDS, TYPE_CROP_A, TYPE_CROP_C,
     NAME_CROP, NAME_CROP_WIDE, NAME_CROP_DOWN, BOTTOM_CROP, BOTTOM_CROP_WIDE,
