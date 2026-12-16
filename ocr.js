@@ -1,4 +1,4 @@
-/* Spellbinder word reader (v49) — WORDS FIRST, then art
+/* Spellbinder word reader (v50) — WORDS FIRST, then art
    (Jakson 2026-12-13 20:24 EST, superseding v44 words-when-weak).
    In AI trial mode the worker preloads when the scanner opens
    and OCR runs on the first stable sample of every presentation.
@@ -48,6 +48,14 @@
   // line at two heights — standard frame + lower special/
   // borderless frame — fuzzy keyword match, SOFT tag penalty
   // only in app.js, never a hard filter, never auto-file.
+  // v50 RP-DOWN-0.7 (adopted 2026-12-16, exam 36/46, 0
+  // regressions, bundled with direct-630 warp): Paddle DOWN
+  // name crop — title text sits lower than NAME_CROP on much
+  // of the exam (DOWN standalone truth 22/46 vs BASE 18/46).
+  // Every non-agree presentation runs it; app.js unions its
+  // spaceless match only at sim >= 0.7 when the base pool is
+  // non-empty, ungated (0.6 floor) in empty-pool rescue.
+  const NAME_CROP_DOWN = { x0: 0.02, x1: 0.98, y0: 0.03, y1: 0.10 };
   const TYPE_CROP_A = { x0: 0.02, x1: 0.98, y0: 0.535, y1: 0.585 };
   const TYPE_CROP_C = { x0: 0.02, x1: 0.98, y0: 0.565, y1: 0.615 };
   const TYPE_KEYWORDS = { creature: 1, land: 2, artifact: 4,
@@ -519,6 +527,9 @@
   function paddleReadName(px, w, h) {
     return paddleReadCrop(px, w, h, NAME_CROP, 'paddle-name');
   }
+  function paddleReadNameDown(px, w, h) {
+    return paddleReadCrop(px, w, h, NAME_CROP_DOWN, 'paddle-name-down');
+  }
   // Fuzzy type-keyword match, exact port of the exam harness
   // (typeline-dual run_dual.py): spaceless alpha text, exact
   // substring, plus for keywords length>=7 a sliding window
@@ -591,15 +602,15 @@
       return rec;
     }
     try {
-      // Prep targets scaled with the 945x1320 warp (v47 camera
-      // pixel path): name 1500w, bottom 1250w.
+      // v50 direct-630 warp: prep targets back to the measured
+      // geometry (name 1100w, bottom 900w, wide-bottom 1200w).
       const nameWide = await one('name',
-        pixelsToDataUrl(prepCrop(px, w, h, NAME_CROP_WIDE, 1500)), '6');
+        pixelsToDataUrl(prepCrop(px, w, h, NAME_CROP_WIDE, 1100)), '6');
       // The psm-11 bottom re-read below uses the identical crop:
       // prep + PNG-encode it once here and reuse the data URL, so
       // a non-agreeing presentation does not redo both for the
       // same pixels (only the page-seg mode differs).
-      const bottomUrl = pixelsToDataUrl(prepCrop(px, w, h, BOTTOM_CROP, 1250));
+      const bottomUrl = pixelsToDataUrl(prepCrop(px, w, h, BOTTOM_CROP, 900));
       const bottomShip = await one('bottom', bottomUrl, '6');
       // Early exit: first name + bottom already agree on one card
       // (bottom hits all carry the fuzzy-matched name) — the two
@@ -616,14 +627,16 @@
       }
       if (!agree) {
         await one('name',
-          pixelsToDataUrl(prepCrop(px, w, h, NAME_CROP, 1500, { otsu: true })), '7');
+          pixelsToDataUrl(prepCrop(px, w, h, NAME_CROP, 1100, { otsu: true })), '7');
         await one('bottom', bottomUrl, '11');
       }
-      // v48 combined rescue: only when the union pool the caller
-      // would build is EMPTY (no bottom hits, no fuzzy name).
-      // Both extra reads then run (exam measured both together;
-      // no sequential shortcut). Rescue reads are flagged so the
-      // caller unions them the same way, Paddle via spaceless.
+      // v48 rescue + v50 RP-DOWN-0.7: Paddle DOWN name read on
+      // every non-agree presentation (agree pool is already one
+      // agreed card; like the type read it is skipped there).
+      // Empty base pool: rescue = wide-bottom + BASE + DOWN,
+      // ungated at the 0.6 matcher floor. Non-empty pool: DOWN
+      // only, and app.js unions it only at sim >= 0.7 (low-sim
+      // partial reads are the ones that steal picks).
       let rescue = false;
       if (!agree && index) {
         const poolEmpty = !reads.some((r) =>
@@ -633,14 +646,18 @@
         if (poolEmpty) {
           rescue = true;
           await one('bottom',
-            pixelsToDataUrl(prepCrop(px, w, h, BOTTOM_CROP_WIDE, 1667)), '6');
-          try {
-            if (await ensurePaddleLoaded()) {
+            pixelsToDataUrl(prepCrop(px, w, h, BOTTOM_CROP_WIDE, 1200)), '6');
+        }
+        try {
+          if (await ensurePaddleLoaded()) {
+            if (poolEmpty) {
               const pr = await paddleReadName(px, w, h);
               if (pr) reads.push(pr);
             }
-          } catch (e) { /* rescue failure never breaks scanning */ }
-        }
+            const pd = await paddleReadNameDown(px, w, h);
+            if (pd) reads.push(pd);
+          }
+        } catch (e) { /* Paddle failure never breaks scanning */ }
       }
       // v49 type-line: skip only on agree (pool is one card,
       // a soft tag cannot change the pick); otherwise two
@@ -663,7 +680,7 @@
     buildIndex, lookupBottom, fuzzyName, fuzzyNameSpaceless,
     nameSimilarity, normName, ensurePaddleLoaded, matchTypeKeywords,
     TYPE_KEYWORDS, TYPE_CROP_A, TYPE_CROP_C,
-    NAME_CROP, NAME_CROP_WIDE, BOTTOM_CROP, BOTTOM_CROP_WIDE,
+    NAME_CROP, NAME_CROP_WIDE, NAME_CROP_DOWN, BOTTOM_CROP, BOTTOM_CROP_WIDE,
     ready: () => !!worker, failed: () => loadFailed,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

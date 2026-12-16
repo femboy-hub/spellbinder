@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v49'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v50'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -4087,7 +4087,8 @@ function loadTagSidecar() {
 function detectFrameColor(px, w, h) {
   try {
     let r = 0, g = 0, b = 0, n = 0;
-    for (let y = Math.floor(h * 0.25); y < h * 0.75; y += 7) {
+    for (let y = Math.floor(h * 0.25); y < h * 0.75;
+         y += Math.max(1, Math.round(7 * h / 1320))) { // v50: y-step scales with warp height (5 at 880, reproduces 945 decisions 46/46)
       for (const fx of [0.035, 0.955]) {
         const x = Math.floor(w * fx);
         const s4 = (y * w + x) * 4;
@@ -4197,16 +4198,18 @@ async function ocrAttempt(warpSource) {
     ocrRescue.prepared = true;
     if (!live.stream || !aiFinderOn() || gen !== ocrRescue.generation) return;
     const cf = window.SpellbinderCardfinder;
-    // v47 camera pixel path: OCR frame at native visible
-    // resolution (the 1280 cap + 630 warp starved bottom text to
-    // 6-11px); warp 945x1320, prep targets scaled in ocr.js.
+    // v50 direct-630 OCR warp (adopted 2026-12-16 with
+    // RP-DOWN-0.7): OCR frame stays native-res capture, but the
+    // warp returns to 630x880 — the geometry every exam number
+    // was measured at. Shipped 945 geometry re-verified at
+    // 28/46 vs 33/46 stored; 630 is also cheaper (554k px).
     const ocrFrame = (warpSource.video && aiCaptureFrame(warpSource.video, 2560)) ||
       warpSource.frame;
-    let px = cf.warpQuad(ocrFrame, warpSource.quad, 945, 1320, 0);
+    let px = cf.warpQuad(ocrFrame, warpSource.quad, 630, 880, 0);
     if (!px) return;
     if (warpSource.flipped) {
       // Reuse the flip scratch across attempts instead of
-      // allocating a fresh 945x1320x4 buffer per flipped
+      // allocating a fresh 630x880x4 buffer per flipped
       // presentation: the loop below rewrites every byte, the
       // busy guard above means only one attempt runs at a time,
       // and px is only read inside this attempt (readCard +
@@ -4214,7 +4217,7 @@ async function ocrAttempt(warpSource) {
       if (!ocrRescue.flipBuf || ocrRescue.flipBuf.length !== px.length) {
         ocrRescue.flipBuf = new Uint8ClampedArray(px.length);
       }
-      const fb = ocrRescue.flipBuf, nPx = 945 * 1320;
+      const fb = ocrRescue.flipBuf, nPx = 630 * 880;
       for (let i = 0; i < nPx; i++) {
         const s4 = i * 4, d4 = (nPx - 1 - i) * 4;
         fb[d4] = px[s4]; fb[d4 + 1] = px[s4 + 1];
@@ -4223,7 +4226,7 @@ async function ocrAttempt(warpSource) {
       px = fb;
     }
     if (!ocrRescue.index) ocrRescue.index = ocr.buildIndex(live.pack.meta);
-    const read = await ocr.readCard(px, 945, 1320, ocrRescue.index);
+    const read = await ocr.readCard(px, 630, 880, ocrRescue.index);
     if (!read || !live.stream || !aiFinderOn() ||
         gen !== ocrRescue.generation) return;
     const meta = live.pack.meta;
@@ -4241,17 +4244,26 @@ async function ocrAttempt(warpSource) {
       const m = ocr.fuzzyName(ocrRescue.index, t, 0.6);
       if (m && !nameMatches.some((x) => x.name === m.name)) nameMatches.push(m);
     }
-    // v48 rescue: Paddle name read (only present when the 4-read
-    // pool was empty) unions in via the spaceless matcher.
+    // v48 rescue BASE Paddle read (empty pool only) unions at
+    // the 0.6 floor. v50 DOWN read: ungated 0.6 in rescue,
+    // sim >= 0.7 gate when the base pool was non-empty.
+    let downDebug = '';
     for (const r of read.reads) {
-      if (r.kind !== 'paddle-name') continue;
+      if (r.kind !== 'paddle-name' && r.kind !== 'paddle-name-down') continue;
+      const thr = (r.kind === 'paddle-name-down' && !read.rescue) ? 0.7 : 0.6;
       const m = ocr.fuzzyNameSpaceless(ocrRescue.index, r.text, 0.6);
-      if (m && !nameMatches.some((x) => x.name === m.name)) nameMatches.push(m);
+      const gatedIn = !!(m && m.sim >= thr);
+      if (r.kind === 'paddle-name-down') {
+        downDebug = ' down "' + r.text.replace(/\s+/g, ' ').slice(0, 30) + '"' +
+          (m ? ' -> ' + m.name + ' ' + m.sim.toFixed(2) : ' -> no match') +
+          (read.rescue ? ' (rescue)' : gatedIn ? ' (gated in)' : ' (gated out)');
+      }
+      if (gatedIn && !nameMatches.some((x) => x.name === m.name)) nameMatches.push(m);
     }
     const nameMatch = nameMatches.slice().sort((a, b) => b.sim - a.sim)[0] || null;
     ocrRescue.debugText = 'OCR ' + read.reads.length + ' reads' +
       (read.earlyExit ? ' (agree, early exit)' : '') +
-      (read.rescue ? ' (rescue)' : '') +
+      (read.rescue ? ' (rescue)' : '') + downDebug +
       (read.types && read.types.length
         ? ' type ' + read.types.join('+') : '') +
       ' bottom "' + read.bottomTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) +
@@ -4266,7 +4278,7 @@ async function ocrAttempt(warpSource) {
     // v47 tags, SOFT ONLY: frame-colour mismatch adds a small
     // penalty in scoring; never a hard filter (detected-tag hard
     // filtering measured 14->9, soft penalty 14->16).
-    const frameColor = detectFrameColor(px, 945, 1320);
+    const frameColor = detectFrameColor(px, 630, 880);
     if (!pool.length) {
       // No-pool rescue: re-rank the global art top by soft tag
       // penalty only; no pin, no present, tap-to-pick unchanged.
