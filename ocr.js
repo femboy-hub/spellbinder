@@ -166,6 +166,8 @@
     // rarity prefix M0303, I->1/B->8/O->0 in set-shaped tokens,
     // MAREN->mar prefix, line-aware numbers (plain numbers only
     // from the first two lines; slash/rarity numbers any line).
+    // v52 rarity-pair: standalone C/U/R/M token + number on the
+    // same line, any line (modern "R 0305" collector line).
     // Permissive edit-1 set fuzzy was measured and REJECTED:
     // false hits exploded 19->34. lookupBottom additionally
     // drops set tokens that are not real sets in the pack.
@@ -175,7 +177,8 @@
     lines.forEach((line, li) => {
       const toks = line.replace(/[^A-Z0-9/\u2605*\u00b7.\- ]+/g, ' ')
         .split(/\s+/).filter(Boolean);
-      for (const t of toks) {
+      for (let ti = 0; ti < toks.length; ti++) {
+        const t = toks[ti];
         let m;
         if ((m = t.match(/^0*(\d{1,4})\/\d{1,4}$/))) nums.add(String(+m[1]));
         else if ((m = t.match(/^[A-Z]0*(\d{2,4})$/))) nums.add(String(+m[1]));
@@ -183,6 +186,17 @@
           const n = String(parseInt(t, 10));
           if (!/^(19|20)\d\d$/.test(n)) nums.add(n);
           if (/[A-Z]$/.test(t)) nums.add(t.replace(/^0+/, ''));
+        }
+        if (/^[CURM]$/.test(t) && ti + 1 < toks.length &&
+            /^0*\d{1,4}[A-Z]?$/.test(toks[ti + 1]) &&
+            /\d/.test(toks[ti + 1])) {
+          const n = String(parseInt(toks[ti + 1], 10));
+          if (!/^(19|20)\d\d$/.test(n)) {
+            nums.add(n);
+            if (/[A-Z]$/.test(toks[ti + 1])) {
+              nums.add(toks[ti + 1].replace(/^0+/, ''));
+            }
+          }
         }
         if (/^[A-Z][A-Z0-9]{2,4}$/.test(t)) sets.add(t.toLowerCase());
         if (/^[A-Z][IBO]\d$/.test(t) || /^[A-Z]\d[IBO]$/.test(t)) {
