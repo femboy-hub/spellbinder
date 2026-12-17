@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v52'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v53'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -3724,6 +3724,7 @@ const aiFinder = {
   partial: false, failed: false, canvas: null, ctx: null, timingEl: null, debugEl: null,
   flipBuf: null, // reused 180°-flip scratch for aiSampleResult (never retained)
   quadAt: 0, // when the quad was last confirmed by a model check (v42)
+  debugBase: '', // last art-side debug line, re-rendered when OCR lands (v53)
 };
 function loadCardfinderScript() {
   if (window.SpellbinderCardfinder) return Promise.resolve(true);
@@ -3756,6 +3757,7 @@ function aiFinderTiming(text) {
 function aiFinderReset() {
   aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = false;
   aiFinder.busy = false; aiFinder.lastCheck = 0; aiFinder.quadAt = 0;
+  aiFinder.debugBase = '';
   aiFinderTiming('');
   aiFinderDebug('');
   ocrReset();
@@ -3769,6 +3771,23 @@ function aiFinderDebug(text) {
   if (!el) return;
   el.hidden = !text;
   if (text && el.textContent !== text) el.textContent = text;
+}
+// v53 debug-readout fix (display only): the OCR block and cam
+// fields are appended at render time, and the line re-renders the
+// moment an OCR attempt finishes — previously a strong-present
+// froze the pre-OCR line, so a screenshot at presentation lost
+// the words evidence, and skip frames dropped OCR/cam entirely.
+function ocrDebugSuffix() {
+  if (ocrRescue.debugText) return ' · ' + ocrRescue.debugText;
+  if (ocrRescue.failed) return ' · OCR failed';
+  return '';
+}
+function renderAiDebug(base) {
+  if (base != null) aiFinder.debugBase = base;
+  const suffix = ocrDebugSuffix() +
+    (live.cameraDebug ? ' · cam ' + live.cameraDebug : '');
+  if (!aiFinder.debugBase && !suffix) return;
+  aiFinderDebug((aiFinder.debugBase || 'AI debug · ' + APP_VERSION) + suffix);
 }
 // Capture the visible frame (max 960px on the long side) as pixels.
 function aiCaptureFrame(video, maxSide) {
@@ -4182,7 +4201,8 @@ async function cycleScannerLens() {
 }
 
 async function ocrAttempt(warpSource) {
-  if (ocrRescue.busy || ocrRescue.failed || !live.pack) return;
+  if (ocrRescue.failed) { renderAiDebug(); return; }
+  if (ocrRescue.busy || !live.pack) return;
   const gen = ocrRescue.generation;
   ocrRescue.busy = true;
   ocrRescue.attempted = true;
@@ -4190,10 +4210,10 @@ async function ocrAttempt(warpSource) {
   ocrRescue.lastTry = ocrRescue.pendingSince;
   liveSetStatus('Reading card text…');
   try {
-    if (!await loadOcrScript()) { ocrRescue.failed = true; return; }
+    if (!await loadOcrScript()) { ocrRescue.failed = true; renderAiDebug(); return; }
     const ocr = window.SpellbinderOcr;
     if (!await ocr.ensureLoaded((m) => liveSetStatus(m))) {
-      ocrRescue.failed = true; return;
+      ocrRescue.failed = true; renderAiDebug(); return;
     }
     ocrRescue.prepared = true;
     if (!live.stream || !aiFinderOn() || gen !== ocrRescue.generation) return;
@@ -4206,7 +4226,7 @@ async function ocrAttempt(warpSource) {
     const ocrFrame = (warpSource.video && aiCaptureFrame(warpSource.video, 2560)) ||
       warpSource.frame;
     let px = cf.warpQuad(ocrFrame, warpSource.quad, 630, 880, 0);
-    if (!px) return;
+    if (!px) { ocrRescue.debugText = 'OCR failed (no warp)'; renderAiDebug(); return; }
     if (warpSource.flipped) {
       // Reuse the flip scratch across attempts instead of
       // allocating a fresh 630x880x4 buffer per flipped
@@ -4252,6 +4272,7 @@ async function ocrAttempt(warpSource) {
     // space-stripped prefix of (>= 6 chars) — a truncated title
     // no longer loses truth to a shorter wrong fuzzy match.
     let downDebug = '';
+    let baseDebug = '';
     let prefixDebug = '';
     const prefixIdx = [];
     for (const r of read.reads) {
@@ -4259,6 +4280,11 @@ async function ocrAttempt(warpSource) {
       const thr = (r.kind === 'paddle-name-down' && !read.rescue) ? 0.7 : 0.6;
       const m = ocr.fuzzyNameSpaceless(ocrRescue.index, r.text, 0.6);
       const gatedIn = !!(m && m.sim >= thr);
+      if (r.kind === 'paddle-name') {
+        baseDebug = ' base "' + r.text.replace(/\s+/g, ' ').slice(0, 30) + '"' +
+          (m ? ' -> ' + m.name + ' ' + m.sim.toFixed(2) : ' -> no match') +
+          (read.rescue ? ' (rescue)' : gatedIn ? ' (gated in)' : ' (gated out)');
+      }
       if (r.kind === 'paddle-name-down') {
         downDebug = ' down "' + r.text.replace(/\s+/g, ' ').slice(0, 30) + '"' +
           (m ? ' -> ' + m.name + ' ' + m.sim.toFixed(2) : ' -> no match') +
@@ -4277,7 +4303,7 @@ async function ocrAttempt(warpSource) {
     const nameMatch = nameMatches.slice().sort((a, b) => b.sim - a.sim)[0] || null;
     ocrRescue.debugText = 'OCR ' + read.reads.length + ' reads' +
       (read.earlyExit ? ' (agree, early exit)' : '') +
-      (read.rescue ? ' (rescue)' : '') + downDebug + prefixDebug +
+      (read.rescue ? ' (rescue)' : '') + baseDebug + downDebug + prefixDebug +
       (read.types && read.types.length
         ? ' type ' + read.types.join('+') : '') +
       ' bottom "' + read.bottomTexts.join(' / ').replace(/\s+/g, ' ').slice(0, 50) +
@@ -4285,6 +4311,7 @@ async function ocrAttempt(warpSource) {
       (nameMatch ? ' -> ' + nameMatch.name + ' ' + nameMatch.sim.toFixed(2) : '') +
       (bottomHits.length ? ' -> ' + bottomHits.slice(0, 6).map((i) => meta[i].set.toUpperCase() + ' #' + meta[i].cn).join(',') : '') +
       ' · ' + (read.ms / 1000).toFixed(1) + 's';
+    renderAiDebug(); // v53: show OCR evidence even if strong-present freezes sampling
     const poolSet = new Set(bottomHits);
     for (const m of nameMatches) for (const i of m.idx) poolSet.add(i);
     for (const i of prefixIdx) poolSet.add(i);
@@ -4362,7 +4389,14 @@ async function ocrAttempt(warpSource) {
         ' — tap your card.'
       : 'Read from card text: ' + pickMeta.name +
         ' — tap it if that\'s your card.');
-  } catch (e) { /* OCR failure must never break scanning */ }
+  } catch (e) {
+    /* OCR failure must never break scanning; v53: say so in the
+       debug line so absence means only "still reading". */
+    if (gen === ocrRescue.generation && !ocrRescue.debugText) {
+      ocrRescue.debugText = 'OCR failed';
+      renderAiDebug();
+    }
+  }
   finally {
     ocrRescue.busy = false;
     if (gen === ocrRescue.generation) ocrRescue.pendingSince = 0;
@@ -6267,7 +6301,7 @@ function sampleLiveFrame() {
     const aiRes = aiSampleResult(video);
     if (aiRes) {
       if (aiRes.skip) {
-        aiFinderDebug('AI debug · ' + APP_VERSION +
+        renderAiDebug('AI debug · ' + APP_VERSION +
           ' · frame skipped (quality ' +
           (aiRes.debug ? aiRes.debug.quality.toFixed(2) : '?') + ')');
       } else {
@@ -6455,14 +6489,12 @@ function handleLiveSample(res, aiMode) {
   paintFpCandidates('live');
   if (aiMode) {
     const dbg = res.debug || {};
-    aiFinderDebug('AI debug · ' + APP_VERSION + ' · top ' +
+    renderAiDebug('AI debug · ' + APP_VERSION + ' · top ' +
       (best ? bestMeta.name + ' d=' + bestD : 'none') +
       ' · ties ' + res.tieCount + ' · margin ' + margin +
       ' · quality ' + (dbg.quality != null ? dbg.quality.toFixed(2) : '?') +
       (dbg.flipped ? ' · flipped' : '') +
-      ' · hold ' + (live.hold ? live.hold.name : '—') +
-      (ocrRescue.debugText ? ' · ' + ocrRescue.debugText : '') +
-      (live.cameraDebug ? ' · cam ' + live.cameraDebug : ''));
+      ' · hold ' + (live.hold ? live.hold.name : '—'));
   }
   // Words first (v46, AI mode only): OCR fires on the first
   // stable sample of this presentation, whatever the fingerprint
