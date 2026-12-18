@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v53'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v54'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -3875,7 +3875,9 @@ function aiDetectTick(video) {
       paintTrackGuide();
       liveSetStatus(live.track.scanReady
         ? (ocrRescue.result ? 'AI locked on — hold steady…'
-           : 'Reading card text…')
+           : ocrRescue.emptyPool
+             ? 'Can\'t identify yet — move closer / reduce glare.'
+             : 'Reading card text…')
         : 'AI found it — hold steady…');
     } else if (res.status === 'partial') {
       aiFinder.quad = null; aiFinder.agree = 0; aiFinder.partial = true;
@@ -3919,6 +3921,7 @@ function aiSampleResult(video) {
   const bestByI = new Map();
   let tieCount = 1;
   let exactPx = null;
+  let exactHash = null; // v54 (7): exact-inset hash, captured at inset 0 below
   const hashes = []; // retained for words-narrowed art distance
   for (const inset of [-0.01, 0, 0.01]) {
     // 252x352: exam-identical naming to 504x704 at a third of the
@@ -3927,6 +3930,10 @@ function aiSampleResult(video) {
     if (!px) continue;
     if (inset === 0) exactPx = px;
     const h = window.Fingerprint.hashCardImage(px, 252, 352);
+    // v54 (7): capture the exact-inset hash beside exactPx — hashes[]
+    // pushes in inset order but a failed warp skips its push, so
+    // hashes[1] is not reliably the inset-0 hash.
+    if (inset === 0) exactHash = h;
     hashes.push(h);
     const res = fpSearch(h.hi, h.lo, 10);
     for (const t of res.top) {
@@ -3951,6 +3958,7 @@ function aiSampleResult(video) {
   let top = Array.from(bestByI, ([i, d]) => ({ i, d }))
     .sort((a, b) => a.d - b.d).slice(0, 10);
   let flipped = false;
+  let fh = null; // v54 (7): hoisted out of the flip-check block so the return can retain it
   // Flip-180 check (v43): the model can hand back an upside-down
   // outline; v40 tried both rotations, AI mode never did. Hash the
   // rotated exact warp and use it only when it beats upright by
@@ -3971,7 +3979,7 @@ function aiSampleResult(video) {
       fb[d4] = exactPx[s4]; fb[d4 + 1] = exactPx[s4 + 1];
       fb[d4 + 2] = exactPx[s4 + 2]; fb[d4 + 3] = 255;
     }
-    const fh = window.Fingerprint.hashCardImage(fb, 252, 352);
+    fh = window.Fingerprint.hashCardImage(fb, 252, 352);
     const fres = fpSearch(fh.hi, fh.lo, 10);
     if (fres.top.length && top.length && fres.top[0].d <= top[0].d - 4) {
       top = fres.top;
@@ -3981,7 +3989,7 @@ function aiSampleResult(video) {
   }
   const aggTies = top.filter((t) => t.d === top[0].d).length;
   return {
-    top, hashes,
+    top, hashes, flipHash: fh, exactHash,
     // v46 words-first: OCR re-warps this frame bigger (630x880)
     // on the first stable sample of each presentation.
     warpSource: { frame, quad: aiFinder.quad, flipped, video },
@@ -4021,6 +4029,8 @@ const ocrRescue = {
   scriptPromise: null, index: null, busy: false, failed: false,
   weakSince: 0, weakStreak: 0, lastTry: 0, result: null,
   debugText: '', lastHashes: null, lastTopNames: [],
+  emptyPool: false, // v54 (5): words read finished with an empty pool
+  lastFlipHash: null, lastExactHash: null, // v54 (7): retained for POOLGATE4
   generation: 0,        // bumped on every presentation reset; stale reads die
   flipBuf: null,        // reused 180°-flip scratch for ocrAttempt (never retained past an attempt)
   attempted: false,     // words already read for this presentation
@@ -4034,6 +4044,8 @@ function ocrReset() {
   ocrRescue.weakSince = 0; ocrRescue.weakStreak = 0;
   ocrRescue.result = null; ocrRescue.debugText = '';
   ocrRescue.lastHashes = null; ocrRescue.lastTopNames = [];
+  ocrRescue.emptyPool = false;
+  ocrRescue.lastFlipHash = null; ocrRescue.lastExactHash = null;
 }
 function loadOcrScript() {
   if (window.SpellbinderOcr) return Promise.resolve(true);
@@ -4322,6 +4334,11 @@ async function ocrAttempt(warpSource) {
     // filtering measured 14->9, soft penalty 14->16).
     const frameColor = detectFrameColor(px, 630, 880);
     if (!pool.length) {
+      // v54 (5): the words read finished and found nothing at all —
+      // guidance may fire at read completion instead of waiting out
+      // the 10 s weak timer (still suppressed if the no-pool
+      // re-rank below sets a result).
+      ocrRescue.emptyPool = true;
       // No-pool rescue: re-rank the global art top by soft tag
       // penalty only; no pin, no present, tap-to-pick unchanged.
       if ((frameColor != null || (read.types && read.types.length)) &&
@@ -4339,6 +4356,7 @@ async function ocrAttempt(warpSource) {
       }
       return;
     }
+    ocrRescue.emptyPool = false;
     // One map, not two: the old chain built an intermediate
     // { i, d } object (plus its array) for every pool entry, then
     // spread-copied each into the scored object and threw the
@@ -4346,12 +4364,42 @@ async function ocrAttempt(warpSource) {
     // (961 for Forest), so that was hundreds of dead objects per
     // OCR read. fpArtDistance and tagPenalty are both pure reads,
     // so interleaving them per entry changes nothing observable.
+    // v54 (7) POOLGATE4: if the flipped orientation is decisively
+    // better INSIDE this words pool (pool-best flipped distance at
+    // least 4 under pool-best upright distance — the same 4-point
+    // margin the shipped flip check uses globally), score the pool
+    // with the flipped hash. Upright presentations stay on shipped
+    // multi-inset scoring unless that margin appears; the gate
+    // comparison itself is exact-vs-exact, and the soft tag/type
+    // penalties apply unchanged on top of either distance.
+    let scoreHashes = hashes;
+    let poolFlipped = false;
+    if (hashes && ocrRescue.lastFlipHash && ocrRescue.lastExactHash) {
+      let upBest = 64, flipBest = 64;
+      for (const i of pool) {
+        const du = fpArtDistance(i, [ocrRescue.lastExactHash]);
+        if (du < upBest) upBest = du;
+        const df = fpArtDistance(i, [ocrRescue.lastFlipHash]);
+        if (df < flipBest) flipBest = df;
+      }
+      if (flipBest <= upBest - 4) {
+        scoreHashes = [ocrRescue.lastFlipHash];
+        poolFlipped = true;
+      }
+    }
     const scored = pool.map((i) => {
-      const d = fpArtDistance(i, hashes);
+      const d = fpArtDistance(i, scoreHashes);
       return { i, d, score: d + tagPenalty(i, frameColor) +
         typePenalty(i, read.types) };
     }).sort((a, b) => a.score - b.score || a.d - b.d);
     const pick = scored[0];
+    if (poolFlipped) {
+      // debugText was built and rendered BEFORE scoring (v53), so
+      // append the marker and re-render — a retest screenshot then
+      // shows whether the pool gate engaged.
+      ocrRescue.debugText += ' · poolflip';
+      renderAiDebug();
+    }
     const pickMeta = meta[pick.i];
     if (pickMeta.id === live.suppressId) return;
     const nameInTop5 = ocrRescue.lastTopNames.includes(pickMeta.name);
@@ -6506,6 +6554,10 @@ function handleLiveSample(res, aiMode) {
   let wordsPending = false;
   if (aiMode) {
     ocrRescue.lastHashes = res.hashes || ocrRescue.lastHashes;
+    // v54 (7): retain the flipped + exact-inset hashes for the
+    // POOLGATE4 pool gate (keep-last-good, like lastHashes).
+    if (res.flipHash) ocrRescue.lastFlipHash = res.flipHash;
+    if (res.exactHash) ocrRescue.lastExactHash = res.exactHash;
     ocrRescue.lastTopNames = top.slice(0, 5).map((t) => t.name);
     ocrRescue.lastTopIdx = top.slice(0, 5).map((t) => ({ i: t.i, d: t.d }));
     ocrRescue.lastGlobalD = best ? bestD : 99;
@@ -6523,8 +6575,10 @@ function handleLiveSample(res, aiMode) {
     }
     wordsPending = ocrRescue.busy && !!ocrRescue.pendingSince &&
       nowMs - ocrRescue.pendingSince < 5000;
-    escalate = weak && ocrRescue.weakSince &&
-      nowMs - ocrRescue.weakSince >= 10000 && !ocrRescue.result;
+    // v54 (5): an empty-pool read escalates at read completion;
+    // the shipped 10 s weak timer stays as the OCR-failed backstop.
+    escalate = (ocrRescue.emptyPool || (weak && ocrRescue.weakSince &&
+      nowMs - ocrRescue.weakSince >= 10000)) && !ocrRescue.result;
   }
   // Words genuinely first: while the first read of this
   // presentation is in flight (cap ~3 s in wordsPending), the
