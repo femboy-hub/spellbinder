@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v56'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v57'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -1745,6 +1745,29 @@ async function ensureLookupSets() {
   return lookupSetsCache;
 }
 
+/* The v56 attempt chain, shared by Look up and Quick File (v57): tries
+   the text as a plain name search first, then the number/set/year/
+   artist readings in order, and returns { cards, note } for the first
+   reading that matched — or null when no reading matched anything.
+   Throws on a real fetch/API failure (a 404 just moves to the next
+   reading). Rendering and filing stay with the callers. */
+async function lookupAttemptSearch(q) {
+  const sets = await ensureLookupSets();
+  const attempts = buildLookupAttempts(q, sets);
+  for (const attempt of attempts) {
+    const url = 'https://api.scryfall.com/cards/search?unique=prints&order=name&q=' +
+      encodeURIComponent(attempt.q);
+    const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
+    if (res.status === 404) continue; // this reading matched nothing — try the next
+    if (!res.ok) throw new Error('Scryfall returned ' + res.status);
+    const json = await res.json();
+    const all = json.data || [];
+    if (!all.length) continue;
+    return { cards: all, note: attempt.note };
+  }
+  return null;
+}
+
 async function runLookupQuery(q) {
   const box = $('#lookup-results');
   const status = $('#lookup-status');
@@ -1753,26 +1776,17 @@ async function runLookupQuery(q) {
   status.textContent = 'Searching…';
   box.innerHTML = '';
   try {
-    const sets = await ensureLookupSets();
-    const attempts = buildLookupAttempts(q, sets);
-    for (const attempt of attempts) {
-      const url = 'https://api.scryfall.com/cards/search?unique=prints&order=name&q=' +
-        encodeURIComponent(attempt.q);
-      const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
-      if (res.status === 404) continue; // this reading matched nothing — try the next
-      if (!res.ok) throw new Error('Scryfall returned ' + res.status);
-      const json = await res.json();
-      const all = json.data || [];
-      if (!all.length) continue;
-      await ensureLookupOwned();
-      const results = all.slice(0, 60);
-      status.textContent = (attempt.note ? attempt.note + ' — ' : '') +
-        results.length + ' printings — tap the one you have.';
-      results.forEach(card => box.appendChild(lookupHit(card)));
-      appendTruncationNote(box, all.length, 60);
+    const found = await lookupAttemptSearch(q);
+    if (!found) {
+      status.textContent = 'No cards matched that search.';
       return;
     }
-    status.textContent = 'No cards matched that search.';
+    await ensureLookupOwned();
+    const results = found.cards.slice(0, 60);
+    status.textContent = (found.note ? found.note + ' — ' : '') +
+      results.length + ' printings — tap the one you have.';
+    results.forEach(card => box.appendChild(lookupHit(card)));
+    appendTruncationNote(box, found.cards.length, 60);
   } catch (err) {
     status.textContent = 'Search failed: ' + friendlyError(err);
   }
@@ -1865,6 +1879,420 @@ async function showLookupPanel(card) {
     } catch (err) {
       showNotice('Could not add card: ' + friendlyError(err), 6000);
     }
+  });
+}
+
+/* ---------------- quick file: say the name + number, file it ----------------
+   (v57, Jakson's ask 2026-12-21) In the Look up tab's Add to collection
+   section. Speak (or type) a card name plus its bottom-left collector
+   number — "Dream Cache 88", "Dream Cache C18 88" — and the v56 lookup
+   chain (lookupAttemptSearch) resolves the exact printing. Exactly one
+   match shows a confirmation panel (the card, a finish picker, a File
+   button); several matches show as picks to choose from; no match says
+   so plainly. BATCH mode takes a whole spoken/typed list at once: it
+   is split into entries, each resolved the same way, and ALL results
+   are shown as a review list first — exactly-one entries marked ready,
+   ambiguous ones need a pick, unresolved ones are flagged and
+   excluded. One confirm tap files only the ready/chosen entries and
+   every row reports its own result.
+   Filing reuses fileCardIntoBinder into the member's Main Collection,
+   quantity 1, and happens ONLY from a confirmation tap (the single
+   panel's File button, or the batch review's File button) — a
+   misheard name or number can show the wrong card, but it can never
+   file it. Voice uses the browser's own speech recognition where it
+   exists; the mic buttons stay hidden where it doesn't, and typing
+   works everywhere. Spoken numbers arrive as words ("eighty eight"),
+   so a number-words reading is retried when the literal words match
+   nothing; typed text is always tried literally first, so an exact
+   name containing number words is never mangled in single mode. */
+
+/* QUICKFILE-BEGIN */
+function quickFileNormalizeQuery(raw) {
+  const ONES = { zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+    eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14,
+    fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19 };
+  const TENS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+  const wordOf = (t) => t.toLowerCase().replace(/[^a-z]/g, '');
+  const isNumWord = (w) => (w in ONES) || (w in TENS) || w === 'hundred' || w === 'thousand';
+  const tokens = String(raw || '').replace(/-/g, ' ').split(/\s+/).filter(Boolean);
+  const out = [];
+  let i = 0;
+  while (i < tokens.length) {
+    if (!isNumWord(wordOf(tokens[i]))) { out.push(tokens[i]); i++; continue; }
+    let total = 0, current = 0, j = i, consumed = false;
+    while (j < tokens.length) {
+      const w = wordOf(tokens[j]);
+      if (w in ONES) { current += ONES[w]; j++; consumed = true; }
+      else if (w in TENS) { current += TENS[w]; j++; consumed = true; }
+      else if (w === 'hundred') { current = (current || 1) * 100; j++; consumed = true; }
+      else if (w === 'thousand') { total += (current || 1) * 1000; current = 0; j++; consumed = true; }
+      else if (w === 'and' && consumed && j + 1 < tokens.length && isNumWord(wordOf(tokens[j + 1]))) { j++; }
+      else break;
+    }
+    if (consumed) {
+      let numStr = String(total + current);
+      // Keep a list separator glued to the last number word ("eight,")
+      // so batch splitting can still see the entry boundary.
+      const lastRaw = tokens[j - 1];
+      if (lastRaw && /[,;:]$/.test(lastRaw)) numStr += lastRaw.slice(-1);
+      out.push(numStr);
+      i = j;
+    }
+    else { out.push(tokens[i]); i++; }
+  }
+  return out.join(' ');
+}
+
+/* Split a batch list into entries. Lines and semicolons always split.
+   A comma splits ONLY when the text since the last split ends with a
+   number-ish token (a collector number, an NNN/total pair, or a
+   set-number dash token) — every spoken entry ends with its number, so
+   this keeps commas inside card names ("Jace, the Mind Sculptor 65")
+   intact. Entries that end without a number (an artist-only tail, a
+   name trailed off) merge into the next entry and simply resolve as
+   not-found in review: flagged and excluded, never misfiled. */
+function quickFileSplitBatch(text) {
+  const entries = [];
+  const endsWithNumber = (s) => /(\d+[a-z]?★?(\/\d+)?|[a-z0-9]+-\d+[a-z]?★?)$/i
+    .test(s.replace(/[\s.]+$/, ''));
+  String(text || '').split(/[\n;]+/).forEach((rawSegment) => {
+    // Number words are normalised per segment (never across the whole
+    // list — normalising flattens line breaks, which ARE separators).
+    const segment = quickFileNormalizeQuery(rawSegment);
+    let cur = '';
+    const parts = segment.split(',');
+    parts.forEach((part, idx) => {
+      cur = cur ? cur + ',' + part : part;
+      if (idx === parts.length - 1 || endsWithNumber(cur.trim())) {
+        const entry = cur.trim();
+        if (entry) entries.push(entry);
+        cur = '';
+      }
+    });
+  });
+  return entries;
+}
+
+/* Map a lookupAttemptSearch result to the Quick File verdict. */
+function quickFileVerdict(found) {
+  if (!found || !Array.isArray(found.cards) || !found.cards.length) return { kind: 'none' };
+  if (found.cards.length === 1) return { kind: 'one', card: found.cards[0] };
+  return { kind: 'many', cards: found.cards };
+}
+/* QUICKFILE-END */
+
+/* Resolve one spoken/typed phrase: literal text first (typed exact
+   names keep priority), then the number-words reading when the
+   literal words matched nothing. Returns { found, heard } where
+   heard is the text that actually resolved (shown back to him). */
+async function quickFileResolve(raw) {
+  let found = await lookupAttemptSearch(raw);
+  let heard = String(raw || '').trim();
+  if (!found) {
+    const normalized = quickFileNormalizeQuery(raw);
+    if (normalized && normalized !== heard) {
+      found = await lookupAttemptSearch(normalized);
+      if (found) heard = normalized;
+    }
+  }
+  return { found, heard };
+}
+
+/* The member's Main Collection (the is_main FLAG decides, never a
+   name match — the same rule as the Look up panel), fetched fresh so
+   Quick File never files into a stale binder list. */
+async function quickFileMainBinder() {
+  const { data: binders } = await sb.from('binders')
+    .select('id, name, is_main').eq('owner_id', state.user.id).order('created_at');
+  const list = binders || [];
+  return list.find(b => b.is_main) || list[0] || null;
+}
+
+function toggleQuickFilePanel() {
+  const box = $('#quickfile-box');
+  box.hidden = !box.hidden;
+}
+
+/* ---- single card ---- */
+
+async function runQuickFile() {
+  const input = $('#quickfile-input');
+  const status = $('#quickfile-status');
+  const picks = $('#quickfile-picks');
+  const confirm = $('#quickfile-confirm');
+  const raw = input.value.trim();
+  picks.innerHTML = '';
+  confirm.hidden = true;
+  if (!raw) { status.textContent = 'Say or type a card name and its number first.'; return; }
+  status.textContent = 'Finding that printing…';
+  try {
+    const { found, heard } = await quickFileResolve(raw);
+    const verdict = quickFileVerdict(found);
+    if (verdict.kind === 'none') {
+      status.textContent = 'No card matched “' + heard + '”. Check the name and the number and try again — nothing was filed.';
+      return;
+    }
+    await ensureLookupOwned();
+    const notePrefix = found.note ? found.note + ' — ' : '';
+    if (verdict.kind === 'one') {
+      status.textContent = notePrefix + 'Found it — check it\u2019s the right one, pick the finish, then File it.';
+      showQuickFileConfirm(verdict.card);
+      return;
+    }
+    status.textContent = notePrefix + verdict.cards.length +
+      ' printings match — tap the one you have. Nothing is filed until you tap File on the next screen.';
+    verdict.cards.slice(0, 60).forEach(card => picks.appendChild(quickFilePick(card)));
+    appendTruncationNote(picks, verdict.cards.length, 60);
+  } catch (err) {
+    status.textContent = 'Quick file failed: ' + friendlyError(err);
+  }
+}
+
+function quickFilePick(card) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'search-hit';
+  const img = scryImage(card);
+  const owned = lookupOwnedText(card);
+  btn.innerHTML =
+    (img ? '<img src="' + esc(img) + '" alt="">' : '') +
+    '<span><span class="hit-name">' + esc(card.printed_name && card.lang !== 'en' ? card.printed_name : card.name) + '</span><br>' +
+    '<span class="hit-sub">' + esc(card.set_name || '') + ' · #' + esc(card.collector_number || '') +
+    ' · ' + esc(card.rarity || '') + (card.lang && card.lang !== 'en' ? ' · ' + esc(card.lang.toUpperCase()) : '') + '</span>' +
+    (owned ? '<br><span class="hit-owned">' + esc(owned) + '</span>' : '') + '</span>';
+  btn.addEventListener('click', () => showQuickFileConfirm(card));
+  return btn;
+}
+
+async function showQuickFileConfirm(card) {
+  const panel = $('#quickfile-confirm');
+  const img = scryImage(card);
+  const main = await quickFileMainBinder();
+  panel.innerHTML =
+    '<div class="pick-row">' +
+      (img ? '<img src="' + esc(img) + '" alt="" style="width:90px;border-radius:8px;">' : '') +
+      '<strong>' + esc(card.name) + '</strong>' +
+      '<span class="muted">' + esc(card.set_name || '') + ' #' + esc(card.collector_number || '') +
+        ' · ' + esc(card.rarity || '') + (card.lang && card.lang !== 'en' ? ' · ' + esc(card.lang.toUpperCase()) : '') + '</span>' +
+      '<span class="muted" data-qf-owned>Checking your binders…</span>' +
+      '<label>Finish ' +
+        '<select id="quickfile-finish">' + finishOptionsHtml(card) + '</select></label>' +
+      '<span class="muted">Files 1 copy into: <strong>' + esc(main ? main.name : '—') + '</strong></span>' +
+      '<button type="button" class="btn btn-accent" id="quickfile-file">File it</button>' +
+      '<button type="button" class="btn btn-ghost" id="quickfile-cancel">Cancel</button>' +
+    '</div>';
+  panel.hidden = false;
+  panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  const ownedEl = panel.querySelector('[data-qf-owned]');
+  ownedEl.textContent = await lookupOwnedLine(card);
+  $('#quickfile-cancel').addEventListener('click', () => { panel.hidden = true; });
+  $('#quickfile-file').addEventListener('click', async () => {
+    if (!main) { showNotice('No Main Collection found to file into.', 5000); return; }
+    const finish = $('#quickfile-finish').value;
+    const isFoil = finish !== 'nonfoil'; // etched files as foil (single flag)
+    const btn = $('#quickfile-file');
+    btn.disabled = true;
+    try {
+      await fileCardIntoBinder(card, main, isFoil, finish);
+      showNotice('Filed ' + card.name + ' (' + (FINISH_LABELS[finish] || finish).toLowerCase() + ') into ' + main.name);
+      ownedEl.textContent = await lookupOwnedLine(card);
+      btn.textContent = 'Filed ✓';
+      $('#quickfile-input').value = '';
+    } catch (err) {
+      btn.disabled = false;
+      showNotice('Could not file card: ' + friendlyError(err), 6000);
+    }
+  });
+}
+
+/* ---- batch list ---- */
+
+const QUICKFILE_BATCH_MAX = 30;
+let quickFileBatch = []; // { raw, kind: 'ready'|'pick'|'none', card, candidates, include, result }
+
+async function runQuickFileBatch() {
+  const status = $('#quickfile-batch-status');
+  const fileBtn = $('#quickfile-batch-file');
+  const text = $('#quickfile-batch-input').value;
+  // Batch is voice-first: quickFileSplitBatch normalises number words
+  // per segment so the comma rule can see the digits entries end with.
+  const entries = quickFileSplitBatch(text);
+  quickFileBatch = [];
+  renderQuickFileBatch();
+  fileBtn.hidden = true;
+  if (!entries.length) {
+    status.textContent = 'Nothing to review yet — say or type a list first, one card and its number at a time.';
+    return;
+  }
+  const shown = entries.slice(0, QUICKFILE_BATCH_MAX);
+  const extra = entries.length - shown.length;
+  status.textContent = 'Resolving ' + shown.length + ' entries…';
+  for (let i = 0; i < shown.length; i++) {
+    const raw = shown[i];
+    let verdict = { kind: 'none' };
+    try {
+      const { found } = await quickFileResolve(raw);
+      verdict = quickFileVerdict(found);
+    } catch (err) { /* a failed read is a not-found row, never a stop */ }
+    if (verdict.kind === 'one') {
+      quickFileBatch.push({ raw, kind: 'ready', card: verdict.card, candidates: null, include: true, result: '' });
+    } else if (verdict.kind === 'many') {
+      quickFileBatch.push({ raw, kind: 'pick', card: null, candidates: verdict.cards.slice(0, 60), include: false, result: '' });
+    } else {
+      quickFileBatch.push({ raw, kind: 'none', card: null, candidates: null, include: false, result: '' });
+    }
+    status.textContent = 'Resolving ' + (i + 1) + ' of ' + shown.length + '…';
+    renderQuickFileBatch();
+    if (i + 1 < shown.length) await new Promise(r => setTimeout(r, 120));
+  }
+  await ensureLookupOwned();
+  renderQuickFileBatch();
+  const ready = quickFileBatch.filter(e => e.kind === 'ready').length;
+  const picks = quickFileBatch.filter(e => e.kind === 'pick').length;
+  const none = quickFileBatch.filter(e => e.kind === 'none').length;
+  status.textContent = 'Review: ' + ready + ' ready' +
+    (picks ? ', ' + picks + ' need' + (picks === 1 ? 's' : '') + ' a pick' : '') +
+    (none ? ', ' + none + ' not found (skipped)' : '') +
+    (extra > 0 ? '. Only the first ' + QUICKFILE_BATCH_MAX + ' entries were read — ' + extra + ' more were left out.' : '') +
+    ' Nothing is filed until you tap the File button.';
+}
+
+function renderQuickFileBatch() {
+  const list = $('#quickfile-batch-list');
+  const fileBtn = $('#quickfile-batch-file');
+  list.innerHTML = '';
+  quickFileBatch.forEach((entry, i) => list.appendChild(quickFileBatchRow(entry, i)));
+  const pending = quickFileBatch.filter(e => e.include && e.card && !e.result).length;
+  if (pending > 0) {
+    fileBtn.textContent = 'File ' + pending + ' card' + (pending === 1 ? '' : 's') + ' into Main Collection';
+    fileBtn.hidden = false;
+    fileBtn.disabled = false;
+  } else {
+    fileBtn.hidden = quickFileBatch.length === 0;
+    if (quickFileBatch.length) fileBtn.textContent = 'Nothing ready to file';
+    fileBtn.disabled = true;
+  }
+}
+
+function quickFileBatchRow(entry, i) {
+  const row = document.createElement('div');
+  row.className = 'pick-row';
+  const head = entry.kind === 'none' ? '✗ Not found'
+    : entry.card ? '✓ Ready'
+    : '⚠ Pick the printing';
+  let html = '<strong>' + esc(head) + '</strong>' +
+    '<span class="muted">“' + esc(entry.raw) + '”</span>';
+  if (entry.kind === 'none') {
+    html += '<span class="muted">No printing matched — this one is skipped.</span>';
+  } else if (entry.kind === 'pick' && !entry.card) {
+    html += '<label>Printing ' +
+      '<select data-qf-batch-pick="' + i + '">' +
+      '<option value="">Choose…</option>' +
+      entry.candidates.map((c, ci) =>
+        '<option value="' + ci + '">' + esc(c.name + ' — ' + (c.set_name || '') + ' #' +
+          (c.collector_number || '') + ' · ' + (c.rarity || '')) + '</option>').join('') +
+      '</select></label>';
+  } else if (entry.card) {
+    const img = scryImage(entry.card);
+    const owned = lookupOwnedText(entry.card);
+    html += (img ? '<img src="' + esc(img) + '" alt="" style="width:46px;border-radius:6px;">' : '') +
+      '<span><span class="hit-name">' + esc(entry.card.name) + '</span><br>' +
+      '<span class="hit-sub">' + esc(entry.card.set_name || '') + ' · #' + esc(entry.card.collector_number || '') +
+      ' · ' + esc(entry.card.rarity || '') + '</span>' +
+      (owned ? '<br><span class="hit-owned">' + esc(owned) + '</span>' : '') + '</span>' +
+      '<label>Finish ' +
+        '<select data-qf-batch-finish="' + i + '">' + finishOptionsHtml(entry.card) + '</select></label>' +
+      (entry.result ? '<span class="muted">' + esc(entry.result) + '</span>'
+        : '<button type="button" class="btn btn-ghost" data-qf-batch-skip="' + i + '">' +
+          (entry.include ? 'Skip this one' : 'Skipped — undo') + '</button>');
+  }
+  row.innerHTML = html;
+  const pickSel = row.querySelector('[data-qf-batch-pick]');
+  if (pickSel) pickSel.addEventListener('change', () => {
+    const chosen = entry.candidates[Number(pickSel.value)];
+    if (chosen) { entry.card = chosen; entry.include = true; }
+    renderQuickFileBatch();
+  });
+  const skipBtn = row.querySelector('[data-qf-batch-skip]');
+  if (skipBtn) skipBtn.addEventListener('click', () => {
+    entry.include = !entry.include;
+    renderQuickFileBatch();
+  });
+  return row;
+}
+
+async function fileQuickFileBatch() {
+  const status = $('#quickfile-batch-status');
+  const fileBtn = $('#quickfile-batch-file');
+  const main = await quickFileMainBinder();
+  if (!main) { showNotice('No Main Collection found to file into.', 5000); return; }
+  fileBtn.disabled = true;
+  const todo = quickFileBatch.filter(e => e.include && e.card && !e.result);
+  let filed = 0, failed = 0;
+  for (let n = 0; n < todo.length; n++) {
+    const entry = todo[n];
+    const finishSel = document.querySelector('[data-qf-batch-finish="' + quickFileBatch.indexOf(entry) + '"]');
+    const finish = finishSel ? finishSel.value : 'nonfoil';
+    const isFoil = finish !== 'nonfoil'; // etched files as foil (single flag)
+    status.textContent = 'Filing ' + (n + 1) + ' of ' + todo.length + '…';
+    try {
+      await fileCardIntoBinder(entry.card, main, isFoil, finish);
+      entry.result = 'Filed ✓ (' + (FINISH_LABELS[finish] || finish).toLowerCase() + ')';
+      filed++;
+    } catch (err) {
+      entry.result = 'Failed: ' + friendlyError(err);
+      failed++;
+    }
+    renderQuickFileBatch();
+  }
+  status.textContent = 'Batch done: ' + filed + ' filed' +
+    (failed ? ', ' + failed + ' failed (see the rows)' : '') +
+    '. Anything not filed stays out — fix the list and review again to retry.';
+  showNotice('Quick file batch: ' + filed + ' filed' + (failed ? ', ' + failed + ' failed' : '') + ' into ' + main.name);
+}
+
+/* ---- voice ----
+   The browser's own speech recognition, only where it exists (Chrome
+   and Android Chrome yes; some browsers no — the mic buttons then stay
+   hidden and typing carries the feature). A heard phrase fills the
+   input and resolves immediately, but filing still needs the confirm
+   tap. The batch mic APPENDS each heard chunk on its own line so the
+   entries stay separate. */
+function quickFileMakeMic(btnId, onText) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById(btnId);
+  if (!SR || !btn) return;
+  btn.hidden = false;
+  const label = btn.textContent;
+  let rec = null;
+  btn.addEventListener('click', () => {
+    if (rec) { try { rec.stop(); } catch (e) {} return; }
+    rec = new SR();
+    rec.lang = 'en-US';
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    btn.textContent = '🎤 Listening… tap to stop';
+    rec.addEventListener('result', (ev) => {
+      const transcript = ev.results && ev.results[0] && ev.results[0][0]
+        ? ev.results[0][0].transcript.trim() : '';
+      if (transcript) onText(transcript);
+    });
+    rec.addEventListener('error', () => {
+      $('#quickfile-status').textContent = 'Didn\u2019t catch that — try again, or type it.';
+    });
+    rec.addEventListener('end', () => { rec = null; btn.textContent = label; });
+    try { rec.start(); } catch (e) { rec = null; btn.textContent = label; }
+  });
+}
+
+function initQuickFileVoice() {
+  quickFileMakeMic('quickfile-mic', (transcript) => {
+    $('#quickfile-input').value = transcript;
+    runQuickFile();
+  });
+  quickFileMakeMic('quickfile-batch-mic', (transcript) => {
+    const area = $('#quickfile-batch-input');
+    area.value = (area.value.replace(/\s+$/, '') + (area.value.trim() ? '\n' : '') + transcript).trim();
   });
 }
 
@@ -8823,6 +9251,11 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('visibilitychange', () => { if (document.hidden) stopLive(); });
   $('#lookup-form').addEventListener('submit', searchLookup);
   $('#lookup-input').addEventListener('input', onLookupType);
+  $('#quickfile-toggle').addEventListener('click', toggleQuickFilePanel);
+  $('#quickfile-form').addEventListener('submit', (e) => { e.preventDefault(); runQuickFile(); });
+  $('#quickfile-batch-review').addEventListener('click', runQuickFileBatch);
+  $('#quickfile-batch-file').addEventListener('click', fileQuickFileBatch);
+  initQuickFileVoice();
   $('#precon-toggle').addEventListener('click', togglePreconPanel);
   $('#precon-form').addEventListener('submit', (e) => { e.preventDefault(); renderPreconResults(); });
   $('#precon-input').addEventListener('input', renderPreconResults);

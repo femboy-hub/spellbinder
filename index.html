@@ -303,6 +303,41 @@
       <p class="muted small">Everything in this section files into your Main Collection: add a whole
         prebuilt deck at once, scan one card with the camera, or add one from a photo.</p>
 
+      <!-- Quick file (Package v57): say or type a card name + its
+           bottom-left number; the Look up term chain resolves the exact
+           printing, and a confirmation tap files it into Main
+           Collection. Batch mode reviews a whole list first. Nothing
+           files without the confirmation tap. -->
+      <div class="live-box">
+        <div class="row wrap gap">
+          <button type="button" class="btn btn-accent" id="quickfile-toggle">🗣️ Quick file — name + number</button>
+          <span class="muted small">Say “Dream Cache C18 88” (or type it) and file that exact printing — one card, or a whole list at once.</span>
+        </div>
+        <div id="quickfile-box" hidden>
+          <form id="quickfile-form" class="search-row" style="margin-top:8px;">
+            <input id="quickfile-input" type="search" placeholder="Card name + number — e.g. Dream Cache C18 88" autocomplete="off">
+            <button class="btn btn-ghost" type="button" id="quickfile-mic" hidden>🎤 Say it</button>
+            <button class="btn btn-accent" type="submit">Find</button>
+          </form>
+          <p id="quickfile-status" class="muted"></p>
+          <div id="quickfile-picks" class="search-results"></div>
+          <div id="quickfile-confirm" class="pick-panel" hidden></div>
+          <div style="margin-top:16px;">
+            <p class="muted small"><strong>Batch:</strong> a whole list at once — one card per line, or a spoken
+              list where each card ends with its number. You review every match before anything is filed;
+              ones that match several printings ask you to pick, and ones that match nothing are skipped.</p>
+            <textarea id="quickfile-batch-input" rows="4" style="width:100%;" placeholder="Dream Cache C18 88&#10;Plains 334&#10;Jace, the Mind Sculptor 65"></textarea>
+            <div class="row wrap gap" style="margin-top:8px;">
+              <button class="btn btn-ghost" type="button" id="quickfile-batch-mic" hidden>🎤 Say the list</button>
+              <button class="btn btn-accent" type="button" id="quickfile-batch-review">Review list</button>
+            </div>
+            <p id="quickfile-batch-status" class="muted small"></p>
+            <div id="quickfile-batch-list"></div>
+            <button class="btn btn-accent" type="button" id="quickfile-batch-file" hidden>File ready cards</button>
+          </div>
+        </div>
+      </div>
+
       <!-- Precon deck intake (Package v27): search the bundled MTGJSON
            preconstructed-deck catalog, preview the exact printings, and
            file the whole deck into Main Collection in one go. Nothing
@@ -334,7 +369,7 @@
           <p id="live-status" class="muted small"></p>
           <p id="live-ai-timing" class="muted small" hidden></p>
           <p id="live-ai-debug" class="muted small" hidden></p>
-          <p class="muted small">Spellbinder <span id="app-version-scanner">v56</span></p>
+          <p class="muted small">Spellbinder <span id="app-version-scanner">v57</span></p>
           <div id="live-stage" class="live-stage" hidden>
             <video id="live-video" playsinline muted></video>
             <div id="live-guide" class="live-guide"></div>
@@ -492,7 +527,7 @@
 
         <button class="btn btn-accent" type="submit">Save profile</button>
         <p id="profile-status" class="muted"></p>
-        <p class="muted small">Spellbinder <span id="app-version-profile">v56</span></p>
+        <p class="muted small">Spellbinder <span id="app-version-profile">v57</span></p>
         <p id="profile-error" class="error" hidden></p>
       </form>
     </section>
