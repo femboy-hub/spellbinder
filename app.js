@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v54'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v55'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -3708,7 +3708,9 @@ const live = {
 };
 
 /* ----- AI card finder (trial, v41) -----
-   Opt-in, DEFAULT OFF (Profile switch, stored per device). When on,
+   DEFAULT ON since v55 (Jakson 2026-12-21: "That should be on by
+   default"; candidate (10), adopted 2026-12-21). Profile switch,
+   stored per device; an explicit saved OFF ('0') is preserved. When on,
    cardfinder.js + the model lazy-load (never for the default scanner),
    the AI proposes the card outline on picked frames (max 2 model runs
    per check, ~1 check/sec), the quad is straightened into the same
@@ -3717,7 +3719,10 @@ const live = {
    No sane outline or any AI error = the v40 detector runs as usual. */
 const AI_FINDER_KEY = 'spellbinder-ai-cardfinder';
 function aiFinderOn() {
-  try { return localStorage.getItem(AI_FINDER_KEY) === '1'; } catch (e) { return false; }
+  // v55 (candidate 10, adopted 2026-12-21): default ON — only an
+  // explicit saved '0' (Profile switch turned off) disables it.
+  // Storage errors fall back to the normal scanner, as before.
+  try { return localStorage.getItem(AI_FINDER_KEY) !== '0'; } catch (e) { return false; }
 }
 const aiFinder = {
   scriptPromise: null, busy: false, lastCheck: 0, quad: null, agree: 0,
@@ -4212,6 +4217,212 @@ async function cycleScannerLens() {
   }
 }
 
+/* ----- v55 difference-hunt tiebreaker (candidate 8, adopted
+   2026-12-21) -----
+   When the words-first pool's best pick is in a near-tie with
+   another printing of the SAME name and SAME base collector
+   number (e.g. Dream Cache C18 #88 vs PLST #C18-88), compare the
+   photo against ONLY those candidates' reference images: a
+   reference-vs-reference diff map auto-locates where they
+   actually differ, then the photo's differing region is
+   template-matched against each candidate's same region
+   (normalised MAD, shift search). Closer match wins at margin
+   >= 0.10; below that the hunt is UNSETTLED — both stay as
+   picks, nothing pins or presents (standing look-alike rule).
+   Tie-only, so it fits the 5s/8s budget (offline: 0.015s
+   scoring for a pair; plus 2-4 small reference downloads).
+   Offline gates (2026-12-20): real Dream Cache photo picked
+   C18/truth at margin 0.248, synthetic controls both directions,
+   non-differing control unsettled. */
+/* DH-PURE-START */
+function dhBaseCn(cn) {
+  const t = String(cn || '').toUpperCase();
+  const tail = t.includes('-') ? t.slice(t.lastIndexOf('-') + 1) : t;
+  const m = tail.match(/(\d+)([A-Z★]*)$/);
+  return m ? m[1] + m[2] : tail;
+}
+function dhGrayFromPx(px, w, h) {
+  const g = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const o = i * 4;
+    g[i] = 0.299 * px[o] + 0.587 * px[o + 1] + 0.114 * px[o + 2];
+  }
+  return g;
+}
+function dhDiffRegion(grays, w, h) {
+  // Grid diff map between the candidate references (14x20, as
+  // the offline runs): find the cell whose contents differ most
+  // across references, then grow a region from it over
+  // 8-neighbour cells differing at >= 35% of the top cell (lower
+  // thresholds chain through ordinary art/JPEG noise and dilute
+  // the signal — measured offline 2026-12-21). Returns the
+  // bounding pixel box {x0,y0,x1,y1}, or null when the differing
+  // area is diffuse (> 25% of the card: not a local stamp /
+  // symbol / frame difference this step can settle).
+  const cols = 14, rows = 20;
+  const cw = Math.floor(w / cols), ch = Math.floor(h / rows);
+  const grid = [];
+  let top = { v: -1, cx: 0, cy: 0 };
+  for (let cy = 0; cy < rows; cy++) {
+    grid[cy] = [];
+    for (let cx = 0; cx < cols; cx++) {
+      let sum = 0, n = 0;
+      for (let a = 0; a < grays.length; a++) {
+        for (let b = a + 1; b < grays.length; b++) {
+          let d = 0, m = 0;
+          for (let y = cy * ch; y < (cy + 1) * ch; y += 2) {
+            for (let x = cx * cw; x < (cx + 1) * cw; x += 2) {
+              d += Math.abs(grays[a][y * w + x] - grays[b][y * w + x]); m++;
+            }
+          }
+          sum += m ? d / m : 0; n++;
+        }
+      }
+      const v = n ? sum / n : 0;
+      grid[cy][cx] = v;
+      if (v > top.v) top = { v, cx, cy };
+    }
+  }
+  const seen = new Set([top.cx + ',' + top.cy]);
+  const queue = [[top.cx, top.cy]];
+  while (queue.length) {
+    const [cx, cy] = queue.pop();
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = cx + dx, ny = cy + dy;
+        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+        const k = nx + ',' + ny;
+        if (seen.has(k)) continue;
+        if (grid[ny][nx] >= 0.35 * top.v) { seen.add(k); queue.push([nx, ny]); }
+      }
+    }
+  }
+  let x0 = w, y0 = h, x1 = 0, y1 = 0;
+  for (const k of seen) {
+    const [cx, cy] = k.split(',').map(Number);
+    x0 = Math.min(x0, cx * cw); x1 = Math.max(x1, (cx + 1) * cw);
+    y0 = Math.min(y0, cy * ch); y1 = Math.max(y1, (cy + 1) * ch);
+  }
+  if ((x1 - x0) * (y1 - y0) > 0.25 * w * h) return null;
+  return { x0, y0, x1: Math.min(w, x1), y1: Math.min(h, y1), cellDiff: top.v };
+}
+function dhRegionArr(gray, w, x0, y0, x1, y1) {
+  const rw = x1 - x0, rh = y1 - y0;
+  const out = new Float32Array(rw * rh);
+  for (let y = 0; y < rh; y++) {
+    for (let x = 0; x < rw; x++) out[y * rw + x] = gray[(y0 + y) * w + (x0 + x)];
+  }
+  return { a: out, w: rw, h: rh };
+}
+function dhNorm(a) {
+  let mean = 0;
+  for (const v of a) mean += v;
+  mean /= a.length;
+  let sq = 0;
+  for (const v of a) sq += (v - mean) * (v - mean);
+  const sd = Math.sqrt(sq / a.length) + 1e-9;
+  const out = new Float32Array(a.length);
+  for (let i = 0; i < a.length; i++) out[i] = (a[i] - mean) / sd;
+  return out;
+}
+function dhTemplateScore(photo, ref, w, h, region) {
+  // Faithful port of the offline matcher (2026-12-20, margin
+  // 0.248 on the real Dream Cache photo): grayscale region,
+  // per-region mean/std normalisation, mean abs difference,
+  // minimised over dx,dy in [-6..6 step 2] with the shifted
+  // reference compared on a 6px-cropped interior (wraparound
+  // edges excluded). Lower = closer. Null when the region is
+  // too small to crop.
+  const P = dhRegionArr(photo, w, region.x0, region.y0, region.x1, region.y1);
+  const Pn = dhNorm(P.a);
+  const R = dhRegionArr(ref, w, region.x0, region.y0, region.x1, region.y1);
+  const cw = R.w - 12, chh = R.h - 12;
+  if (cw <= 4 || chh <= 4) return null;
+  let best = Infinity;
+  for (let dy = -6; dy <= 6; dy += 2) {
+    for (let dx = -6; dx <= 6; dx += 2) {
+      const crop = new Float32Array(cw * chh);
+      for (let y = 0; y < chh; y++) {
+        for (let x = 0; x < cw; x++) {
+          const sx = ((x + 6 + dx) % R.w + R.w) % R.w;
+          const sy = ((y + 6 + dy) % R.h + R.h) % R.h;
+          crop[y * cw + x] = R.a[sy * R.w + sx];
+        }
+      }
+      const cn = dhNorm(crop);
+      let sum = 0, n = 0;
+      for (let y = 0; y < chh; y++) {
+        for (let x = 0; x < cw; x++) {
+          sum += Math.abs(Pn[(y + 6) * P.w + (x + 6)] - cn[y * cw + x]); n++;
+        }
+      }
+      const d = sum / n;
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+function dhDecide(scores) {
+  const order = scores.map((v, k) => ({ v, k })).sort((a, b) => a.v - b.v);
+  const best = order[0], second = order[1];
+  const margin = second && second.v > 0 ? (second.v - best.v) / second.v : 0;
+  return { winner: margin >= 0.10 ? best.k : -1, margin };
+}
+/* DH-PURE-END */
+const dhRefCache = {};
+async function dhLoadRefGray(id) {
+  if (dhRefCache[id]) return dhRefCache[id];
+  const p = (async () => {
+    const r = await fetch(fpImageUri(id));
+    if (!r.ok) throw new Error('ref ' + r.status);
+    const bmp = await createImageBitmap(await r.blob());
+    const cv = document.createElement('canvas');
+    cv.width = 630; cv.height = 880;
+    const cx = cv.getContext('2d', { willReadFrequently: true });
+    cx.drawImage(bmp, 0, 0, 630, 880);
+    const d = cx.getImageData(0, 0, 630, 880).data;
+    return dhGrayFromPx(d, 630, 880);
+  })();
+  dhRefCache[id] = p;
+  p.catch(() => { delete dhRefCache[id]; });
+  return p;
+}
+async function diffHuntTiebreak(px, scored) {
+  // Returns null when no tie group applies (clear pick, or the
+  // hunt could not run) — the caller then proceeds exactly as
+  // v54. On a settled hunt the winner is moved to scored[0].
+  try {
+    const meta = live.pack.meta;
+    const top = scored[0];
+    if (!top) return null;
+    const base = dhBaseCn(meta[top.i].cn);
+    const group = scored.filter((e) => meta[e.i].name === meta[top.i].name &&
+      dhBaseCn(meta[e.i].cn) === base);
+    if (group.length < 2 || group.length > 4) return null;
+    if (group[1].score - top.score > 4) return null; // not a near-tie
+    const photoGray = dhGrayFromPx(px, 630, 880);
+    const grays = [];
+    for (const e of group) grays.push(await dhLoadRefGray(meta[e.i].id));
+    const region = dhDiffRegion(grays, 630, 880);
+    if (!region) return null; // diffuse difference — not this step's case
+    const scores = group.map((e, k) => dhTemplateScore(photoGray, grays[k], 630, 880, region));
+    if (scores.some((v) => v == null)) return null;
+    const dec = dhDecide(scores);
+    const label = group.map((e, k) => meta[e.i].set.toUpperCase() + ' #' +
+      meta[e.i].cn + ' ' + scores[k].toFixed(2)).join(' vs ');
+    if (dec.winner < 0) {
+      return { unsettled: true, debug: ' · diffhunt unsettled (' + label +
+        ', margin ' + dec.margin.toFixed(2) + ') — both picks shown' };
+    }
+    const winEntry = group[dec.winner];
+    const at = scored.indexOf(winEntry);
+    if (at > 0) { scored.splice(at, 1); scored.unshift(winEntry); }
+    return { unsettled: false, debug: ' · diffhunt ' + label + ' -> ' +
+      meta[winEntry.i].set.toUpperCase() + ' #' + meta[winEntry.i].cn +
+      ' (margin ' + dec.margin.toFixed(2) + ')' };
+  } catch (e) { return null; }
+}
+
 async function ocrAttempt(warpSource) {
   if (ocrRescue.failed) { renderAiDebug(); return; }
   if (ocrRescue.busy || !live.pack) return;
@@ -4327,7 +4538,38 @@ async function ocrAttempt(warpSource) {
     const poolSet = new Set(bottomHits);
     for (const m of nameMatches) for (const i of m.idx) poolSet.add(i);
     for (const i of prefixIdx) poolSet.add(i);
-    const pool = Array.from(poolSet);
+    // v55 name\u2229set-token pool narrowing (candidate 9, adopted
+    // 2026-12-21): when the bottom hits and the name flatly
+    // disagree (no bottom hit IS the named card) but a real set
+    // code was read on the bottom line, the shipped lookup threw
+    // the set code away unless set+number arrived together — a
+    // misread number (Swamp "299" read as "209") then left the
+    // art hash a 933-printing name pool. Narrow the pick pool to
+    // the named card's printings IN the read set(s) and let art
+    // pick inside it. Empty intersection = change nothing.
+    // Offline gates (2026-12-20): Swamp pool 933->6, pick becomes
+    // truth C18 #299 (d=14 vs next 26); exam 37/46, 0 regressions.
+    let pool = Array.from(poolSet);
+    {
+      const bottomSets = new Set();
+      for (const t of read.bottomTexts) {
+        for (const sc of ocr.parseBottom(t).sets) {
+          if (ocrRescue.index.realSets.has(sc)) bottomSets.add(sc);
+        }
+      }
+      const namePool = new Set();
+      for (const m of nameMatches) for (const i of m.idx) namePool.add(i);
+      const overlap = bottomHits.some((i) => namePool.has(i));
+      if (namePool.size && bottomSets.size && !overlap) {
+        const inter = [...namePool].filter((i) => bottomSets.has(meta[i].set));
+        if (inter.length) {
+          ocrRescue.debugText += ' \u00b7 pool narrowed by set ' +
+            [...bottomSets].join('+') + ': ' + pool.length + '\u2192' + inter.length;
+          renderAiDebug();
+          pool = inter;
+        }
+      }
+    }
     const hashes = ocrRescue.lastHashes;
     // v47 tags, SOFT ONLY: frame-colour mismatch adds a small
     // penalty in scoring; never a hard filter (detected-tag hard
@@ -4392,6 +4634,18 @@ async function ocrAttempt(warpSource) {
       return { i, d, score: d + tagPenalty(i, frameColor) +
         typePenalty(i, read.types) };
     }).sort((a, b) => a.score - b.score || a.d - b.d);
+    // v55 difference-hunt tiebreaker (candidate 8): only on a
+    // same-name + same-base-number near-tie; reorders `scored`
+    // in place on a settled hunt, and an unsettled hunt blocks
+    // pin/present below so both printings stay tap-picks.
+    let diffUnsettled = false;
+    const dh = await diffHuntTiebreak(px, scored);
+    if (dh) {
+      if (!live.stream || !aiFinderOn() || gen !== ocrRescue.generation) return;
+      ocrRescue.debugText += dh.debug;
+      renderAiDebug();
+      if (dh.unsettled) diffUnsettled = true;
+    }
     const pick = scored[0];
     if (poolFlipped) {
       // debugText was built and rendered BEFORE scoring (v53), so
@@ -4410,9 +4664,9 @@ async function ocrAttempt(warpSource) {
     const globalTopName = ocrRescue.lastTopNames[0] || '';
     const disagree = !!globalTopName && globalTopName !== pickMeta.name &&
       ocrRescue.lastGlobalD <= FP_STRONG_D && !nameInTop5;
-    const strongPresent = !disagree && ((exactOcr && pick.d <= 16) ||
+    const strongPresent = !disagree && !diffUnsettled && ((exactOcr && pick.d <= 16) ||
       (nameMatch && nameMatch.sim >= 0.75 && pick.d <= 10));
-    const pin = !disagree && (strongPresent ||
+    const pin = !disagree && !diffUnsettled && (strongPresent ||
       (pick.d <= 16 && (bottomHits.length > 0 || nameInTop5)));
     ocrRescue.result = {
       entry: { i: pick.i, d: pick.d, ocr: true },
