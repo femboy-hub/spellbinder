@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v55'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v56'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -1605,6 +1605,146 @@ function fpHoldStep(hold, best, top, opts) {
   return { hold, display: display(hold), present: false, switched: false };
 }
 
+/* ---------------- look up: number / set / year / artist terms ----------------
+   (v56, Jakson's ask 2026-12-21) Typing plain words keeps working exactly
+   as before — the typed text goes to Scryfall as a name search FIRST, and
+   only when that finds nothing do the interpretations below get tried, in
+   order: the words split into name + collector number + set (code or full
+   set name) + year; the trailing words read as an artist name; the year
+   read as a collector number. Text that already looks like a Scryfall
+   query (contains : " ! < > = ( )) is passed through untouched, which
+   also covers the suggestion rows' exact-name searches. The set list
+   comes from Scryfall's /sets endpoint, fetched once per session; if it
+   can't load, set codes fall back to a letters-then-digits shape guess
+   and everything else still works. */
+
+/* LOOKUP-PARSE-BEGIN */
+function parseLookupInput(raw, sets) {
+  const out = { nameWords: [], number: null, setCode: null, setName: null, year: null };
+  let work = ' ' + String(raw || '').trim().replace(/\s+/g, ' ') + ' ';
+  // Full set name as a phrase ("Commander 2018", "Tales of Middle-earth
+  // Commander"): longest match wins, removed before tokenising so its
+  // words/numbers are not re-read as name/year terms.
+  if (sets && sets.byName) {
+    const lower = work.toLowerCase();
+    for (const entry of sets.byName) {
+      const at = lower.indexOf(' ' + entry.key + ' ');
+      if (at >= 0) {
+        out.setCode = entry.code; out.setName = entry.name;
+        work = work.slice(0, at + 1) + work.slice(at + entry.key.length + 1);
+        break;
+      }
+    }
+  }
+  const isSetCode = (t) => {
+    if (sets && sets.byCode) return sets.byCode.has(t);
+    return /^[a-z]{2,4}\d{1,3}[a-z]?$/.test(t); // offline shape guess
+  };
+  const maxYear = new Date().getFullYear() + 1;
+  work.trim().split(' ').forEach((token) => {
+    if (!token) return;
+    const t = token.toLowerCase().replace(/^[^a-z0-9★]+|[^a-z0-9★]+$/gi, '');
+    // "88/307" — the number half of the bottom line's number/total pair.
+    let core = t;
+    if (/^\d+[a-z]?★?\/\d+$/.test(t)) core = t.split('/')[0];
+    // "C18-88" — The List style: set code and number joined by a dash.
+    const dash = core.match(/^([a-z0-9]+)-(\d+[a-z]?★?)$/);
+    if (dash && !out.setCode && !out.number && isSetCode(dash[1])) {
+      out.setCode = dash[1];
+      if (sets && sets.byCode && sets.byCode.has(dash[1])) out.setName = sets.byCode.get(dash[1]).name;
+      out.number = dash[2];
+      return;
+    }
+    if (/^(19|20)\d{2}$/.test(core) && !out.year) {
+      const y = parseInt(core, 10);
+      if (y >= 1993 && y <= maxYear) { out.year = core; return; }
+    }
+    if (/^\d{1,6}[a-z]?★?$/.test(core) && !out.number) { out.number = core; return; }
+    if (!out.setCode && core.length >= 2 && core.length <= 6 && isSetCode(core)) {
+      out.setCode = core;
+      if (sets && sets.byCode && sets.byCode.has(core)) out.setName = sets.byCode.get(core).name;
+      return;
+    }
+    out.nameWords.push(token);
+  });
+  return out;
+}
+
+function describeLookupParse(p, artistWords) {
+  const bits = [];
+  if (p.nameWords.length) bits.push('"' + p.nameWords.join(' ') + '"');
+  if (p.number) bits.push('#' + p.number);
+  if (p.setCode) bits.push('set ' + (p.setName || p.setCode.toUpperCase()));
+  if (p.year) bits.push('year ' + p.year);
+  if (artistWords && artistWords.length) bits.push('artist "' + artistWords.join(' ') + '"');
+  return bits.length ? 'Read as: ' + bits.join(' · ') : '';
+}
+
+function buildLookupAttempts(raw, sets) {
+  const text = String(raw || '').trim();
+  // Already a Scryfall query (or an exact-name search from a suggestion
+  // row): pass through untouched, exactly one attempt.
+  if (!text || /[:"!<>=()]/.test(text)) return [{ q: text, note: '' }];
+  const attempts = [{ q: text, note: '' }];
+  const seen = new Set([text]);
+  const push = (q, note) => {
+    q = (q || '').trim().replace(/\s+/g, ' ');
+    if (q && !seen.has(q) && attempts.length < 9) { seen.add(q); attempts.push({ q, note }); }
+  };
+  const p = parseLookupInput(text, sets);
+  const filters = (number, year) => {
+    const f = [];
+    if (number) f.push('cn:' + number);
+    if (p.setCode) f.push('s:' + p.setCode);
+    if (year) f.push('year:' + year);
+    return f;
+  };
+  // Name + number/set/year in any typed order.
+  push([p.nameWords.join(' ')].concat(filters(p.number, p.year)).join(' '),
+    describeLookupParse(p));
+  // A 4-digit term can be a big collector number instead of a year
+  // (Secret Lair numbers run past 1000): retry it as the number.
+  if (p.year && !p.number) {
+    push([p.nameWords.join(' ')].concat(filters(p.year, null)).join(' '),
+      describeLookupParse({ nameWords: p.nameWords, number: p.year, setCode: p.setCode, setName: p.setName }));
+  }
+  // Trailing words as the artist: "Dream Cache Gregory", or the whole
+  // text when nothing is left for the name ("D. Alexander Gregory").
+  for (let k = 1; k <= Math.min(3, p.nameWords.length); k++) {
+    const artistWords = p.nameWords.slice(p.nameWords.length - k);
+    const namePart = p.nameWords.slice(0, p.nameWords.length - k).join(' ');
+    push([namePart, 'a:"' + artistWords.join(' ') + '"']
+      .concat(filters(p.number, p.year)).join(' '),
+      describeLookupParse({ nameWords: p.nameWords.slice(0, p.nameWords.length - k), number: p.number, setCode: p.setCode, setName: p.setName, year: p.year }, artistWords));
+  }
+  return attempts;
+}
+/* LOOKUP-PARSE-END */
+
+let lookupSetsCache; // undefined = not loaded yet, null = unavailable
+async function ensureLookupSets() {
+  if (lookupSetsCache !== undefined) return lookupSetsCache;
+  lookupSetsCache = null;
+  try {
+    const res = await fetch('https://api.scryfall.com/sets',
+      { headers: { 'Accept': 'application/json' } });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const byCode = new Map();
+    const byName = [];
+    (json.data || []).forEach(s => {
+      if (!s.code || !s.name) return;
+      byCode.set(s.code.toLowerCase(), { code: s.code.toLowerCase(), name: s.name });
+      if (s.name.length >= 4) byName.push({ key: s.name.toLowerCase(), code: s.code.toLowerCase(), name: s.name });
+    });
+    byName.sort((a, b) => b.key.length - a.key.length);
+    lookupSetsCache = { byCode, byName };
+  } catch (e) {
+    lookupSetsCache = null;
+  }
+  return lookupSetsCache;
+}
+
 async function runLookupQuery(q) {
   const box = $('#lookup-results');
   const status = $('#lookup-status');
@@ -1613,23 +1753,26 @@ async function runLookupQuery(q) {
   status.textContent = 'Searching…';
   box.innerHTML = '';
   try {
-    const url = 'https://api.scryfall.com/cards/search?unique=prints&order=name&q=' +
-      encodeURIComponent(q);
-    const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
-    if (res.status === 404) {
-      status.textContent = 'No cards matched that search.';
+    const sets = await ensureLookupSets();
+    const attempts = buildLookupAttempts(q, sets);
+    for (const attempt of attempts) {
+      const url = 'https://api.scryfall.com/cards/search?unique=prints&order=name&q=' +
+        encodeURIComponent(attempt.q);
+      const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
+      if (res.status === 404) continue; // this reading matched nothing — try the next
+      if (!res.ok) throw new Error('Scryfall returned ' + res.status);
+      const json = await res.json();
+      const all = json.data || [];
+      if (!all.length) continue;
+      await ensureLookupOwned();
+      const results = all.slice(0, 60);
+      status.textContent = (attempt.note ? attempt.note + ' — ' : '') +
+        results.length + ' printings — tap the one you have.';
+      results.forEach(card => box.appendChild(lookupHit(card)));
+      appendTruncationNote(box, all.length, 60);
       return;
     }
-    if (!res.ok) throw new Error('Scryfall returned ' + res.status);
-    const json = await res.json();
-    await ensureLookupOwned();
-    const all = json.data || [];
-    const results = all.slice(0, 60);
-    status.textContent = results.length
-      ? results.length + ' printings — tap the one you have.'
-      : 'No cards matched that search.';
-    results.forEach(card => box.appendChild(lookupHit(card)));
-    appendTruncationNote(box, all.length, 60);
+    status.textContent = 'No cards matched that search.';
   } catch (err) {
     status.textContent = 'Search failed: ' + friendlyError(err);
   }
