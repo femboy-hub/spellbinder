@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v58'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v59'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -4341,7 +4341,7 @@ const FP_BURST = 3;          // frames averaged into one hash
 // third of the hash. Same burst length, same cadence, same hash:
 // no extra waiting, presentation rules untouched. Pure function
 // of the crop pixels so the harness can score synthetic frames.
-function fpFrameQuality(px, w, h) {
+function fpFrameQualityParts(px, w, h) {
   const step = 3; // fine detail (text/art edges) is what blur kills
   let gradSum = 0, gradN = 0, glareN = 0, n = 0;
   for (let y = step; y < h - step; y += step) {
@@ -4366,12 +4366,20 @@ function fpFrameQuality(px, w, h) {
       lum = lumR;
     }
   }
-  if (!n) return 1;
+  if (!n) return { quality: 1, sharp: 0, sharpFactor: 1, glareShare: 0, glareFactor: 1 };
   const sharp = gradSum / Math.max(1, gradN);      // ~2*mean |gradient|
   const glare = glareN / n;                        // blown-white share
   const weight = Math.max(0.12, Math.min(1, sharp / 55)) *
     (1 - Math.min(0.85, glare * 10));
-  return Math.max(0.05, weight);
+  const sharpFactor = Math.max(0.12, Math.min(1, sharp / 55));
+  const glareFactor = 1 - Math.min(0.85, glare * 10);
+  return { quality: Math.max(0.05, weight), sharp, sharpFactor, glareShare: glare, glareFactor };
+}
+
+function fpFrameQuality(px, w, h) {
+  // Display-split (v59): the parts helper carries the exact
+  // shipped arithmetic; this stays the single numeric entry point.
+  return fpFrameQualityParts(px, w, h).quality;
 }
 
 // Match-strength wording (v15, finalize Q3): members decide from a
@@ -4738,9 +4746,10 @@ function aiSampleResult(video) {
   // exam stills scored 0.166-0.63 (correct ones >=0.24); below
   // 0.15 the frame is not evidence, so it does not vote at all
   // (skip, not a miss — the hold is neither fed nor starved).
-  const quality = fpFrameQuality(exactPx, 252, 352);
+  const qParts = fpFrameQualityParts(exactPx, 252, 352);
+  const quality = qParts.quality;
   if (quality < 0.15) {
-    return { skip: true, debug: { quality, skipped: true } };
+    return { skip: true, debug: { quality, sharpFactor: qParts.sharpFactor, glareShare: qParts.glareShare, skipped: true } };
   }
   let top = Array.from(bestByI, ([i, d]) => ({ i, d }))
     .sort((a, b) => a.d - b.d).slice(0, 10);
@@ -4782,7 +4791,7 @@ function aiSampleResult(video) {
     warpSource: { frame, quad: aiFinder.quad, flipped, video },
     tieCount: flipped ? tieCount
       : Math.max(aggTies, top[0].d <= FP_STRONG_D ? 1 : tieCount),
-    debug: { quality, flipped },
+    debug: { quality, sharpFactor: qParts.sharpFactor, glareShare: qParts.glareShare, flipped },
   };
 }
 
@@ -7387,7 +7396,9 @@ function sampleLiveFrame() {
       if (aiRes.skip) {
         renderAiDebug('AI debug · ' + APP_VERSION +
           ' · frame skipped (quality ' +
-          (aiRes.debug ? aiRes.debug.quality.toFixed(2) : '?') + ')');
+          (aiRes.debug ? aiRes.debug.quality.toFixed(2) : '?') +
+          ' · sharp ' + (aiRes.debug && aiRes.debug.sharpFactor != null ? aiRes.debug.sharpFactor.toFixed(2) : '?') +
+          ' · glare ' + (aiRes.debug && aiRes.debug.glareShare != null ? Math.round(aiRes.debug.glareShare * 100) + '%' : '?') + ')');
       } else {
         handleLiveSample(aiRes, true);
       }
@@ -7577,6 +7588,8 @@ function handleLiveSample(res, aiMode) {
       (best ? bestMeta.name + ' d=' + bestD : 'none') +
       ' · ties ' + res.tieCount + ' · margin ' + margin +
       ' · quality ' + (dbg.quality != null ? dbg.quality.toFixed(2) : '?') +
+      ' · sharp ' + (dbg.sharpFactor != null ? dbg.sharpFactor.toFixed(2) : '?') +
+      ' · glare ' + (dbg.glareShare != null ? Math.round(dbg.glareShare * 100) + '%' : '?') +
       (dbg.flipped ? ' · flipped' : '') +
       ' · hold ' + (live.hold ? live.hold.name : '—'));
   }
