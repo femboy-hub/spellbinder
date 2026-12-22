@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v57'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v58'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -1979,6 +1979,85 @@ function quickFileVerdict(found) {
   if (found.cards.length === 1) return { kind: 'one', card: found.cards[0] };
   return { kind: 'many', cards: found.cards };
 }
+
+/* Sounds-like name repair (v58): phone speech recognition does not
+   know Magic card names and autocorrects them to similar-sounding
+   English ("Archaeomancer" heard as "Archie Mancer", "Yawgmoth" as
+   "Yog Moth"). These pure helpers rank real card names by edit
+   distance over squashed forms (spaces and punctuation removed),
+   also trying each name's leading-token prefixes, so a heard
+   fragment of a longer name ("Yog Moth" for "Yawgmoth's Will") can
+   still land on it. */
+function quickFileSquashName(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/* Levenshtein distance with an early exit: returns cap + 1 as soon as
+   the distance provably exceeds cap. */
+function quickFileEditDistance(a, b, cap) {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > cap) return cap + 1;
+  let prev = [];
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > cap) return cap + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+/* The closest real card names to a heard name: up to `limit` names
+   whose best squashed distance (the full name, or a leading-token
+   prefix of it) sits within a length-scaled cap, best first. Names
+   starting with a different letter are bucketed out for speed; if
+   that bucket finds nothing, the whole catalogue gets its chance. */
+function quickFileClosestNames(heardName, catalog, limit) {
+  const heard = quickFileSquashName(heardName);
+  if (!heard || !Array.isArray(catalog)) return [];
+  const rank = (names) => {
+    const scored = [];
+    for (const name of names) {
+      const tokens = String(name || '').split(/\s+/).filter(Boolean);
+      if (!tokens.length) continue;
+      let prefix = '', best = Infinity, bestCap = 0;
+      for (let k = 0; k < tokens.length; k++) {
+        prefix += quickFileSquashName(tokens[k]);
+        if (!prefix) continue;
+        const cap = Math.max(2, Math.ceil(0.35 * Math.max(heard.length, prefix.length)));
+        const d = quickFileEditDistance(heard, prefix, cap);
+        if (d < best) { best = d; bestCap = cap; }
+        if (prefix.length > heard.length + 4) break;
+      }
+      if (best <= bestCap) {
+        scored.push({ name, d: best,
+          lenDiff: Math.abs(quickFileSquashName(name).length - heard.length) });
+      }
+    }
+    scored.sort((x, y) => (x.d - y.d) || (x.lenDiff - y.lenDiff));
+    return scored.slice(0, limit || 5).map(s => s.name);
+  };
+  const sameLetter = catalog.filter(n => quickFileSquashName(n).charAt(0) === heard.charAt(0));
+  const inBucket = rank(sameLetter);
+  return inBucket.length ? inBucket : rank(catalog);
+}
+
+/* Collector-number match for the snap's anchor filter: equal after
+   leading-zero normalisation, or equal to the part after a dash
+   (List-style numbers like "C15-169"). */
+function quickFileNumberMatches(card, number) {
+  const norm = (v) => String(v || '').toLowerCase().replace(/^0+(?=\d)/, '');
+  const want = norm(number);
+  const have = norm(card && card.collector_number);
+  if (!want || !have) return false;
+  return have === want || have.split('-').pop() === want;
+}
 /* QUICKFILE-END */
 
 /* Resolve one spoken/typed phrase: literal text first (typed exact
@@ -1996,6 +2075,74 @@ async function quickFileResolve(raw) {
     }
   }
   return { found, heard };
+}
+
+let cardNamesCache; // undefined = not loaded yet, null = unavailable
+async function ensureCardNames() {
+  if (cardNamesCache !== undefined) return cardNamesCache;
+  cardNamesCache = null;
+  try {
+    const res = await fetch('https://api.scryfall.com/catalog/card-names',
+      { headers: { 'Accept': 'application/json' } });
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (Array.isArray(json.data) && json.data.length) cardNamesCache = json.data;
+  } catch (e) {
+    cardNamesCache = null;
+  }
+  return cardNamesCache;
+}
+
+/* Sounds-like snap (v58): when every literal and interpreted reading
+   of a Quick File phrase missed, rank the real card-name catalogue
+   by sounds-like distance to the heard name, fetch those names'
+   printings, and keep the ones matching the heard number / set /
+   year — the number is the anchor, because it is the part speech
+   recognition usually gets right. Returns candidate printings to
+   show as PICTURE PICKS: never auto-ready, never auto-filed, and a
+   snap row stays excluded until he taps a picture, exactly like an
+   ambiguous row. Best-effort: any failure (offline, rate limit,
+   nothing plausible) returns [] and the plain not-found stands. */
+async function quickFileSnapCards(raw) {
+  try {
+    const sets = await ensureLookupSets();
+    const p = parseLookupInput(raw, sets);
+    const heardName = p.nameWords.join(' ');
+    if (quickFileSquashName(heardName).length < 4) return [];
+    const catalog = await ensureCardNames();
+    if (!catalog) return [];
+    const names = quickFileClosestNames(heardName, catalog, 5);
+    if (!names.length) return [];
+    let tiles = [];
+    for (const name of names) {
+      const url = 'https://api.scryfall.com/cards/search?unique=prints&order=name&q=' +
+        encodeURIComponent('!"' + String(name).replace(/"/g, '') + '"');
+      const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
+      if (res.status === 429) break; // keep what we have; never hammer
+      if (!res.ok) continue;
+      const json = await res.json();
+      tiles = tiles.concat(json.data || []);
+      if (names.length > 1) await new Promise(r => setTimeout(r, 60));
+    }
+    if (!tiles.length) return [];
+    let out = tiles;
+    if (p.number) {
+      const byNum = out.filter(c => quickFileNumberMatches(c, p.number));
+      if (byNum.length) out = byNum;
+    }
+    if (p.setCode) {
+      const bySet = out.filter(c => c.set === p.setCode);
+      if (bySet.length) out = bySet;
+    }
+    if (p.year) {
+      const byYear = out.filter(c => String(c.released_at || '').slice(0, 4) === p.year);
+      if (byYear.length) out = byYear;
+    }
+    const seenIds = new Set();
+    return out.filter(c => !seenIds.has(c.id) && seenIds.add(c.id)).slice(0, 18);
+  } catch (e) {
+    return [];
+  }
 }
 
 /* The member's Main Collection (the is_main FLAG decides, never a
@@ -2029,6 +2176,17 @@ async function runQuickFile() {
     const { found, heard } = await quickFileResolve(raw);
     const verdict = quickFileVerdict(found);
     if (verdict.kind === 'none') {
+      // Sounds-like snap: the name may have been misheard by speech
+      // recognition. Suggestions render as the same picture picks and
+      // file nothing on their own — tapping one leads to the usual
+      // confirmation panel.
+      const snap = await quickFileSnapCards(raw);
+      if (snap.length) {
+        await ensureLookupOwned();
+        status.textContent = 'No exact match for “' + heard + '” — if the name was misheard, it might be one of these. Tap the card you meant.';
+        snap.forEach(card => picks.appendChild(quickFilePick(card)));
+        return;
+      }
       status.textContent = 'No card matched “' + heard + '”. Check the name and the number and try again — nothing was filed.';
       return;
     }
@@ -2048,11 +2206,55 @@ async function runQuickFile() {
   }
 }
 
+/* Small card picture for Quick File pick tiles: Scryfall's "small"
+   image (146×204) is plenty at tile size and loads fast on a phone —
+   scryImage's "normal" is several times the pixels for the same slot. */
+function quickFileThumb(card) {
+  const uris = (card && card.image_uris) ||
+    (card && card.card_faces && card.card_faces[0] && card.card_faces[0].image_uris);
+  if (!uris) return null;
+  return uris.small || uris.normal || null;
+}
+
+/* Short finish text for a pick tile ("Non-foil", "Foil",
+   "Non-foil / Foil") — from the printing's real Scryfall finish list. */
+function quickFileFinishText(card) {
+  const finishes = (card && Array.isArray(card.finishes) && card.finishes.length)
+    ? card.finishes : ['nonfoil'];
+  const short = { nonfoil: 'Non-foil', foil: 'Foil', etched: 'Etched' };
+  return finishes.map(f => short[f] || f).join(' / ');
+}
+
+/* The "needs a pick" PICTURE grid (v58): Jakson identifies a printing
+   by LOOKING at it — the art and the set symbol — not by reading set
+   names in a text dropdown, so every candidate is a tappable picture
+   tile labelled underneath with its set name, collector number and
+   finishes. Tapping a tile settles the row (the wiring lives in
+   quickFileBatchRow). Pure string builder (no DOM) so the verify
+   harness can check the markup directly. */
+function quickFilePickGridHtml(candidates, i, lead) {
+  return '<span class="muted">' + esc(lead || 'Tap the picture of the printing you have — the art and the set symbol are on the card.') + '</span>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:.5rem;width:100%;">' +
+    candidates.map((c, ci) => {
+      const img = quickFileThumb(c);
+      return '<button type="button" data-qf-batch-pickbtn="' + i + ':' + ci + '"' +
+        ' style="display:flex;flex-direction:column;align-items:center;gap:.3rem;width:96px;padding:.4rem .3rem;' +
+        'background:var(--surface);border:1px solid var(--border);border-radius:10px;color:var(--text);cursor:pointer;">' +
+        (img ? '<img src="' + esc(img) + '" alt="" loading="lazy" ' +
+          'style="width:80px;height:112px;object-fit:cover;border-radius:6px;background:var(--surface-2);">' : '') +
+        '<span style="font-size:.72rem;line-height:1.3;text-align:center;">' +
+          esc(c.set_name || '') + '<br>#' + esc(c.collector_number || '') +
+          ' · ' + esc(quickFileFinishText(c)) + '</span>' +
+      '</button>';
+    }).join('') +
+    '</div>';
+}
+
 function quickFilePick(card) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'search-hit';
-  const img = scryImage(card);
+  const img = quickFileThumb(card);
   const owned = lookupOwnedText(card);
   btn.innerHTML =
     (img ? '<img src="' + esc(img) + '" alt="">' : '') +
@@ -2139,7 +2341,15 @@ async function runQuickFileBatch() {
     } else if (verdict.kind === 'many') {
       quickFileBatch.push({ raw, kind: 'pick', card: null, candidates: verdict.cards.slice(0, 60), include: false, result: '' });
     } else {
-      quickFileBatch.push({ raw, kind: 'none', card: null, candidates: null, include: false, result: '' });
+      // Sounds-like snap: a misheard name becomes a ⚠ pick row of
+      // picture suggestions (excluded until he taps one), never a
+      // silent ready and never filed on its own.
+      const snapCards = await quickFileSnapCards(raw);
+      if (snapCards.length) {
+        quickFileBatch.push({ raw, kind: 'pick', card: null, candidates: snapCards.slice(0, 60), include: false, result: '', snap: true });
+      } else {
+        quickFileBatch.push({ raw, kind: 'none', card: null, candidates: null, include: false, result: '' });
+      }
     }
     status.textContent = 'Resolving ' + (i + 1) + ' of ' + shown.length + '…';
     renderQuickFileBatch();
@@ -2149,9 +2359,11 @@ async function runQuickFileBatch() {
   renderQuickFileBatch();
   const ready = quickFileBatch.filter(e => e.kind === 'ready').length;
   const picks = quickFileBatch.filter(e => e.kind === 'pick').length;
+  const snaps = quickFileBatch.filter(e => e.snap).length;
   const none = quickFileBatch.filter(e => e.kind === 'none').length;
   status.textContent = 'Review: ' + ready + ' ready' +
     (picks ? ', ' + picks + ' need' + (picks === 1 ? 's' : '') + ' a pick' : '') +
+    (snaps ? ' (' + snaps + ' of them a sounds-like suggestion)' : '') +
     (none ? ', ' + none + ' not found (skipped)' : '') +
     (extra > 0 ? '. Only the first ' + QUICKFILE_BATCH_MAX + ' entries were read — ' + extra + ' more were left out.' : '') +
     ' Nothing is filed until you tap the File button.';
@@ -2179,19 +2391,16 @@ function quickFileBatchRow(entry, i) {
   row.className = 'pick-row';
   const head = entry.kind === 'none' ? '✗ Not found'
     : entry.card ? '✓ Ready'
+    : entry.snap ? '⚠ Sounds like — pick the card'
     : '⚠ Pick the printing';
   let html = '<strong>' + esc(head) + '</strong>' +
     '<span class="muted">“' + esc(entry.raw) + '”</span>';
   if (entry.kind === 'none') {
     html += '<span class="muted">No printing matched — this one is skipped.</span>';
   } else if (entry.kind === 'pick' && !entry.card) {
-    html += '<label>Printing ' +
-      '<select data-qf-batch-pick="' + i + '">' +
-      '<option value="">Choose…</option>' +
-      entry.candidates.map((c, ci) =>
-        '<option value="' + ci + '">' + esc(c.name + ' — ' + (c.set_name || '') + ' #' +
-          (c.collector_number || '') + ' · ' + (c.rarity || '')) + '</option>').join('') +
-      '</select></label>';
+    html += quickFilePickGridHtml(entry.candidates, i, entry.snap
+      ? 'The name may have been misheard — tap the card you meant, if it\u2019s here.'
+      : undefined);
   } else if (entry.card) {
     const img = scryImage(entry.card);
     const owned = lookupOwnedText(entry.card);
@@ -2207,11 +2416,13 @@ function quickFileBatchRow(entry, i) {
           (entry.include ? 'Skip this one' : 'Skipped — undo') + '</button>');
   }
   row.innerHTML = html;
-  const pickSel = row.querySelector('[data-qf-batch-pick]');
-  if (pickSel) pickSel.addEventListener('change', () => {
-    const chosen = entry.candidates[Number(pickSel.value)];
-    if (chosen) { entry.card = chosen; entry.include = true; }
-    renderQuickFileBatch();
+  row.querySelectorAll('[data-qf-batch-pickbtn]').forEach(pickBtn => {
+    pickBtn.addEventListener('click', () => {
+      const ci = Number(pickBtn.getAttribute('data-qf-batch-pickbtn').split(':')[1]);
+      const chosen = entry.candidates[ci];
+      if (chosen) { entry.card = chosen; entry.include = true; }
+      renderQuickFileBatch();
+    });
   });
   const skipBtn = row.querySelector('[data-qf-batch-skip]');
   if (skipBtn) skipBtn.addEventListener('click', () => {
