@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v72'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v73'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -10732,7 +10732,12 @@ function playParseModalEtb(card) {
   if (!card || card.isLand || card.isSplit) return null; // v70: per face
   const lines = String(card.oracleText || '').split('\n');
   const nameEsc = String(card.name || '').split(' // ')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + ') enters', 'i');
+  /* v73: legendary cards refer to themselves by their SHORT
+     name ("When The Master enters, …" on The Master,
+     Transcendent) — accept the part before the first comma as
+     well as the full name. */
+  const shortEsc = String(card.name || '').split(' // ')[0].split(',')[0].trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + (shortEsc && shortEsc !== nameEsc ? '|' + shortEsc : '') + ') enters', 'i');
   for (let li = 0; li < lines.length; li++) {
     const clean = lines[li].replace(/\s+/g, ' ').trim();
     if (!clean) continue;
@@ -10774,6 +10779,95 @@ function playAttachRest(card, effect, spanText) {
   return effect;
 }
 
+/* v73: one clause of an X spell, in the per-X storage
+   playMatEffect materialises at resolution (amounts are PER
+   point of X). Returns an effect or null — a clause the X
+   vocabulary cannot run refuses the whole sentence it sits in
+   (see playParseXSpell), never half of it. */
+function playParseXClause(raw) {
+  const s = String(raw || '').trim().replace(/\.$/, '');
+  let m;
+  if (/^draw X cards?$/i.test(s)) return { kind: 'draw', n: 1, xScale: 1, who: 'controller' };
+  if (/^you gain X life$/i.test(s)) return { kind: 'gainlife', amount: 1, xScale: 1, who: 'controller' };
+  if (/^each player gains X life$/i.test(s)) return { kind: 'gainlife', amount: 1, xScale: 1, who: 'each' };
+  if (/^each opponent loses X life$/i.test(s)) return { kind: 'loselife', amount: 1, xScale: 1, who: 'opponent' };
+  if (/^you get half X rad counters, rounded up$/i.test(s)) return { kind: 'rad', who: 'controller', halfX: true };
+  if ((m = s.match(/^(each player|each opponent|you) gets? X rad counters?$/i))) {
+    const w = m[1].toLowerCase();
+    return { kind: 'rad', n: 1, xScale: 1, who: w === 'you' ? 'controller' : (w === 'each player' ? 'each' : 'opponent') };
+  }
+  if ((m = s.match(/^.*?deals X damage to (any target|target creature|target player|each creature|each opponent)$/i))) {
+    const t = m[1].toLowerCase();
+    if (t === 'each creature') return { kind: 'damageall', amount: 1, xScale: 1 };
+    if (t === 'each opponent') return { kind: 'damage', amount: 1, xScale: 1, target: 'player', who: 'opponent' };
+    return { kind: 'damage', amount: 1, xScale: 1, target: t === 'any target' ? 'any' : (t === 'target player' ? 'player' : 'creature') };
+  }
+  if ((m = s.match(/^target creature gets ([+-])X\/\1X until end of turn$/i))) {
+    const sg = m[1] === '-' ? -1 : 1;
+    return { kind: 'pump', p: sg, t: sg, xScale: 1, target: 'creature' };
+  }
+  if ((m = s.match(/^each creature gets (twice )?-X\/-X until end of turn$/i))) {
+    return { kind: 'pumpall', p: m[1] ? -2 : -1, t: m[1] ? -2 : -1, all: true, xScale: 1 };
+  }
+  if (/^creatures you control have base power and toughness X\/X until end of turn$/i.test(s)) return { kind: 'setbase', xScale: 1 };
+  if (/^put X \+1\/\+1 counters? on target creature$/i.test(s)) return { kind: 'counters', n: 1, xScale: 1, target: 'creature' };
+  if ((m = s.match(/^create X (\d+)\/(\d+) ([a-z ]*?)creature tokens?( with .+)?$/i))) {
+    /* the same construction the ETB / trigger token patterns
+       build (playTokenBits for name / colours / artifact kind,
+       the "with …" tail for keywords) — with the count stored
+       per-X. */
+    const bits = playTokenBits(m[3]);
+    const eff = { kind: 'token', n: 1, xScale: 1, p: parseInt(m[1], 10), t: parseInt(m[2], 10), tokenName: bits.tokenName, colors: bits.colors, artifact: bits.artifact };
+    if (m[4]) {
+      const tail = playTokenWithTail(m[4]);
+      if (tail.hadTail) {
+        if (tail.kw) { eff.keywords = tail.kw.keywords; eff.protection = tail.kw.protection; }
+        else eff.droppedKw = true;
+      }
+    }
+    return eff;
+  }
+  return null;
+}
+
+/* v73: read a whole X spell. Every sentence must parse clause
+   by clause (a sentence may join clauses with ", then" / " and"
+   — Contaminated Drink's "Draw X cards, then you get half X rad
+   counters, rounded up" is one sentence, two clauses). Sentences
+   that parse ride as effects; sentences that don't are kept as
+   restText and the spell is partial — the parsed clauses still
+   resolve with the chosen X, the rest is a logged manual note,
+   never silently dropped. Returns null when nothing parses, so
+   the normal readers get their turn. Named shapes beyond the
+   generic clauses: Nuclear Fallout (mass -X/-X + rad) and
+   Biomass Mutation (base P/T X/X) are clauses above; Rampaging
+   Yao Guai's "destroy any number… with total mana value X or
+   less" is NOT — a multi-target pick this game's single-target
+   flow cannot express, and it stays manual on purpose. */
+function playParseXSpell(card) {
+  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  const sentences = (text.match(/[^.]+\./g) || [text]).map(x => x.trim()).filter(Boolean);
+  const effects = [], rest = [];
+  sentences.forEach(sent => {
+    /* a sentence is tried WHOLE first (Biomass Mutation's
+       "power and toughness" contains an "and" that is not a
+       clause join); only a sentence that fails whole is split
+       on its joins (", then" / " and"). */
+    const whole = playParseXClause(sent);
+    if (whole) { effects.push(whole); return; }
+    const parts = sent.replace(/\.$/, '').split(/,\s*then\s+|\s+and\s+/i);
+    const parsed = parts.map(p => playParseXClause(p));
+    if (parsed.length > 1 && parsed.every(Boolean)) effects.push.apply(effects, parsed);
+    else rest.push(sent);
+  });
+  if (!effects.length) return null;
+  if (!effects.some(e => e.xScale != null || e.halfX)) return null;
+  const out = { kind: 'xspell', effects: effects };
+  if (rest.length) { out.partial = true; out.restText = rest.join(' ').slice(0, 110); }
+  return out;
+}
+
 /* Conservative spell-effect reader: only effects that are the
    spell's plain first-order job are auto-resolved. Anything else
    returns kind 'none' and the spell is cast for face value with a
@@ -10783,10 +10877,23 @@ function playAttachRest(card, effect, spanText) {
    new removal family, damage sweeps, and library search. */
 function playParseEffect(card) {
   if (!card || card.isLand || card.isCreature || card.isSplit) return { kind: 'none' }; // v70: a split card is parsed per face
-  const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
+  /* v73: parenthesised reminder text is never rules text —
+     strip it before parsing (a proliferate rider followed by
+     its own reminder, "Proliferate. (To proliferate, …)", was
+     unreadable whole). */
+  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
   if (!text) return { kind: 'none' };
   const modal = playParseModal(card);
   if (modal) return { kind: 'modal', modes: modal.modes, partial: modal.partial };
+  /* v73: a spell with {X} in its cost whose text scales with X
+     gets the X parser — the chosen X rides the stack item and
+     materialises each clause at resolution. If the X parser
+     finds nothing it can run, the normal readers below get
+     their turn exactly as before. */
+  if (card.cost && card.cost.x > 0 && /\bX\b/.test(text)) {
+    const xs = playParseXSpell(card);
+    if (xs) return xs;
+  }
   const dot = text.indexOf('. ');
   const first = dot >= 0 ? text.slice(0, dot + 1) : text;
   let m = first.match(/^counter target spell\.?$/i);
@@ -10804,7 +10911,23 @@ function playParseEffect(card) {
   if (m) return playAttachRest(card, { kind: 'damage', amount: parseInt(m[1], 10), target: 'eachOpponent' }, text.slice(Math.max(0, m.index - 40), m.index + m[0].length));
   const clauseEff = playParseClauseEffect(first, card.name);
   if (clauseEff && (clauseEff.kind === 'destroy' || clauseEff.kind === 'exile' || clauseEff.kind === 'bounce')) {
-    if (!(clauseEff.kind === 'destroy' && clauseEff.target === 'creature')) playAttachRest(card, clauseEff, first);
+    if (!(clauseEff.kind === 'destroy' && clauseEff.target === 'creature')) {
+      /* v73: a trailing keyword-action sentence standing alone
+         ("… Proliferate." — Atomize) is a rider the vocabulary
+         runs outright, not a partial remainder. */
+      const restTxt = text.slice(first.length).trim();
+      const riderM = restTxt.match(/^(proliferate|investigate)\.?$/i);
+      if (riderM) clauseEff.after = [riderM[1].toLowerCase() === 'proliferate' ? { kind: 'proliferate' } : { kind: 'investigate', n: 1 }];
+      else playAttachRest(card, clauseEff, first);
+    }
+    return clauseEff;
+  }
+  /* v73: the rad / proliferate / investigate clauses can BE a
+     spell's whole job (a "target player gets two rad counters"
+     instant, a bare "Proliferate." sorcery) — the clause reader
+     claims them and they resolve through the shared resolver. */
+  if (clauseEff && (clauseEff.kind === 'rad' || clauseEff.kind === 'proliferate' || clauseEff.kind === 'investigate')) {
+    playAttachRest(card, clauseEff, first);
     return clauseEff;
   }
   const search = playParseSearchSentence(first);
@@ -10817,7 +10940,32 @@ function playParseEffect(card) {
   if (m) {
     const wordNums = { a: 1, two: 2, three: 3, four: 4, five: 5 };
     const w = m[1].toLowerCase();
-    return { kind: 'draw', n: wordNums[w] != null ? wordNums[w] : parseInt(w, 10) };
+    const eff = { kind: 'draw', n: wordNums[w] != null ? wordNums[w] : parseInt(w, 10) };
+    /* v73: same rider rule as the removal family — "Draw a
+       card. Investigate." (Deduce) runs both halves. */
+    const restTxt = text.slice(first.length).trim();
+    const riderM = restTxt.match(/^(proliferate|investigate)\.?$/i);
+    if (riderM) eff.after = [riderM[1].toLowerCase() === 'proliferate' ? { kind: 'proliferate' } : { kind: 'investigate', n: 1 }];
+    return eff;
+  }
+  /* v73: a spell whose ONLY instruction is a bare keyword
+     action standing after a keyword line (Radstorm: "Storm /
+     Proliferate.") — claim the action; anything else on the
+     card stays the remainder, marked partial (Storm itself is
+     not modelled). */
+  {
+    /* the action may end the text as its own sentence OR trail
+       a period-less keyword line ("Storm Proliferate.") — match
+       the trailing bare action either way. */
+    const tailM = text.match(/(?:^|\s)(proliferate|investigate)\.$/i);
+    if (tailM) {
+      const kw = playParseClauseEffect(tailM[1] + '.', card.name);
+      if (kw) {
+        const restAll = text.slice(0, tailM.index).trim();
+        if (restAll) { kw.partial = true; kw.restText = restAll.slice(0, 110); }
+        return kw;
+      }
+    }
   }
   return { kind: 'none' };
 }
@@ -10880,8 +11028,15 @@ function playParseEtb(card) {
      he was kicked" read as a flat 1; that over-claim is
      corrected here and named in the v72 audit summary).
      (3) The plain form, unchanged from v61. */
-  let m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?[^.]*?\bif (.+?)(?=\.|$)/i);
-  if (m) {
+  let m = null;
+  if (/enters(?: the battlefield)? with X \+1\/\+1 counters?/i.test(text)) {
+    /* v73: "enters with X +1/+1 counters on it" (Rampaging Yao
+       Guai) — the count is the X chosen when the creature was
+       cast, carried into playEnterPermanent on the stack item
+       (item.xValue). A cast that never chose an X (a reanimated
+       copy, say) enters with zero — the honest default. */
+    effects.push({ kind: 'counters-self', n: 0, xCount: true });
+  } else if ((m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?[^.]*?\bif (.+?)(?=\.|$)/i))) {
     const n = playNumWord(m[1]);
     if (n) {
       const cond = playStaticCondShape(m[2].trim());
@@ -10903,7 +11058,13 @@ function playParseEtb(card) {
     if (clean) (clean.match(/[^.]+\./g) || [clean]).forEach(s2 => sentences.push(s2));
   });
   const nameEsc = String(card.name || '').split(' // ')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + ') enters', 'i');
+  /* v73: legendary cards refer to themselves by their SHORT
+     name ("When The Master enters, …" on The Master,
+     Transcendent) — accept the part before the first comma as
+     well as the full name, as the enters-tapped and event
+     parsers already do. */
+  const shortEsc = String(card.name || '').split(' // ')[0].split(',')[0].trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + (shortEsc && shortEsc !== nameEsc ? '|' + shortEsc : '') + ') enters', 'i');
   let s = null;
   for (let i = 0; i < sentences.length; i++) { if (subjRe.test(sentences[i].trim())) { s = sentences[i]; break; } }
   if (!s) return effects;
@@ -10941,6 +11102,11 @@ function playParseEtb(card) {
   }
   m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
+  /* v73: "target player gets N rad counters" (The Master,
+     Transcendent) — a player target, collected at cast time
+     like a damage ETB (see playEtbTargetEffect). */
+  m = s.match(/target player gets (\d+|a|an|one|two|three|four|five) rad counters?/i);
+  if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'rad', n: n, who: 'targetPlayer' }); }
   /* v69: clean-shape ETB removal joins the vocabulary ("When
      this creature enters, destroy target artifact."). The strict
      spec parser keeps qualified shapes ("…an opponent controls",
@@ -11001,7 +11167,7 @@ function playParseEtb(card) {
   if (!/choose one/i.test(s)) {
     const effPart = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
     const clauses = effPart.split(/\s*,\s*|\s+and\s+/).map(x => x.trim()).filter(Boolean);
-    const OWNED = /(look at the top|scry \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target)/i;
+    const OWNED = /(look at the top|scry \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?)/i; /* v73: the targeted rad ETB is owned by the pattern above */
     clauses.forEach(cl => {
       if (OWNED.test(cl)) return;
       if (/^(if|unless|where|as long as)\b/i.test(cl)) return;
@@ -11035,6 +11201,7 @@ function playEtbTargetEffect(card) {
     if (etb[i].kind === 'destroy' || etb[i].kind === 'exile' || etb[i].kind === 'bounce') return etb[i];
     if (etb[i].kind === 'exile-linked') return etb[i];
     if (etb[i].kind === 'counters' && etb[i].target === 'creature') return etb[i];
+    if (etb[i].kind === 'rad' && etb[i].who === 'targetPlayer') return etb[i]; /* v73 */
   }
   return null;
 }
@@ -11133,6 +11300,46 @@ function playParseTriggerEffectText(clause) {
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'mill', n: n, who: 'controller' }); }
   m = s.match(/put the top (\d+|a|an|one|two|three|four|five|six|seven) cards? of your library into your graveyard/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'mill', n: n, who: 'controller' }); }
+  /* v73: rad counters join the vocabulary — fixed counts for
+     each printed subject ("each player gets a rad counter" is
+     The Wise Mothman's enters-or-attacks trigger), the targeted
+     form (The Master, Transcendent's ETB), and the two scaling
+     forms whose amount is baked in when the triggering event is
+     collected: "a number of rad counters equal to its power"
+     (Feral Ghoul's dies trigger — the power is the dying
+     creature's last known power) and "they get that many rad
+     counters" (combat damage — Radroach / Glowing One; "they"
+     is the player who was dealt the damage). */
+  m = s.match(/(each opponent gets|each player gets|target player gets|target opponent gets|that player gets|you get) (\d+|a|an|one|two|three|four|five|six|seven) rad counters?/i);
+  if (m) {
+    const n = playNumWord(m[2]);
+    if (n) {
+      const w = m[1].toLowerCase();
+      take(m, { kind: 'rad', n: n, who: w === 'you get' ? 'controller' : (w === 'each player gets' ? 'each' : (w.indexOf('target') === 0 ? 'targetPlayer' : (w === 'that player gets' ? 'eventPlayer' : 'opponent'))) });
+    }
+  }
+  m = s.match(/(each opponent gets|each player gets|you get) a number of rad counters equal to its power/i);
+  if (m) { const w = m[1].toLowerCase(); take(m, { kind: 'rad', amountFrom: 'power', who: w === 'you get' ? 'controller' : (w === 'each player gets' ? 'each' : 'opponent') }); }
+  m = s.match(/they get that many rad counters/i);
+  if (m) take(m, { kind: 'rad', amountFrom: 'damage', who: 'defender' });
+  /* "they get four rad counters" — Glowing One's fixed-count
+     combat-damage form; "they" is the damaged player. */
+  m = s.match(/they get (\d+|a|an|one|two|three|four|five|six|seven) rad counters?/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'rad', n: n, who: 'defender' }); }
+  /* v73: proliferate and investigate, the keyword actions.
+     Proliferate is claimed only standing alone as the whole
+     clause (its printed form — a spell's last sentence, a
+     trigger's whole effect, a mode), never as a word inside a
+     larger sentence this vocabulary cannot fully run.
+     Investigate's "that many times" form scales with the combat
+     damage that caused it (Piper Wright) and is baked in at
+     collection like the rad forms above. */
+  m = s.match(/^proliferate\.?$/i);
+  if (m) take(m, { kind: 'proliferate' });
+  m = s.match(/investigate that many times/i);
+  if (m) take(m, { kind: 'investigate', amountFrom: 'damage' });
+  m = s.match(/\binvestigate\b/i);
+  if (m) take(m, { kind: 'investigate', n: 1 });
   m = s.match(/(each opponent discards|that player discards|target player discards|target opponent discards|each player discards|you discard) (\d+|a|an|one|two|three|four) cards?( at random)?/i);
   if (m) { const n = playNumWord(m[2]); if (n) { const w = m[1].toLowerCase(); take(m, { kind: 'discard', n: n, who: w === 'you discard' ? 'controller' : (w === 'each player discards' ? 'each' : 'opponent'), random: !!m[3] }); } }
   m = s.match(/^discard (\d+|a|an|one|two|three|four) cards?( at random)?\.?$/i);
@@ -11267,7 +11474,10 @@ function playParseStepTrigger(card) {
 const PLAY_EVENT_LABELS = {
   dies: 'dies', leaves: 'leaves-the-battlefield', attacks: 'attacks', declareAttack: 'attacks',
   combatDamage: 'combat-damage', cast: 'cast-spell', entersCreature: 'enters-the-battlefield',
-  entersLand: 'landfall', draw: 'draw', gainlife: 'gain-life', loselife: 'lose-life'
+  entersLand: 'landfall', draw: 'draw', gainlife: 'gain-life', loselife: 'lose-life',
+  /* v73: milling (rad's home event) and the combined
+     enters-or-attacks trigger (The Wise Mothman). */
+  mill: 'mill', entersOrAttacks: 'enters-or-attacks'
 };
 
 function playEventSubtypeHit(card, subtype) {
@@ -11344,6 +11554,13 @@ function playParseEventSentence(card, s) {
      comma-bearing name ("Minotaur, Roxxon CEO or another …
      creature dies"), which playSubjCrossesClause strips first. */
   else if ((m = s.match(/^when(?:ever)? (.+?) leaves the battlefield\b/i))) { if (playSubjCrossesClause(m[1], nameFull)) return null; const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'leaves' }, a); }
+  /* v73: the combined "enters or attacks" self trigger (The
+     Wise Mothman) — claimed before the single-event branches,
+     whose " or " guards would refuse it. It fires on BOTH
+     events (see playEventMatches); the card's own ETB parser
+     never sees the sentence (it starts with "whenever"), so
+     nothing double-fires. */
+  else if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' enters or attacks\\b', 'i')))) d = { event: 'entersOrAttacks', selfOnly: true };
   else if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' attacks\\b', 'i')))) d = { event: 'attacks', selfOnly: true };
   else if ((m = s.match(/^when(?:ever)? you attack\b/i))) d = { event: 'declareAttack', scope: 'yours' };
   else if ((m = s.match(/^when(?:ever)? a creature attacks you\b/i))) d = { event: 'attacks', scope: 'defender' };
@@ -11387,6 +11604,21 @@ function playParseEventSentence(card, s) {
   else if ((m = s.match(/^when(?:ever)? (you lose|a player loses|an opponent loses) life\b/i))) {
     d = { event: 'loselife', scope: m[1].toLowerCase() === 'you lose' ? 'yours' : (m[1].toLowerCase().indexOf('opponent') >= 0 ? 'opponents' : 'any') };
   }
+  /* v73: mill watchers. "One or more nonland cards are milled"
+     is the batch form (The Wise Mothman — once per mill, however
+     many cards it moved; its effect is the counters-milled
+     shape handled below). "A player / an opponent / you mill(s)
+     a (nonland) card" is the per-card form (Glowing One): one
+     firing per qualifying card milled, expanded at collection
+     time in playCollectEventItems. A mill sentence carrying a
+     zone condition ("…if this creature is in your graveyard" —
+     Infesting Radroach) is NOT claimed: its subject is not on
+     the battlefield, so no watcher could ever see it honestly. */
+  else if ((m = s.match(/^when(?:ever)? one or more nonland cards are milled\b/i))) d = { event: 'mill', scope: 'any', once: true, nonlandOnly: true };
+  else if ((m = s.match(/^when(?:ever)? (a player|an opponent|you) mills? (?:an? |one or more )?(nonland )?cards?\b/i))) {
+    if (/if this/i.test(s)) return null;
+    d = { event: 'mill', perCard: true, nonlandOnly: !!m[2], scope: m[1].toLowerCase() === 'you' ? 'yours' : (m[1].toLowerCase() === 'an opponent' ? 'opponents' : 'any') };
+  }
   else return null;
   /* the effect clause is whatever follows the event match */
   const rest0 = s.slice(m[0].length).replace(/^[\s,]+/, '').replace(/\.\s*$/, '').trim();
@@ -11404,6 +11636,21 @@ function playParseEventSentence(card, s) {
     .replace(new RegExp('^' + esc(nameFull) + ' gets\\b', 'i'), 'this creature gets')
     .replace(new RegExp('^' + esc(nameFull.split(',')[0]) + ' gets\\b', 'i'), 'this creature gets');
   let clause = clause0, guard = 0;
+  /* v73: The Wise Mothman's mill effect — "put a +1/+1 counter
+     on each of up to X target creatures, where X is the number
+     of nonland cards milled this way". The count is not a
+     number at parse time: it is baked into the stack item when
+     the mill is collected (item.millNonland) and the picks are
+     made at resolution (the human taps creatures in a panel;
+     the AI takes its biggest). The "where X is…" tail DEFINES
+     that count, so it is consumed here, not left as a partial
+     remainder. */
+  if (d.event === 'mill' && /put a \+1\/\+1 counter on each of up to X target creatures/i.test(clause)) {
+    d.effects.push({ kind: 'counters-milled' });
+    clause = clause.replace(/put a \+1\/\+1 counter on each of up to X target creatures/i, ' ')
+      .replace(/,?\s*where X is the number of nonland cards milled( this way)?/i, ' ')
+      .replace(/^[\s,]+/, '').trim();
+  }
   while (clause && guard++ < 3) {
     const parsed = playParseTriggerEffectText(clause);
     if (!parsed) break;
@@ -11506,6 +11753,23 @@ function playEventMatches(d, C, W, evt) {
       return scopeHit(d.scope);
     }
     case 'draw': case 'gainlife': case 'loselife': return scopeHit(d.scope);
+    /* v73: the combined enters-or-attacks trigger fires on
+       either event, but only for the watcher ITSELF (its own
+       entry is not its ETB — the event framework collects the
+       entry with the new permanent already on the battlefield,
+       so the self match is exact). */
+    case 'entersOrAttacks': {
+      if (evt.type !== 'enters' && evt.type !== 'attacks') return false;
+      return evt.pm && W.pm.id === evt.pm.id;
+    }
+    /* v73: a mill watcher matches the player who milled; the
+       nonland forms additionally need at least one nonland card
+       in the mill (the per-card expansion happens at
+       collection). */
+    case 'mill': {
+      if (d.nonlandOnly && !(evt.nonland > 0)) return false;
+      return scopeHit(d.scope);
+    }
   }
   return false;
 }
@@ -11519,13 +11783,35 @@ function playCollectEventItems(G, evt, watchers) {
   const recs = [];
   (watchers || []).forEach(W => {
     playParseEventTriggers(W.pm.card).forEach(d => {
-      if (d.event !== evt.type && !(evt.type === 'enters' && (d.event === 'entersCreature' || d.event === 'entersLand'))) return;
+      if (d.event !== evt.type && !(evt.type === 'enters' && (d.event === 'entersCreature' || d.event === 'entersLand')) &&
+          !(d.event === 'entersOrAttacks' && (evt.type === 'enters' || evt.type === 'attacks'))) return;
       if (!playEventMatches(d, W.who, W, evt)) return;
-      recs.push({
-        who: W.who, sourceName: W.pm.card.name, sourceCard: W.pm.card, sourcePermId: W.pm.id,
-        labelWord: PLAY_EVENT_LABELS[d.event] || 'event', effects: d.effects, partial: !!d.partial,
-        optional: !!d.optional, once: !!d.once, sentence: d.sentence
+      /* v73: effects whose amount is defined by the event
+         itself ("that many rad counters", "a number of rad
+         counters equal to its power", "investigate that many
+         times") are BAKED here, while the event's numbers are
+         in hand — combat damage dealt, the dying creature's
+         last known power — so the stack item resolves with a
+         plain count. The mill's nonland count and the damaged
+         player ride along on the record for the same reason. */
+      const baked = (d.effects || []).map(e => {
+        if (e.amountFrom === 'damage' && evt.amount != null) { const c = Object.assign({}, e); delete c.amountFrom; c.n = evt.amount; return c; }
+        if (e.amountFrom === 'power' && evt.power != null) { const c = Object.assign({}, e); delete c.amountFrom; c.n = evt.power; return c; }
+        return e;
       });
+      const rec = {
+        who: W.who, sourceName: W.pm.card.name, sourceCard: W.pm.card, sourcePermId: W.pm.id,
+        labelWord: PLAY_EVENT_LABELS[d.event] || 'event', effects: baked, partial: !!d.partial,
+        optional: !!d.optional, once: !!d.once, sentence: d.sentence,
+        millNonland: evt.type === 'mill' ? (evt.nonland || 0) : null,
+        millWho: evt.type === 'mill' ? evt.who : null,
+        defender: evt.defender || null
+      };
+      /* v73: a per-card mill watcher fires once per qualifying
+         card in the mill (Glowing One gains 1 life per nonland
+         card), not once per mill action. */
+      const times = (evt.type === 'mill' && d.perCard) ? Math.max(0, d.nonlandOnly ? (evt.nonland || 0) : (evt.total || 0)) : 1;
+      for (let ti = 0; ti < times; ti++) recs.push(rec);
     });
   });
   return recs;
@@ -11561,7 +11847,10 @@ function playProcessEvents(G) {
     const item = {
       kind: 'trigger', who: r.who, sourceName: r.sourceName, sourceCard: r.sourceCard, sourcePermId: r.sourcePermId,
       label: r.sourceName + '’s ' + r.labelWord + ' trigger',
-      effects: r.effects, target: null, partial: !!r.partial
+      effects: r.effects, target: null, partial: !!r.partial,
+      /* v73: the mill context the counters-milled effect and
+         the defender-scaled rad effects resolve from. */
+      millNonland: r.millNonland, millWho: r.millWho, defender: r.defender
     };
     item.needsTarget = item.effects.some(playEffectNeedsTarget);
     if (!G.stack) G.stack = [];
@@ -11632,11 +11921,16 @@ function playEffectNeedsTarget(e) {
   if (e.kind === 'exile-linked') return true; /* v72 */
   if (e.kind === 'tap' || e.kind === 'untap') return true; /* v70 */
   if (e.kind === 'damage') return e.target === 'any' || e.target === 'creature' || e.target === 'player';
+  /* v73: "target player gets N rad counters" (The Master,
+     Transcendent) targets a player, collected like damage's. */
+  if (e.kind === 'rad') return e.who === 'targetPlayer';
   return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump') && e.target === 'creature';
 }
 /* Does this effect (a spell's, or a chosen modal mode's) need a
    target chosen at cast time? */
 function playSpellNeedsTarget(e) {
+  /* v73: an X spell needs a target when any of its clauses does. */
+  if (e && e.kind === 'xspell') return (e.effects || []).some(playEffectNeedsTarget);
   return playEffectNeedsTarget(e);
 }
 
@@ -11668,6 +11962,14 @@ function playDescribeEffect(e) {
   if (e.kind === 'counters-minus-each') return 'put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + ' on each creature in a group'; /* v72 */
   if (e.kind === 'reanimate') return 'return a card from a graveyard to ' + (e.dest === 'battlefield' ? 'the battlefield' : 'its owner’s hand'); /* v72 */
   if (e.kind === 'search') return 'search for ' + (e.upTo ? 'up to ' : '') + e.count + ' ' + playSearchFilterNoun(e.filter) + ' card' + (e.count > 1 ? 's' : '');
+  /* v73 kinds */
+  if (e.kind === 'rad') return (e.who === 'each' ? 'each player gets ' : e.who === 'opponent' ? 'each opponent gets ' : e.who === 'targetPlayer' ? 'target player gets ' : e.who === 'defender' ? 'the damaged player gets ' : 'get ') +
+    (e.amountFrom ? 'a number of' : (e.xScale ? 'X' : e.n)) + ' rad counter' + (e.n === 1 && !e.xScale ? '' : 's');
+  if (e.kind === 'proliferate') return 'proliferate';
+  if (e.kind === 'investigate') return 'investigate' + (e.amountFrom ? ' that many times' : (e.n && e.n > 1 ? ' ' + e.n + ' times' : '')) + ' (create a Clue token)';
+  if (e.kind === 'counters-milled') return 'put a +1/+1 counter on each of up to X target creatures (X = the nonland cards milled)';
+  if (e.kind === 'radmill') return 'mill for your rad counters, losing life and shedding a counter per nonland card milled';
+  if (e.kind === 'setbase') return 'creatures you control have base power and toughness X/X until end of turn';
   if (e.kind === 'counter') return e.soft ? 'counter a spell unless its controller pays {' + e.soft.generic + '}' : 'counter a spell';
   return 'an effect';
 }
@@ -11680,6 +11982,7 @@ function playTriggerHasLegalTarget(G, item) {
   const eff = (item.effects || []).find(playEffectNeedsTarget);
   if (!eff) return true;
   if (eff.kind === 'damage' && eff.target !== 'creature') return true; // a player is always there
+  if (eff.kind === 'rad') return true; /* v73: a player is always there */
   /* v69: spec-targeted removal — any permanent matching the spec
      that is also a legal target for this source. */
   if (eff.spec) {
@@ -11712,6 +12015,9 @@ function playAiTriggerTarget(G, who, effects, sourceCard) {
       .sort((a, b) => (b.card.cmc - a.card.cmc) || (playEffPower(b) - playEffPower(a)));
     return victims.length ? { kind: 'perm', player: foeKey, permId: victims[0].id } : null;
   }
+  /* v73: rad counters go on the ENEMY — rad mills their library
+     and costs them life, so the AI hands them to the foe. */
+  if (eff.kind === 'rad') return { kind: 'player', player: foeKey };
   if (eff.kind === 'counters' || eff.kind === 'pump') {
     const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
       playTargetLegal(G, who, sourceCard, who, pm).ok)
@@ -11827,6 +12133,142 @@ function playResolveReanimateAi(G, item, e) {
   }
 }
 
+/* v73: materialise an X-scaling effect with the chosen X the
+   stack item carries. Parsers store PER-X amounts (n / amount
+   are the amount per point of X; p / t likewise for pumps —
+   Nuclear Fallout's "twice -X/-X" stores -2 per X) plus xScale,
+   or halfX for the Contaminated Drink shape ("half X, rounded
+   up"). The chosen value also rides as e.xv for effects that
+   set something TO X (Biomass Mutation's base P/T). Non-X
+   effects pass through as the same object. */
+function playMatEffect(e, xValue) {
+  if (!e || (e.xScale == null && !e.halfX)) return e;
+  const x = Math.max(0, xValue || 0);
+  const c = Object.assign({}, e);
+  c.xv = x;
+  if (e.halfX) { c.n = Math.ceil(x / 2); return c; }
+  const mult = x * (e.xScale || 1);
+  if (e.kind === 'pump' || e.kind === 'pumpall') {
+    if (c.p != null) c.p = c.p * mult;
+    if (c.t != null) c.t = c.t * mult;
+  } else {
+    if (c.n != null) c.n = c.n * mult;
+    if (c.amount != null) c.amount = c.amount * mult;
+  }
+  return c;
+}
+
+/* v73: everything proliferate can add to right now — permanents
+   carrying +1/+1 or -1/-1 counters (the kinds the engine tracks
+   on permanents) and players carrying counters (rad). One
+   entry per object with the kinds it already has: proliferate
+   adds one more of EACH kind already there. */
+function playProliferateObjects(G) {
+  const out = [];
+  ['you', 'ai'].forEach(w => {
+    const P = G.players[w];
+    P.battlefield.forEach(pm => {
+      const kinds = [];
+      if ((pm.counters || 0) > 0) kinds.push('plus');
+      if ((pm.minusCounters || 0) > 0) kinds.push('minus');
+      if (kinds.length) out.push({ key: 'perm:' + w + ':' + pm.id, type: 'perm', player: w, permId: pm.id, name: pm.card.name, kinds: kinds });
+    });
+    Object.keys(playPlayerCounters(P)).forEach(kind => {
+      if (P.counters[kind] > 0) out.push({ key: 'player:' + w + ':' + kind, type: 'player', player: w, counterKind: kind, name: P.name + ' (' + kind + ' counters)', kinds: [kind] });
+    });
+  });
+  return out;
+}
+
+/* v73: apply a proliferate to the chosen objects (by key). */
+function playApplyProliferate(G, who, chosenKeys, label) {
+  const objs = playProliferateObjects(G).filter(o => chosenKeys.indexOf(o.key) >= 0);
+  if (!objs.length) { playLog(G, label + ': proliferate — nothing chosen had counters to add to.'); return; }
+  const names = [];
+  objs.forEach(o => {
+    if (o.type === 'perm') {
+      const pm = G.players[o.player].battlefield.find(x => x.id === o.permId);
+      if (!pm) return;
+      if (o.kinds.indexOf('plus') >= 0) pm.counters += 1;
+      if (o.kinds.indexOf('minus') >= 0) pm.minusCounters = (pm.minusCounters || 0) + 1;
+      names.push(pm.card.name);
+    } else {
+      playPlayerCounters(G.players[o.player])[o.counterKind] += 1;
+      names.push(G.players[o.player].name + '’s ' + o.counterKind + ' counters');
+    }
+  });
+  playLog(G, label + ': proliferated — ' + names.join(', ') + ' each gained another counter of each kind already there.');
+  playSweepDeaths(G);
+  playCheckEnd(G);
+}
+
+/* v73: the AI's proliferate heuristic (stated in "How it
+   plays"): its own permanents carrying +1/+1 counters, and the
+   HUMAN player's rad counters — more rad mills the human's
+   library and costs them life, which is good for the
+   proliferator. It never grows the human's creatures and never
+   adds -1/-1 counters to its own (an object holding only
+   -1/-1 counters is left alone). */
+function playAiProliferatePick(G, who) {
+  const foe = who === 'you' ? 'ai' : 'you';
+  return playProliferateObjects(G).filter(o => {
+    if (o.type === 'perm') return o.player === who && o.kinds.indexOf('plus') >= 0;
+    return o.player === foe && o.counterKind === 'rad';
+  }).map(o => o.key);
+}
+
+/* v73: the human finished choosing for a proliferate (the Done
+   button in the chooser panel) — apply and keep draining. */
+function playFinishProliferate(G) {
+  const pend = G.pendingProliferate;
+  if (!pend) return { ok: false, reason: 'No proliferate is waiting.' };
+  G.pendingProliferate = null;
+  playApplyProliferate(G, pend.who, pend.chosen.slice(), pend.label);
+  playResolveStack(G);
+  return { ok: true };
+}
+
+function playProliferateToggle(G, key) {
+  const pend = G.pendingProliferate;
+  if (!pend) return;
+  const ix = pend.chosen.indexOf(key);
+  if (ix >= 0) pend.chosen.splice(ix, 1); else pend.chosen.push(key);
+}
+
+/* v73: one of the human's picks for The Wise Mothman's mill
+   trigger — a +1/+1 counter on the tapped creature. "Up to X"
+   means stopping early is legal: the panel's Done button calls
+   playFinishMillPick. */
+function playApplyMillPick(G, target) {
+  const pend = G.pendingMillPick;
+  if (!pend) return { ok: false, reason: 'No mill pick is waiting.' };
+  const owner = G.players[target.player];
+  const pm = owner ? owner.battlefield.find(x => x.id === target.permId) : null;
+  if (!pm || !pm.card.isCreature) return { ok: false, reason: 'That is not a creature.' };
+  const legal = playTargetLegal(G, pend.who, pend.sourceCard, target.player, pm);
+  if (!legal.ok) return { ok: false, reason: legal.reason };
+  pm.counters += 1;
+  pend.remaining -= 1;
+  pend.picked = (pend.picked || 0) + 1;
+  playLog(G, pend.label + ': a +1/+1 counter goes on ' + pm.card.name + (pend.remaining > 0 ? ' (' + pend.remaining + ' left to place)' : '') + '.');
+  if (pend.remaining <= 0) {
+    G.pendingMillPick = null;
+    playSweepDeaths(G);
+    playCheckEnd(G);
+    playResolveStack(G);
+  }
+  return { ok: true };
+}
+
+function playFinishMillPick(G) {
+  const pend = G.pendingMillPick;
+  if (!pend) return { ok: false, reason: 'No mill pick is waiting.' };
+  G.pendingMillPick = null;
+  playLog(G, pend.label + ': ' + (pend.picked ? 'finished placing counters.' : 'no counters placed.'));
+  playResolveStack(G);
+  return { ok: true };
+}
+
 function playResolveTriggerEffects(G, item) {
   const P = G.players[item.who];
   /* v72: reanimation effects resolve LAST in the item (they
@@ -11834,7 +12276,11 @@ function playResolveTriggerEffects(G, item) {
      on the trigger should already have happened). */
   const mainEffects = (item.effects || []).filter(e => e.kind !== 'reanimate');
   const reanimateEffects = (item.effects || []).filter(e => e.kind === 'reanimate');
-  mainEffects.forEach(e => {
+  mainEffects.forEach(rawE => {
+    /* v73: an X-scaling effect is materialised with the stack
+       item's chosen X before it resolves (non-X effects pass
+       through untouched). */
+    const e = playMatEffect(rawE, item.xValue);
     if (e.kind === 'draw') {
       /* v72: "each player draws" / "each opponent draws" fan
          out; a plain draw is the controller's, as before. */
@@ -11928,11 +12374,101 @@ function playResolveTriggerEffects(G, item) {
         playLoseLife(G, v, e.amount);
       });
     } else if (e.kind === 'mill') {
+      /* v73: through playMillCards, so mill watchers (Mothman,
+         Glowing One) see spell- and trigger-caused mills too —
+         the records process at this resolver's closing sweep. */
       const victim = e.who === 'opponent' ? (item.who === 'you' ? 'ai' : 'you') : item.who;
       const VP = G.players[victim];
-      let milled = 0;
-      for (let i = 0; i < e.n && VP.library.length; i++) { VP.graveyard.push(VP.library.pop()); milled++; }
-      playLog(G, item.label + ': ' + VP.name + ' milled ' + milled + ' card' + (milled === 1 ? '' : 's') + ' (top of the library into the graveyard — milling is not drawing).');
+      const milledCards = playMillCards(G, victim, e.n);
+      playLog(G, item.label + ': ' + VP.name + ' milled ' + milledCards.length + ' card' + (milledCards.length === 1 ? '' : 's') + ' (top of the library into the graveyard — milling is not drawing).');
+    } else if (e.kind === 'rad') {
+      /* v73: rad counters land on players. The targeted form
+         resolves against the target chosen when the trigger
+         went on the stack; the scaling forms were baked to a
+         plain count at collection (see playCollectEventItems). */
+      const foe = item.who === 'you' ? 'ai' : 'you';
+      let victims = [];
+      if (e.who === 'each') victims = [item.who, foe];
+      else if (e.who === 'opponent') victims = [foe];
+      else if (e.who === 'targetPlayer') victims = (item.target && item.target.kind === 'player') ? [item.target.player] : [];
+      else if (e.who === 'defender') victims = item.defender ? [item.defender] : [];
+      else if (e.who === 'eventPlayer') victims = item.millWho ? [item.millWho] : (item.defender ? [item.defender] : []);
+      else victims = [item.who];
+      if (!victims.length || !(e.n > 0)) { playLog(G, item.label + ' fizzled — its target was already gone.'); return; }
+      victims.forEach(v => playAddPlayerCounter(G, v, 'rad', e.n));
+    } else if (e.kind === 'radmill') {
+      /* v73: the rad phase trigger itself (playFireRadTrigger):
+         mill one card per rad counter, then for each nonland
+         card milled this way, lose 1 life and remove one rad
+         counter — the printed rad rules, in order. The mill
+         goes through playMillCards, so mill watchers fire from
+         the radiation too (that's the Mothman chain). */
+      const radNow = playGetPlayerCounter(P, 'rad');
+      if (!radNow) { playLog(G, item.label + ': no rad counters left — nothing happens.'); return; }
+      const milled = playMillCards(G, item.who, radNow);
+      const nonland = milled.filter(c => !c.isLand);
+      playLog(G, item.label + ': ' + P.name + ' milled ' + milled.length + ' card' + (milled.length === 1 ? '' : 's') + ' for ' + radNow + ' rad counter' + (radNow === 1 ? '' : 's') +
+        (milled.length ? ' (' + milled.map(c => c.name).join(', ') + ')' : '') + '.');
+      nonland.forEach(c => {
+        playLoseLife(G, item.who, 1);
+        const left = playRemovePlayerCounter(G, item.who, 'rad', 1);
+        playLog(G, 'Radiation: the nonland card ' + c.name + ' cost ' + P.name + ' 1 life (' + P.life + ' left) and a rad counter (' + left + ' left).');
+      });
+      if (!nonland.length && milled.length) playLog(G, 'Only land cards were milled — no life lost and no rad counters removed.');
+    } else if (e.kind === 'proliferate') {
+      /* v73: proliferate is a CHOICE — the human picks in a
+         panel (the stack drain pauses on G.pendingProliferate);
+         the AI uses its stated heuristic. */
+      const objs = playProliferateObjects(G);
+      if (!objs.length) { playLog(G, item.label + ': proliferate — nothing on the table has counters to add to.'); return; }
+      if (item.who === 'ai') {
+        playApplyProliferate(G, 'ai', playAiProliferatePick(G, 'ai'), item.label);
+      } else {
+        G.pendingProliferate = {
+          who: item.who, label: item.label, sourceName: item.sourceName,
+          chosen: objs.length <= 6 ? objs.map(o => o.key) : []
+        };
+        playLog(G, item.label + ': proliferate — choose which permanents and players get another counter of each kind already there.');
+      }
+    } else if (e.kind === 'investigate') {
+      /* v73: investigate creates Clue tokens — real artifact
+         tokens whose printed activated ability works through
+         the v70 system (see playMakeClueCard). */
+      const watchers = playEventWatchers(G);
+      const nClues = e.n || 0;
+      for (let i = 0; i < nClues; i++) {
+        const tpm = playNewPerm(G, playMakeClueCard());
+        P.battlefield.push(tpm);
+        playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: item.who, pm: tpm, card: tpm.card }, watchers));
+      }
+      if (nClues) playLog(G, item.label + ': ' + P.name + ' investigated — ' + nClues + ' Clue token' + (nClues === 1 ? '' : 's') + ' created (tap a Clue in a main phase to pay {2}, sacrifice it and draw a card).');
+    } else if (e.kind === 'counters-milled') {
+      /* v73: The Wise Mothman's mill trigger — one +1/+1
+         counter for each of up to X target creatures, X = the
+         nonland cards milled by the mill that caused this
+         trigger (baked onto the item at collection). The human
+         taps the creatures in a panel; the AI takes its biggest
+         creatures. */
+      const x = item.millNonland || 0;
+      if (x <= 0) { playLog(G, item.label + ': no nonland cards were milled, so there are no counters to hand out.'); return; }
+      if (item.who === 'ai') {
+        const own = P.battlefield.filter(pm => pm.card.isCreature).sort((a, b) => playEffPower(b) - playEffPower(a)).slice(0, x);
+        own.forEach(pm => { pm.counters += 1; });
+        playLog(G, item.label + ': the Practice AI put a +1/+1 counter on ' + (own.length ? own.map(pm => pm.card.name).join(', ') : 'nothing (it has no creatures)') + '.');
+      } else {
+        G.pendingMillPick = { who: item.who, remaining: x, picked: 0, label: item.label, sourceName: item.sourceName, sourceCard: item.sourceCard };
+        playLog(G, item.label + ': ' + x + ' nonland card' + (x === 1 ? ' was' : 's were') + ' milled — tap up to ' + x + ' creature' + (x === 1 ? '' : 's') + ' to give each a +1/+1 counter.');
+      }
+    } else if (e.kind === 'setbase') {
+      /* v73: Biomass Mutation — base P/T is set (not pumped):
+         the override replaces the printed numbers until
+         cleanup, and counters / pumps / anthems still apply on
+         top, as the rules have it. Only creatures on the
+         battlefield at resolution are set — one that enters
+         later keeps its printed numbers. */
+      let hits = 0;
+      P.battlefield.forEach(pm => { if (pm.card.isCreature) { pm.baseP = e.xv || 0; pm.baseT = e.xv || 0; hits++; } });
+      playLog(G, item.label + ': creatures ' + P.name + ' controls have base power and toughness ' + (e.xv || 0) + '/' + (e.xv || 0) + ' until end of turn (' + hits + ' creature' + (hits === 1 ? '' : 's') + ' set).');
     } else if (e.kind === 'pump') {
       const tgt = e.target === 'self'
         ? P.battlefield.find(x => x.id === item.sourcePermId)
@@ -11948,8 +12484,16 @@ function playResolveTriggerEffects(G, item) {
         playLog(G, item.label + ' fizzled — its target was already gone.');
       }
     } else if (e.kind === 'pumpall') {
-      P.battlefield.forEach(pm => { if (pm.card.isCreature) { pm.pumpP += e.p; pm.pumpT += e.t; } });
-      playLog(G, item.label + ': creatures ' + P.name + ' controls get +' + e.p + '/+' + e.t + ' until end of turn.');
+      /* v73: e.all is the "each creature" scope (Nuclear
+         Fallout's -X/-X hits BOTH battlefields); the plain
+         shape is the controller's creatures, as before. */
+      if (e.all) {
+        ['you', 'ai'].forEach(w => G.players[w].battlefield.forEach(pm => { if (pm.card.isCreature) { pm.pumpP += e.p; pm.pumpT += e.t; } }));
+        playLog(G, item.label + ': every creature gets ' + (e.p >= 0 ? '+' : '') + e.p + '/' + (e.t >= 0 ? '+' : '') + e.t + ' until end of turn.');
+      } else {
+        P.battlefield.forEach(pm => { if (pm.card.isCreature) { pm.pumpP += e.p; pm.pumpT += e.t; } });
+        playLog(G, item.label + ': creatures ' + P.name + ' controls get +' + e.p + '/+' + e.t + ' until end of turn.');
+      }
     } else if (e.kind === 'counters-minus') {
       const tgt = e.target === 'self'
         ? P.battlefield.find(x => x.id === item.sourcePermId)
@@ -12042,6 +12586,8 @@ function playResolveTriggerEffects(G, item) {
      G.pendingGravePick (the stack drain halts on it). */
   reanimateEffects.forEach(e => {
     if (G.pendingGravePick) return;
+    if (G.pendingProliferate) return; /* v73 */
+    if (G.pendingMillPick) return; /* v73 */
     const cands = playGraveCandidates(G, e, item.who);
     if (!cands.length) { playLog(G, item.label + ' — no matching card in a graveyard to return.'); return; }
     if (item.who === 'ai') { playResolveReanimateAi(G, item, e); return; }
@@ -12065,11 +12611,13 @@ function playResolveStackItem(G, item) {
   if (item.kind === 'trigger' || item.kind === 'ability') { playResolveTriggerEffects(G, item); return; } /* v70: activated abilities resolve through the same effect vocabulary */
   const who = item.who, card = item.card, P = G.players[who];
   if (item.commander) {
-    const pm = playEnterPermanent(G, who, card, item.target);
+    const pm = playEnterPermanent(G, who, card, item.target, item.xValue);
     pm.isCommander = true;
     P.commanderPermId = pm.id;
   } else if (item.isPerm) {
-    const enteredPm = playEnterPermanent(G, who, card, item.target);
+    /* v73: the chosen X rides along — "enters with X +1/+1
+       counters" reads it in playEnterPermanent. */
+    const enteredPm = playEnterPermanent(G, who, card, item.target, item.xValue);
     /* v70: a split permanent (a Duskmourn Room) enters as the
        chosen FACE; the physical card is the whole split card,
        which is what later leaves to the graveyard / exile /
@@ -12293,11 +12841,27 @@ function playResolveSpellEffect(G, who, card, item) {
   }
   if (effect.kind === 'counter') { playResolveCounterItem(G, item); return false; }
   if (effect.kind === 'search') return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : (item.wholeCard || card)); /* v70: wholeCard, as in playResolveStackItem */
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry'].indexOf(effect.kind) >= 0) {
+  /* v73: an X spell — its clauses resolve through the shared
+     trigger resolver on a pseudo-item carrying the chosen X;
+     unparsed clauses stay a logged manual note. */
+  if (effect.kind === 'xspell') {
+    playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: effect.effects, target: item.target || null, partial: false, xValue: item.xValue });
+    if (effect.partial && effect.restText) {
+      playLog(G, 'Part of ' + card.name + ' is not auto-run — resolve it manually from the card text: ' + effect.restText);
+    }
+    return false;
+  }
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'rad', 'proliferate', 'investigate'].indexOf(effect.kind) >= 0) {
     playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [effect], target: item.target || null, partial: false });
     return false;
   }
   playApplyEffect(G, who, card, effect, item.target);
+  /* v73: printed riders the vocabulary runs as a follow-up
+     (Atomize's "Proliferate.", Deduce's "Investigate.") resolve
+     through the same pipeline, after the spell's main effect. */
+  if (effect.after && effect.after.length) {
+    playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: effect.after, target: null, partial: false });
+  }
   if (effect.partial && effect.restText) {
     playLog(G, 'Part of ' + card.name + ' is not auto-run — resolve it manually from the card text: ' + effect.restText);
   }
@@ -12362,6 +12926,8 @@ function playResolveStack(G) {
     playResolveStackItem(G, item);
     if (G.pendingStackTarget) return 'target';
     if (G.pendingGravePick) return 'gravepick'; /* v72 */
+    if (G.pendingProliferate) return 'proliferate'; /* v73 */
+    if (G.pendingMillPick) return 'millpick'; /* v73 */
     if (G.pendingLook) return 'look';
     if (G.pendingDiscard) return 'discard'; /* v68 */
     if (G.pendingSearch) return 'search'; /* v69 */
@@ -12437,7 +13003,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -12446,7 +13012,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -12476,10 +13042,16 @@ function playDrawStep(G, who) {
        itself) and drain with them. */
     playProcessEvents(G);
     playFireStepTriggers(G, 'draw');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { G.beginPaused = 'main1'; return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) { G.beginPaused = 'main1'; return; }
   }
   G.beginPaused = null;
-  if (!G.winner) { G.step = 'main1'; playLog(G, 'First main phase.'); }
+  if (!G.winner) {
+    G.step = 'main1'; playLog(G, 'First main phase.');
+    /* v73: the beginning of the precombat main phase is when
+       rad counters do their work (they may pause the turn on a
+       human mill pick — playFireRadTrigger marks it). */
+    playFireRadTrigger(G, who);
+  }
 }
 
 /* Resume a beginning phase that paused on a human target / look
@@ -12490,6 +13062,9 @@ function playContinueBeginTurn(G) {
   G.beginPaused = null;
   if (stage === 'draw') playDrawStep(G, G.active);
   else if (stage === 'main1' && !G.winner) { G.step = 'main1'; playLog(G, 'First main phase.'); }
+  /* v73: stage 'rad' — the turn is already in its first main
+     phase; the rad trigger (or a mill pick it caused) has
+     settled, so there is nothing left to resume. */
 }
 
 /* A simple token creature card, in the same shape playNormalizeCard
@@ -12547,6 +13122,27 @@ function playMakeTokenCard(p, t, typeName, opts) {
     isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null,
     firstStrike: keywords.indexOf('first strike') >= 0, doubleStrike: keywords.indexOf('double strike') >= 0,
     keywords: keywords, protection: (opts.protection || []).slice(),
+    equipGrants: { keywords: [], protection: [] }, statics: []
+  };
+}
+
+/* v73: a Clue token, in the same normalised shape. Its oracle
+   text IS its printed ability — "{2}, Sacrifice this token:
+   Draw a card" — so the v70 activated-ability system runs it
+   unchanged (the "this token" self-sacrifice cost shape is
+   claimed in playParseActivatedCost). A Clue is not a creature:
+   no summoning sickness, and it never attacks. */
+function playMakeClueCard() {
+  return {
+    name: 'Clue token', manaCost: '', cost: { generic: 0, pips: [], x: 0 }, cmc: 0,
+    typeLine: 'Token Artifact — Clue',
+    oracleText: '{2}, Sacrifice this token: Draw a card.',
+    power: null, toughness: null, image: '', imageLarge: '', colors: [],
+    isLand: false, isCreature: false, isLegendary: false, isEquipment: false,
+    isArtifact: true, isEnchantment: false, isInstant: false, isSorcery: false,
+    isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null,
+    firstStrike: false, doubleStrike: false,
+    keywords: [], protection: [],
     equipGrants: { keywords: [], protection: [] }, statics: []
   };
 }
@@ -12669,6 +13265,14 @@ function playParseActivatedCost(costText) {
       const isSelf = phrase.indexOf('this ') === 0;
       const isAnother = phrase.indexOf('another ') === 0;
       const noun = phrase.replace(/^(this|a|an|another) /, '').replace(/s$/, '');
+      /* v73: "Sacrifice this token" (a Clue's printed ability)
+         is a self-sacrifice — the token is the permanent the
+         ability lives on. */
+      if (noun === 'token' && isSelf) {
+        out.sacrifice = { scope: 'self', types: null };
+        out.parts.push('Sacrifice this token');
+        continue;
+      }
       if (!(noun in PLAY_SAC_NOUNS)) return null; // "Sacrifice a Treasure", "Sacrifice a Food"… stay manual
       out.sacrifice = { scope: isSelf ? 'self' : (isAnother ? 'another' : 'any'), types: noun === 'permanent' ? null : [noun] };
       out.parts.push('Sacrifice ' + (isSelf ? 'this ' + noun : (isAnother ? 'another ' : 'a ') + noun));
@@ -12972,8 +13576,72 @@ function playNewPlayer(name, cards, life) {
   return {
     name: name, life: life || 20, library: cards.slice(), hand: [], battlefield: [], graveyard: [], exile: [],
     landsPlayed: 0, lost: false,
-    commandZone: null, commanderCasts: 0, commanderPermId: null, cmdrDmgFrom: {}
+    commandZone: null, commanderCasts: 0, commanderPermId: null, cmdrDmgFrom: {},
+    /* v73: counters ON THE PLAYER (rad now; the framework is
+       general so energy / poison can ride it later). A plain
+       { kind: count } map — absent kind = 0. */
+    counters: {}
   };
+}
+
+/* ================= v73 (Play abilities batch 8): player
+   counters, rad, proliferate, investigate / Clues, X costs
+   =================
+   The mechanics Jakson's Fallout decks actually run on. Player
+   counters live on the player object (P.counters) and show in
+   the player bar. RAD counters follow the printed rules: at
+   the beginning of the controller's precombat main phase they
+   mill that many cards, and for each nonland card milled that
+   way the player loses 1 life and removes one rad counter —
+   implemented as a step-style trigger through the stack
+   (playFireRadTrigger, fired when a turn enters its first main
+   phase). MILLING is an event in the v68 framework now
+   (playMillCards queues it wherever milling happens — rad, mill
+   effects, spells), which is what The Wise Mothman's "whenever
+   one or more nonland cards are milled" watches; Mothman's own
+   "enters or attacks" is a combined descriptor in the event
+   parser. PROLIFERATE is a choice, so a human's proliferate
+   pauses on a chooser panel (pre-checked when there are few
+   counter-bearing objects); the AI proliferates its own
+   countered permanents and the HUMAN's rad counters (more rad
+   hurts the human — stated in "How it plays"). INVESTIGATE
+   creates real Clue tokens whose printed activated ability
+   ("{2}, Sacrifice this token: Draw a card") runs through the
+   v70 activated-ability system — "this token" is a self-
+   sacrifice cost shape there now. X COSTS: the caster picks X
+   (the human in a stepper panel, the AI the biggest it can pay
+   up to a cap), the planner pays generic X on top of the base
+   cost, and the chosen value rides the stack item (item.xValue)
+   into every effect that scales with it, plus "enters with X
+   +1/+1 counters" through playEnterPermanent. */
+
+/* The player's counter map, lazily initialised (harness fakes
+   and older game objects may not carry one). */
+function playPlayerCounters(P) {
+  if (!P.counters) P.counters = {};
+  return P.counters;
+}
+
+function playGetPlayerCounter(P, kind) {
+  return (P && P.counters && P.counters[kind]) || 0;
+}
+
+/* Give a player N counters of a kind (rad is the only kind this
+   batch produces). Logged — a counter appearing silently is how
+   a player loses track of why they're milling. */
+function playAddPlayerCounter(G, who, kind, n) {
+  if (!n) return;
+  const P = G.players[who];
+  const c = playPlayerCounters(P);
+  c[kind] = (c[kind] || 0) + n;
+  playLog(G, P.name + ' got ' + n + ' ' + kind + ' counter' + (n === 1 ? '' : 's') + ' (' + c[kind] + ' total).');
+}
+
+function playRemovePlayerCounter(G, who, kind, n) {
+  const P = G.players[who];
+  const c = playPlayerCounters(P);
+  c[kind] = Math.max(0, (c[kind] || 0) - n);
+  return c[kind];
 }
 
 /* The library's TOP is its LAST element (draw = pop). v68: each
@@ -12996,6 +13664,62 @@ function playDraw(G, who, n) {
   }
 }
 
+/* v73: mill N cards off a player's library into their graveyard
+   and queue the MILL event (the v68 framework's newest event
+   family). Every mill in the game routes through here — the rad
+   phase trigger, "target player mills N" effects, spells — so
+   "whenever a player mills…" watchers (The Wise Mothman, Glowing
+   One) see all of it. Watchers are the battlefield as it stands
+   at the moment of the mill. The records queue only; callers
+   process them at their next sweep, like draws. Returns the
+   milled cards (top first). */
+function playMillCards(G, who, n) {
+  const P = G.players[who];
+  const watchers = playEventWatchers(G);
+  const milled = [];
+  for (let i = 0; i < n && P.library.length; i++) {
+    const c = P.library.pop();
+    P.graveyard.push(c);
+    milled.push(c);
+  }
+  if (milled.length) {
+    const nonland = milled.filter(c => !c.isLand).length;
+    playQueueEventItems(G, playCollectEventItems(G,
+      { type: 'mill', who: who, cards: milled, total: milled.length, nonland: nonland }, watchers));
+  }
+  return milled;
+}
+
+/* v73: the rad-counter phase trigger. At the beginning of a
+   player's precombat main phase, that player's rad counters go
+   on the stack as one trigger: mill that many cards, then for
+   each nonland card milled this way, lose 1 life and remove
+   one rad counter (the printed rad rules). Fired from the two
+   places a turn enters its first main phase (playDrawStep's
+   tail and playContinueBeginTurn); a game-start keep/mulligan
+   can never have rad counters yet, so those entries need no
+   hook. If resolution pauses on a human choice (a Mothman mill
+   pick), G.beginPaused = 'rad' holds the turn there and
+   playContinueBeginTurn simply lets go — the step is already
+   main1. */
+function playFireRadTrigger(G, who) {
+  const P = G.players[who];
+  const rad = playGetPlayerCounter(P, 'rad');
+  if (!rad || G.winner) return;
+  if (!G.stack) G.stack = [];
+  const item = {
+    kind: 'trigger', who: who, sourceName: 'Rad counters', sourceCard: null, sourcePermId: null,
+    label: P.name + '’s rad counters',
+    effects: [{ kind: 'radmill' }], target: null, partial: false, needsTarget: false
+  };
+  G.stack.push(item);
+  playLog(G, 'On the stack: ' + item.label + ' (' + rad + ' rad counter' + (rad === 1 ? '' : 's') + ' — mill ' + rad + ', then lose 1 life and remove a rad counter for each nonland card milled).');
+  playResolveStack(G);
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick) {
+    G.beginPaused = 'rad';
+  }
+}
+
 function playNewGame(youCards, aiCards, opts) {
   opts = opts || {};
   const commander = opts.mode === 'commander';
@@ -13015,7 +13739,12 @@ function playNewGame(youCards, aiCards, opts) {
     /* v72: "exile … until this leaves" links (the exiled card +
        the source permanent holding it), and the graveyard pick
        an ETB reanimation trigger pauses on for the human. */
-    linkedExiles: [], pendingGravePick: null
+    linkedExiles: [], pendingGravePick: null,
+    /* v73: a proliferate waiting on the human's choice of what
+       gets another counter, and The Wise Mothman's mill trigger
+       waiting on the human's picks of which creatures get the
+       +1/+1 counters the mill earned. */
+    pendingProliferate: null, pendingMillPick: null
   };
   if (commander) {
     if (opts.youCommander) G.players.you.commandZone = opts.youCommander;
@@ -13073,7 +13802,7 @@ function playStartTurn(G, who) {
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { G.beginPaused = 'draw'; return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) { G.beginPaused = 'draw'; return; }
   playDrawStep(G, who);
 }
 
@@ -13104,8 +13833,12 @@ function playNewPerm(G, card) {
   };
 }
 
-function playEffPower(pm) { return (pm.card.power || 0) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.staticP || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
-function playEffToughness(pm) { return (pm.card.toughness || 0) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.staticT || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
+/* v73: pm.baseP / pm.baseT are a base-power/toughness SETTING
+   (Biomass Mutation) — while set they replace the printed
+   numbers, and pumps / equipment / statics / counters still
+   apply on top, as the rules have it. Cleared at cleanup. */
+function playEffPower(pm) { return (pm.baseP != null ? pm.baseP : (pm.card.power || 0)) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.staticP || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
+function playEffToughness(pm) { return (pm.baseT != null ? pm.baseT : (pm.card.toughness || 0)) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.staticT || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
 
 /* Recompute every creature's equipment bonus from the current
    attachments. Called whenever an attachment changes or a permanent
@@ -13159,9 +13892,14 @@ function playRemovePerm(G, who, pm, dest) {
      real rule), so it collects leaves records only. */
   if (pm.card.isCreature) {
     const watchers = G._sweepWatchers || playEventWatchers(G);
-    playQueueEventItems(G, playCollectEventItems(G, { type: 'leaves', who: who, pm: pm, card: pm.card }, watchers));
+    /* v73: the event carries the permanent's last known power
+       — a dies trigger can scale with it ("a number of rad
+       counters equal to its power", Feral Ghoul) and the power
+       is gone once the permanent has left. */
+    const lastPower = playEffPower(pm);
+    playQueueEventItems(G, playCollectEventItems(G, { type: 'leaves', who: who, pm: pm, card: pm.card, power: lastPower }, watchers));
     if (dest === 'graveyard' && !pm.isCommander) {
-      playQueueEventItems(G, playCollectEventItems(G, { type: 'dies', who: who, pm: pm, card: pm.card }, watchers));
+      playQueueEventItems(G, playCollectEventItems(G, { type: 'dies', who: who, pm: pm, card: pm.card, power: lastPower }, watchers));
     }
   }
   P.battlefield.forEach(x => { if (x.attachedTo === pm.id) x.attachedTo = null; });
@@ -13413,7 +14151,7 @@ function playPlayLand(G, who, handIdx) {
    it. A look/scry effect for the human pauses the game in
    G.pendingLook until he orders the cards; the AI just keeps the
    order. Returns the new permanent. */
-function playEnterPermanent(G, who, card, target) {
+function playEnterPermanent(G, who, card, target, xValue) {
   const P = G.players[who];
   const pm = playNewPerm(G, card);
   P.battlefield.push(pm);
@@ -13430,6 +14168,14 @@ function playEnterPermanent(G, who, card, target) {
   const triggerEffects = [];
   etb.forEach(e => {
     if (e.kind === 'counters-self') {
+      /* v73: the X form — the count is the X chosen when this
+         permanent was cast (0 when it arrived any other way). */
+      if (e.xCount) {
+        const xn = Math.max(0, xValue || 0);
+        pm.counters += xn;
+        playLog(G, card.name + ' entered with ' + xn + ' +1/+1 counter' + (xn === 1 ? '' : 's') + ' on it (X = ' + xn + ').');
+        return;
+      }
       /* v72: the conditional forms. A checkable condition is
          evaluated against the board as the permanent enters
          (itself included, as the rules have it); an uncheckable
@@ -13483,7 +14229,13 @@ function playEnterPermanent(G, who, card, target) {
     G.stack.push(item);
     playLog(G, 'On the stack: ' + item.label + ' — modes: ' + modalEtb.modes.map(m2 => '"' + m2.text + '"').join(' · ') + '.');
   }
-  if (!etb.length && !modalEtb && playHasEtbText(card)) {
+  /* v73: a card whose entry is covered by the combined
+     "enters or attacks" event trigger (The Wise Mothman) is
+     NOT an un-run ETB — the event framework fires it from the
+     enters record this function collects below, so the
+     "not auto-run" note would be a lie. */
+  const entersTriggerRuns = playParseEventTriggers(card).some(d => d.event === 'entersOrAttacks');
+  if (!etb.length && !modalEtb && playHasEtbText(card) && !entersTriggerRuns) {
     playLog(G, card.name + ' has an enter-the-battlefield trigger the game does not auto-run — resolve it manually from the card text.');
   }
   playRefreshEquip(G);
@@ -13492,7 +14244,28 @@ function playEnterPermanent(G, who, card, target) {
 
 /* target: null, or {kind:'player', player:'you'|'ai'}, or
    {kind:'perm', player:'you'|'ai', permId}. */
-function playCast(G, who, handIdx, target, modeEffect, faceIdx) {
+/* v73: the biggest X a player can pay for a card — the AI's
+   pick and the human stepper's ceiling share this. X is
+   searched downward from the number of mana sources on the
+   battlefield (capped at 20) using the real payment planner
+   against the reduced total cost. */
+function playMaxX(G, who, card, costOverride) {
+  const P = G.players[who];
+  const base = costOverride || card.cost;
+  if (!base || !base.x) return 0;
+  let cap = 0;
+  playManaSources(P).forEach(s => { cap += Math.max.apply(null, s.options.map(o => o.mana.length).concat([1])); });
+  cap = Math.min(cap, 20);
+  for (let x = cap; x > 0; x--) {
+    const cost = { generic: (base.generic || 0) + x * base.x, pips: (base.pips || []).slice(), x: 0 };
+    if (playPlanPayment(P, playReducedCost(G, who, card, cost))) return x;
+  }
+  return 0;
+}
+
+function playAiChooseX(G, who, card) { return playMaxX(G, who, card); }
+
+function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
   const P = G.players[who];
   const card = P.hand[handIdx];
   if (!card) return { ok: false, reason: 'No card there.' };
@@ -13536,14 +14309,29 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx) {
   const needsTarget = playSpellNeedsTarget(effect) ||
     (isPerm && !!playEtbTargetEffect(castCard));
   if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
+  /* v73: an {X} cost — the caster picks X. The human's pick
+     arrives as xValue (the UI stepper); the AI picks the
+     biggest X it can pay; a headless call with no pick uses 0.
+     X is added to the GENERIC part BEFORE reducers apply — the
+     real order of operations: choose X, work out the total
+     cost, then apply reductions to that total. */
+  let xv = 0;
+  const hasX = !!(castCard.cost && castCard.cost.x > 0);
+  if (hasX) {
+    xv = (typeof xValue === 'number') ? Math.max(0, Math.floor(xValue))
+      : (who === 'ai' ? playAiChooseX(G, who, castCard) : 0);
+  }
+  const costWithX = hasX
+    ? { generic: (castCard.cost.generic || 0) + xv * castCard.cost.x, pips: (castCard.cost.pips || []).slice(), x: 0 }
+    : castCard.cost;
   /* v72: a cost reducer on the caster's battlefield lowers the
-     GENERIC part of the cost (never a coloured pip, never X);
-     the reduction and its sources are logged, never silent. */
-  const effCost = playReducedCost(G, who, castCard, castCard.cost);
+     GENERIC part of the cost (never a coloured pip); the
+     reduction and its sources are logged, never silent. */
+  const effCost = playReducedCost(G, who, castCard, costWithX);
   const pay = playPayCost(G, who, effCost);
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (castCard.manaCost || 'its cost') + '.' };
   P.hand.splice(handIdx, 1);
-  playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one half of ' + card.name + ' — the other half does not happen)' : '') + pay.desc + '.');
+  playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one half of ' + card.name + ' — the other half does not happen)' : '') + (hasX ? ' with X = ' + xv : '') + pay.desc + '.');
   if (effCost.reducedBy) playLog(G, 'Its cost was reduced by {' + effCost.reducedBy + '} (' + effCost.reducedNames.join(', ') + ').');
   if (modeText) playLog(G, P.name + ' chose the mode: "' + modeText + '".');
   /* v66: the spell goes on the stack and resolves from there
@@ -13553,7 +14341,11 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx) {
   if (!G.stack) G.stack = [];
   const spellItem = {
     kind: 'spell', who: who, card: castCard, wholeCard: castCard !== card ? card : null, effect: effect, target: target || null,
-    isPerm: isPerm, commander: false, label: castCard.name, modeText: modeText
+    isPerm: isPerm, commander: false, label: castCard.name, modeText: modeText,
+    /* v73: the chosen X rides the stack item into resolution —
+       "enters with X counters" and every X-scaling effect read
+       it from here. */
+    xValue: xv
   };
   /* v69: an AI spell carries the counterspell window flag — when
      it reaches the top of the stack, the human may be offered a
@@ -13756,26 +14548,39 @@ function playCommanderCost(G, who) {
   return { generic: base.generic + 2 * P.commanderCasts, pips: base.pips.slice(), x: base.x };
 }
 
-function playCastCommander(G, who, target) {
+function playCastCommander(G, who, target, xValue) {
   const P = G.players[who];
   if (!P.commandZone) return { ok: false, reason: 'Your commander is not in the command zone.' };
   const card = P.commandZone;
   if (playEtbTargetEffect(card) && !target) return { ok: false, reason: 'needs-target' };
+  /* v73: a commander with {X} in its cost picks X the same way
+     a hand cast does (the human's stepper value arrives as
+     xValue; the AI takes the biggest it can pay). */
+  const baseCmdCost = playCommanderCost(G, who);
+  let xv = 0;
+  const hasX = !!(baseCmdCost && baseCmdCost.x > 0);
+  if (hasX) {
+    xv = (typeof xValue === 'number') ? Math.max(0, Math.floor(xValue))
+      : (who === 'ai' ? playMaxX(G, who, card, baseCmdCost) : 0);
+  }
+  const costWithX = hasX
+    ? { generic: baseCmdCost.generic + xv * baseCmdCost.x, pips: baseCmdCost.pips.slice(), x: 0 }
+    : baseCmdCost;
   /* v72: cost reducers apply to a commander cast too (the
      reduction comes off the total, tax included, as printed). */
-  const cmdCost = playReducedCost(G, who, card, playCommanderCost(G, who));
+  const cmdCost = playReducedCost(G, who, card, costWithX);
   const pay = playPayCost(G, who, cmdCost);
   if (pay && cmdCost.reducedBy) playLog(G, 'Its cost was reduced by {' + cmdCost.reducedBy + '} (' + cmdCost.reducedNames.join(', ') + ').');
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') + '.' };
   P.commandZone = null;
   P.commanderCasts++;
-  playLog(G, P.name + ' cast ' + (who === 'you' ? 'your' : 'their') + ' commander ' + card.name + ' from the command zone' + (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
+  playLog(G, P.name + ' cast ' + (who === 'you' ? 'your' : 'their') + ' commander ' + card.name + ' from the command zone' + (hasX ? ' with X = ' + xv : '') + (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
   /* v66: through the stack, like any other spell (the commander
      flag rides on the item; resolution marks the permanent). */
   if (!G.stack) G.stack = [];
   const cmdItem = {
     kind: 'spell', who: who, card: card, effect: { kind: 'none' }, target: target || null,
-    isPerm: true, commander: true, label: card.name
+    isPerm: true, commander: true, label: card.name, xValue: xv
   };
   if (who === 'ai') cmdItem.counterWindow = true; /* v69: a commander cast can be countered too */
   G.stack.push(cmdItem);
@@ -13975,7 +14780,10 @@ function playCombatDamageStep(G, pc, firstStep) {
          as they stand mid-step) and process at the step's closing
          sweep. Trample excess counts: the creature dealt combat
          damage to the player. */
-      playQueueEventItems(G, playCollectEventItems(G, { type: 'combatDamage', who: pc.attacker, pm: a, card: a.card, defender: pc.defender }, playEventWatchers(G)));
+      /* v73: the amount dealt rides the event — "they get that
+         many rad counters" and "investigate that many times"
+         scale with it and are baked in at collection. */
+      playQueueEventItems(G, playCollectEventItems(G, { type: 'combatDamage', who: pc.attacker, pm: a, card: a.card, defender: pc.defender, amount: toPlayer, power: playEffPower(a) }, playEventWatchers(G)));
       if (a.isCommander && G.mode === 'commander') {
         D.cmdrDmgFrom[pc.attacker] = (D.cmdrDmgFrom[pc.attacker] || 0) + toPlayer;
         playLog(G, 'Commander damage: ' + D.name + ' has taken ' + D.cmdrDmgFrom[pc.attacker] + ' from ' + a.card.name + ' (21 loses the game).');
@@ -14103,7 +14911,7 @@ function playAiBlockAssignments(G) {
 
 function playCleanup(G) {
   ['you', 'ai'].forEach(who => {
-    G.players[who].battlefield.forEach(pm => { pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; });
+    G.players[who].battlefield.forEach(pm => { pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; pm.baseP = null; pm.baseT = null; /* v73: base P/T settings end with the turn */ });
   });
   /* v72: attacking-state statics switch back off with the flags */
   playRefreshStatics(G);
@@ -14159,7 +14967,7 @@ function playAiMain(G, who) {
      staged turn flow resumes it when the stack settles — it never
      plays on through a pending human decision. */
   const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice ||
-    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick); /* v69 pauses join the list; v72 adds the grave pick */
+    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick); /* v69 pauses join the list; v72 adds the grave pick */
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
@@ -14205,6 +15013,29 @@ function playAiMain(G, who) {
         eff = pick.effect;
       }
       if (eff.kind === 'gainlife' || eff.kind === 'draw' || eff.kind === 'search' || eff.kind === 'token') { playCast(G, who, sp.i, null); acted = true; break; }
+      /* v73: plain proliferate / investigate spells are simply
+         good for the AI (its proliferate heuristic runs at
+         resolution); a rad spell goes at the foe by the same
+         targeting the trigger path uses. */
+      if (eff.kind === 'proliferate' || eff.kind === 'investigate') { playCast(G, who, sp.i, null); acted = true; break; }
+      if (eff.kind === 'rad') { playCast(G, who, sp.i, playAiTriggerTarget(G, who, [eff], sp.c)); acted = true; break; }
+      /* v73: an X spell — cast it when it has a targetless clause
+         worth having (draw / tokens / life / rad / setbase), or
+         a damage clause with a victim (the AI's X, picked inside
+         playCast, is assumed lethal for the targeting call). */
+      if (eff.kind === 'xspell') {
+        const clauses = eff.effects || [];
+        const free = clauses.some(e2 => !playEffectNeedsTarget(e2) && e2.kind !== 'pumpall');
+        const dmg = clauses.find(e2 => e2.kind === 'damage' && e2.target !== 'player');
+        if (free && !playSpellNeedsTarget(eff)) { playCast(G, who, sp.i, null); acted = true; break; }
+        if (dmg) {
+          const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature &&
+            !playHasKw(pm, 'indestructible') && playTargetLegal(G, who, sp.c, foeKey, pm).ok)
+            .sort((a, b) => playEffPower(b) - playEffPower(a));
+          if (victims[0]) { playCast(G, who, sp.i, { kind: 'perm', player: foeKey, permId: victims[0].id }); acted = true; break; }
+        }
+        continue;
+      }
       if (eff.kind === 'damage' && eff.target === 'eachOpponent') { playCast(G, who, sp.i, null); acted = true; break; }
       if (eff.kind === 'damage' && eff.target === 'eachCreature') {
         /* cast a sweeper only when it costs the opponent more
@@ -14304,7 +15135,7 @@ function playAiRunTurn(G) {
     playAiMain(G, 'ai');
     if (G.winner) { G.aiStage = null; return 'done'; }
     /* v68: the AI's main can pause on a human event trigger now. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) return 'paused';
     if (playBeginCombat(G)) return 'paused';
     G.aiStage = 'attack';
   }
@@ -14337,7 +15168,7 @@ function playAiFinishTurn(G) {
     playAiMain(G, 'ai');
     /* v68: the second main can pause on a human event trigger;
        resuming re-enters here and goes straight to the end step. */
-    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice)) { G.aiMain2Paused = true; return 'paused'; }
+    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick)) { G.aiMain2Paused = true; return 'paused'; }
     if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   } else if (!G.winner && G.aiMain2Paused) {
     G.aiMain2Paused = false;
@@ -14401,6 +15232,11 @@ const playUI = {
      collected ({ permId, idx, label, stage, sacPermId,
      discardIdxs }). */
   splitCast: null, pendingAbility: null,
+  /* v73: xCast = the X picker open for a cast ({ idx, card, x,
+     max, faceIdx, commander }) — X is chosen BEFORE the target /
+     mode flows, and the pick rides playUI.pendingCast /
+     modeCast into playCast. */
+  xCast: null,
   selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {},
   /* v66: what to do once a paused stack fully settles
      ('attackers' after begin-combat triggers, 'end-turn' after
@@ -14889,6 +15725,10 @@ function playBarHtml(P, side) {
   return '<button type="button" class="play-bar-main" data-pact="player" data-side="' + side + '">' +
     '<span class="play-bar-name">' + esc(P.name) + '</span>' +
     '<span class="play-life">' + P.life + ' life</span>' +
+    /* v73: counters ON the player (rad) show in the bar — a
+       player should never have to guess why they're milling. */
+    (Object.keys(playPlayerCounters(P)).filter(k => P.counters[k] > 0).map(k =>
+      '<span class="small"><strong>' + (k === 'rad' ? '☢ ' : '') + k.charAt(0).toUpperCase() + k.slice(1) + ' counters: ' + P.counters[k] + '</strong></span>').join('')) +
     '<span class="muted small">Library ' + P.library.length + ' · Hand ' + P.hand.length + ' · Graveyard ' + P.graveyard.length + '</span></button>';
 }
 
@@ -14901,6 +15741,8 @@ function renderPlayLook() {
   if (!box) return;
   if (G && G.pendingSearch) { renderPlaySearch(box); return; }
   if (G && G.pendingGravePick) { renderPlayGravePick(box); return; }
+  if (G && G.pendingProliferate) { box.hidden = false; renderPlayProliferate(box); return; } /* v73 */
+  if (G && G.pendingMillPick) { box.hidden = false; renderPlayMillPick(box); return; } /* v73 */
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
   const cards = playPeekTop(G, 'you', G.pendingLook.n);
   box.innerHTML = '<p><strong>' + esc(G.pendingLook.cardName) + '</strong> — the top ' + cards.length + ' cards of your library. ' +
@@ -14958,6 +15800,43 @@ function renderPlayGravePick(box) {
       playTileArt(cand.card) +
       '<span class="play-tile-label">' + esc(cand.card.name) + (cand.player === 'ai' ? ' · Practice AI’s graveyard' : '') + '</span></button>'
     ).join('') + '</div>';
+  box.hidden = false;
+}
+
+/* v73: the proliferate chooser — every counter-bearing object
+   (permanents with +1/+1 or -1/-1 counters, players with rad)
+   as a toggle tile. Ticked objects get another counter of each
+   kind they already have when Done is tapped; unticking is how
+   a player declines for that object (proliferate is a choice,
+   object by object). */
+function renderPlayProliferate(box) {
+  const G = playUI.game, pend = G.pendingProliferate;
+  const objs = playProliferateObjects(G);
+  let html = '<p><strong>' + esc(pend.label) + '</strong> — proliferate: choose what gets another counter of each kind already there.</p><div class="play-row">';
+  objs.forEach(o => {
+    const on = pend.chosen.indexOf(o.key) >= 0;
+    html += '<button type="button" class="play-tile play-hand-tile' + (on ? ' sel' : '') + '" data-pact="prolif" data-key="' + esc(o.key) + '">' +
+      '<span class="play-tile-label">' + esc(o.name) + '<br><span class="muted small">' + (o.type === 'player'
+        ? 'player — ' + o.counterKind + ' counters: ' + playGetPlayerCounter(G.players[o.player], o.counterKind)
+        : o.kinds.map(k => k === 'plus' ? '+1/+1' : '-1/-1').join(' and ') + ' counter' + (o.kinds.length > 1 ? 's' : '')) +
+      (on ? ' · ✓ gets another' : '') + '</span></span></button>';
+  });
+  html += '</div><div class="play-actions">' +
+    '<button type="button" class="btn btn-primary" data-pact="btn" data-act="prolif-done">Proliferate the ticked ones</button></div>';
+  box.innerHTML = html;
+  box.hidden = false;
+}
+
+/* v73: The Wise Mothman's mill pick — an instruction panel; the
+   picks themselves are taps on creatures, routed by
+   playHandlePermTap while G.pendingMillPick stands ("up to X
+   target creatures" — any player's creatures are legal picks,
+   and finishing early is legal too). */
+function renderPlayMillPick(box) {
+  const pend = playUI.game.pendingMillPick;
+  box.innerHTML = '<p><strong>' + esc(pend.label) + '</strong> — ' +
+    pend.remaining + ' +1/+1 counter' + (pend.remaining === 1 ? '' : 's') + ' to place: tap creatures on the battlefield to give each one a counter, or finish early.</p>' +
+    '<div class="play-actions"><button type="button" class="btn btn-primary" data-pact="btn" data-act="millpick-done">Done placing counters</button></div>';
   box.hidden = false;
 }
 
@@ -15084,6 +15963,14 @@ function renderPlayActions() {
     /* v72: an ETB reanimation trigger is waiting on your
        graveyard pick (the panel above your hand). */
     html = '<p><strong>' + esc(G.pendingGravePick.label) + '</strong> — pick the card from the graveyard in the panel above your hand.</p>';
+  } else if (G.pendingProliferate) {
+    /* v73: a proliferate is waiting on your choices (the panel
+       above your hand). */
+    html = '<p><strong>' + esc(G.pendingProliferate.label) + '</strong> — choose what proliferates in the panel above your hand.</p>';
+  } else if (G.pendingMillPick) {
+    /* v73: The Wise Mothman's mill trigger is waiting on your
+       counter placements — tap creatures. */
+    html = '<p><strong>' + esc(G.pendingMillPick.label) + '</strong> — tap creatures to place its +1/+1 counters (' + G.pendingMillPick.remaining + ' left), or finish in the panel above your hand.</p>';
   } else if (G.pendingStackTarget) {
     /* v66: a trigger of YOURS is on the stack waiting for its
        target — this outranks every other action panel. */
@@ -15091,6 +15978,7 @@ function renderPlayActions() {
     const eff = (it.effects || []).find(playEffectNeedsTarget);
     html = '<p><strong>' + esc(it.label) + '</strong> is on the stack and needs a target — tap ' +
       (eff && eff.spec ? playSpecNoun(eff.spec) + ' on either battlefield.' :
+        eff && eff.kind === 'rad' ? 'a player (tap a name bar).' :
         eff && (eff.kind === 'counters' || eff.kind === 'counters-minus') ? 'a creature to put the counter' + (eff.n > 1 ? 's' : '') + ' on.' :
         eff && eff.target === 'creature' ? 'a creature.' : 'a creature or a player’s life total (tap a name bar).') + '</p>';
   } else if (G.pendingDiscard) {
@@ -15178,12 +16066,26 @@ function renderPlayActions() {
           ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-mode" data-midx="' + mi + '">' + esc(mm.text) + '</button>'
           : '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="cast-mode" data-midx="' + mi + '">' + esc(mm.text) + ' <span class="muted">(manual)</span></button>').join('') +
         '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
+    } else if (playUI.xCast) {
+      /* v73: the X picker — X is chosen before modes and
+         targets. The stepper is capped at the biggest X the
+         player can actually pay (playMaxX), so a shown X is
+         always a payable X. */
+      const xc = playUI.xCast;
+      html = '<p>Casting <strong>' + esc(xc.card.name) + '</strong> — pick X (the generic mana you’ll pay for it). ' +
+        'Biggest X you can pay right now: <strong>' + xc.max + '</strong>.</p><div class="row wrap gap">' +
+        '<button type="button" class="btn" data-pact="btn" data-act="x-minus"' + (xc.x <= 0 ? ' disabled' : '') + '>−</button>' +
+        '<span><strong>X = ' + xc.x + '</strong></span>' +
+        '<button type="button" class="btn" data-pact="btn" data-act="x-plus"' + (xc.x >= xc.max ? ' disabled' : '') + '>+</button>' +
+        '<button type="button" class="btn btn-accent" data-pact="btn" data-act="x-confirm">Cast with X = ' + xc.x + '</button>' +
+        '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.pendingCast) {
       const c = playUI.pendingCast.card;
       html = '<p>' + (playUI.pendingCast.etb ? '<strong>' + esc(c.name) + '</strong> enters and its trigger needs a target — tap it: ' :
         playUI.pendingCast.commander ? 'Casting your commander <strong>' + esc(c.name) + '</strong> — its enter trigger needs a target, tap it: ' :
         'Casting <strong>' + esc(c.name) + '</strong> — tap its target: ') +
         (playUI.pendingCast.effect.spec ? playSpecNoun(playUI.pendingCast.effect.spec) + ' on either battlefield.' :
+          playUI.pendingCast.effect.kind === 'rad' ? 'a player (tap a name bar).' :
           playUI.pendingCast.effect.target === 'creature' ? 'a creature on either battlefield.' : 'a creature or a player’s life total (tap a name bar).') + '</p>' +
         '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.pendingEquip != null) {
@@ -15284,7 +16186,7 @@ function playFinishHumanTurn() {
   if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
   playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
@@ -15322,10 +16224,10 @@ function playProceedEndTurn() {
 function playAfterStack() {
   const G = playUI.game;
   if (!G) return;
-  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || (G.stack && G.stack.length)) { renderPlay(); return; }
+  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
@@ -15394,8 +16296,8 @@ function playResolvePendingCast(target) {
   if (!G || !pc) return;
   playUI.pendingCast = null;
   let res;
-  if (pc.commander) res = playCastCommander(G, 'you', target);
-  else res = playCast(G, 'you', pc.idx, target, pc.modeEffect || null, pc.faceIdx); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too */
+  if (pc.commander) res = playCastCommander(G, 'you', target, pc.xValue);
+  else res = playCast(G, 'you', pc.idx, target, pc.modeEffect || null, pc.faceIdx, pc.xValue); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too */
   if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4000);
   playUI.selHand = -1;
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -15414,10 +16316,23 @@ function playHandlePermTap(side, pid) {
   if (!G) return;
   const owner = G.players[side];
   const pm = owner.battlefield.find(x => x.id === pid);
+  /* v73: the Mothman mill pick outranks everything — while it
+     stands, a creature tap IS a counter placement. */
+  if (G.pendingMillPick) {
+    if (!pm) return;
+    const r = playApplyMillPick(G, { kind: 'perm', player: side, permId: pid });
+    if (!r.ok) showNotice(r.reason, 3500);
+    if (!G.pendingMillPick) playAfterStack();
+    else renderPlay();
+    return;
+  }
   /* v66: a paused stack trigger of yours outranks everything —
      a creature tap is its target. */
   if (G.pendingStackTarget) {
     const eff = (G.pendingStackTarget.effects || []).find(playEffectNeedsTarget);
+    /* v73: a player-targeted trigger (rad) wants a name bar,
+       not a creature — say so instead of the creature notice. */
+    if (eff && eff.kind === 'rad') { showNotice('That trigger targets a player — tap a name bar.', 3500); return; }
     /* v69: spec-targeted removal can target any permanent type. */
     if (pm && eff && eff.spec) {
       if (!playSpecMatchesPm(eff.spec, pm)) { showNotice('That needs ' + playSpecNoun(eff.spec) + '.', 3500); return; }
@@ -15479,6 +16394,22 @@ function playHandlePermTap(side, pid) {
   }
   if (playUI.pendingCast) {
     const eff = playUI.pendingCast.effect;
+    /* v73: a player-targeted spell (rad) wants a name bar. */
+    if (eff.kind === 'rad') { showNotice('That spell targets a player — tap a name bar.', 3500); return; }
+    /* v73: an X spell's targeted clause may aim at a creature
+       from here only when the clause says "any target". */
+    if (eff.kind === 'xspell') {
+      const te = (eff.effects || []).find(playEffectNeedsTarget);
+      if (te && (te.target === 'creature' || te.target === 'any')) {
+        if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.', 3500); return; }
+        const legal = playTargetLegal(G, 'you', playUI.pendingCast.card, side, pm);
+        if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+        playResolvePendingCast({ kind: 'perm', player: side, permId: pid });
+      } else {
+        showNotice('That spell targets a player — tap a name bar.', 3500);
+      }
+      return;
+    }
     /* v69: spec-targeted removal (destroy / exile / bounce any
        permanent type) — the tap must match the spec. */
     if (eff.spec) {
@@ -15564,7 +16495,8 @@ function playHandlePlayerTap(side) {
   /* v66: a player tap can be the target of a paused stack trigger. */
   if (G.pendingStackTarget) {
     const eff = (G.pendingStackTarget.effects || []).find(playEffectNeedsTarget);
-    if (eff && eff.kind === 'damage' && (eff.target === 'any' || eff.target === 'player')) {
+    /* v73: rad targets a player, like damage's player shapes. */
+    if (eff && ((eff.kind === 'damage' && (eff.target === 'any' || eff.target === 'player')) || eff.kind === 'rad')) {
       playResolveStackTarget(G, { kind: 'player', player: side });
       playAfterStack();
     } else {
@@ -15574,7 +16506,11 @@ function playHandlePlayerTap(side) {
   }
   if (!playUI.pendingCast) return;
   const eff = playUI.pendingCast.effect;
-  if (eff.kind !== 'damage' || (eff.target !== 'any' && eff.target !== 'player')) {
+  /* v73: rad spells and X spells with a player/any-target
+     clause take a player tap too. */
+  const playerOk = (eff.kind === 'damage' && (eff.target === 'any' || eff.target === 'player')) || eff.kind === 'rad' ||
+    (eff.kind === 'xspell' && (eff.effects || []).some(e2 => playEffectNeedsTarget(e2) && (e2.target === 'any' || e2.target === 'player')));
+  if (!playerOk) {
     showNotice('That can’t target a player.', 3500);
     return;
   }
@@ -15648,7 +16584,7 @@ function playFinishYourCombat() {
   playUI.attackers = new Set();
   if (G.winner) { renderPlay(); return; }
   /* an end-of-combat trigger of yours may be waiting on a target */
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
   G.step = 'main2';
   playLog(G, 'Second main phase.');
   renderPlay();
@@ -15673,17 +16609,17 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!mode) { renderPlay(); return; }
     if (!mode.effect) {
       /* a manual mode: cast it as-is — resolution logs the note */
-      const res = playCast(G, 'you', mc.idx, null, { kind: 'manual', text: mode.text }, mc.faceIdx);
+      const res = playCast(G, 'you', mc.idx, null, { kind: 'manual', text: mode.text }, mc.faceIdx, mc.xValue);
       if (!res.ok) showNotice(res.reason, 4000);
       playUI.selHand = -1;
       renderPlay();
       return;
     }
     if (playSpellNeedsTarget(mode.effect)) {
-      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text, faceIdx: mc.faceIdx };
+      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text, faceIdx: mc.faceIdx, xValue: mc.xValue };
       renderPlay();
     } else {
-      const res = playCast(G, 'you', mc.idx, null, mode.effect, mc.faceIdx);
+      const res = playCast(G, 'you', mc.idx, null, mode.effect, mc.faceIdx, mc.xValue);
       if (!res.ok) showNotice(res.reason, 4000);
       playUI.selHand = -1;
       if (G.pendingLook) playUI.lookBottom = new Set();
@@ -15701,6 +16637,12 @@ function playHandleButton(act, midx, pid, aidx) {
     const face = sc.card.faces[fi];
     playUI.splitCast = null;
     if (!face) { renderPlay(); return; }
+    /* v73: an {X} half picks X first, like a whole card. */
+    if (face.cost && face.cost.x > 0) {
+      playUI.xCast = { idx: sc.idx, card: face, faceIdx: fi, x: 0, max: playMaxX(G, 'you', face) };
+      renderPlay();
+      return;
+    }
     const fEff = playParseEffect(face);
     if (fEff.kind === 'modal') {
       playUI.modeCast = { idx: sc.idx, card: face, modal: fEff, faceIdx: fi };
@@ -15778,6 +16720,14 @@ function playHandleButton(act, midx, pid, aidx) {
       renderPlay();
       return;
     }
+    /* v73: a spell with {X} in its cost opens the X picker
+       first — X is chosen before modes and targets, as the
+       rules have it (the pick then rides the normal flows). */
+    if (card.cost && card.cost.x > 0) {
+      playUI.xCast = { idx: idx, card: card, x: 0, max: playMaxX(G, 'you', card) };
+      renderPlay();
+      return;
+    }
     const eff = playParseEffect(card);
     const etbT = playEtbTargetEffect(card);
     if (eff.kind === 'modal') {
@@ -15805,6 +16755,12 @@ function playHandleButton(act, midx, pid, aidx) {
   if (act === 'cast-commander') {
     if (!you.commandZone) return;
     const card = you.commandZone;
+    /* v73: an {X} commander picks X first, like a hand cast. */
+    if (card.cost && card.cost.x > 0) {
+      playUI.xCast = { commander: true, card: card, x: 0, max: playMaxX(G, 'you', card, playCommanderCost(G, 'you')) };
+      renderPlay();
+      return;
+    }
     const etbT = playEtbTargetEffect(card);
     if (etbT) {
       playUI.pendingCast = { commander: true, card: card, effect: etbT, etb: true };
@@ -15843,7 +16799,65 @@ function playHandleButton(act, midx, pid, aidx) {
     playAfterStack();
     return;
   }
-  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; renderPlay(); return; }
+  /* v73: the proliferate chooser's Done — apply the ticked
+     objects and let the stack / turn flow resume. */
+  if (act === 'prolif-done') {
+    playFinishProliferate(G);
+    playAfterStack();
+    return;
+  }
+  /* v73: finish the Mothman mill pick early ("up to X"). */
+  if (act === 'millpick-done') {
+    playFinishMillPick(G);
+    playAfterStack();
+    return;
+  }
+  /* v73: the X picker — step X within what can be paid, then
+     confirm into the normal target / mode flows (the pick rides
+     pendingCast / modeCast into playCast). */
+  if (act === 'x-minus' || act === 'x-plus') {
+    const xc = playUI.xCast;
+    if (xc) {
+      xc.x = Math.max(0, Math.min(xc.max, xc.x + (act === 'x-plus' ? 1 : -1)));
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'x-confirm') {
+    const xc = playUI.xCast;
+    if (!xc) return;
+    playUI.xCast = null;
+    if (xc.commander) {
+      const etbT = playEtbTargetEffect(xc.card);
+      if (etbT) {
+        playUI.pendingCast = { commander: true, card: xc.card, effect: etbT, xValue: xc.x };
+        renderPlay();
+        return;
+      }
+      const res = playCastCommander(G, 'you', null, xc.x);
+      if (!res.ok) showNotice(res.reason, 4000);
+      renderPlay();
+      return;
+    }
+    const eff = playParseEffect(xc.card);
+    if (eff.kind === 'modal') {
+      playUI.modeCast = { idx: xc.idx, card: xc.card, modal: eff, faceIdx: xc.faceIdx, xValue: xc.x };
+      renderPlay();
+      return;
+    }
+    const etbT = playEtbTargetEffect(xc.card);
+    if (playSpellNeedsTarget(eff) || etbT) {
+      playUI.pendingCast = { idx: xc.idx, card: xc.card, effect: playSpellNeedsTarget(eff) ? eff : etbT, faceIdx: xc.faceIdx, xValue: xc.x };
+      renderPlay();
+      return;
+    }
+    const res = playCast(G, 'you', xc.idx, null, null, xc.faceIdx, xc.x);
+    if (!res.ok && res.reason !== 'needs-target') showNotice(res.reason, 4000);
+    playUI.selHand = -1;
+    renderPlay();
+    return;
+  }
+  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; playUI.xCast = null; renderPlay(); return; }
   if (act === 'cancel-ability') { playUI.pendingAbility = null; renderPlay(); return; }
   if (act === 'deselect') { playUI.selHand = -1; renderPlay(); return; }
   if (act === 'view-sel') { const c = playSelectedCard(); if (c) playZoom(c); return; }
@@ -15859,7 +16873,7 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
     playFinishYourCombat();
     return;
   }
@@ -15881,7 +16895,7 @@ function playHandleButton(act, midx, pid, aidx) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
@@ -15925,6 +16939,11 @@ function initPlay() {
         const r = playApplyGravePick(playUI.game, Number(el.getAttribute('data-idx')));
         if (!r.ok) showNotice(r.reason, 4000);
       }
+      renderPlay();
+    }
+    else if (kind === 'prolif') {
+      /* v73: a proliferate chooser tile toggles that object. */
+      if (playUI.game) playProliferateToggle(playUI.game, el.getAttribute('data-key'));
       renderPlay();
     }
     else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'), el.getAttribute('data-midx'), el.getAttribute('data-pid'), el.getAttribute('data-aidx'));
