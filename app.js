@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v74'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v75'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9927,6 +9927,350 @@ function playTotemSave(G, who, pm) {
   return true;
 }
 
+/* ================= v75 (Play abilities batch 10): SAGAS,
+   VEHICLES + CREW, and ADVENTURE cards =================
+   The three remaining card structures Jakson's precons run:
+   the Final Fantasy summons are Saga creatures, his Marvel /
+   Fallout decks crew Vehicles, and Adventure is one of the
+   most common unmodelled layouts in the wider game.
+
+   SAGAS (playParseSaga): a Saga enters with ONE lore counter
+   (a replacement effect, like enters-with-counters — the
+   counter is simply there) and its chapter I ability goes on
+   the stack; at the beginning of its controller's precombat
+   main phase — the same window the rad trigger uses
+   (playFirePrecombatMain) — it gains another lore counter and
+   the matching chapter (II, III…) goes on the stack. After the
+   FINAL chapter has resolved, the Saga is sacrificed: that is
+   a state-based check inside playSweepDeaths, so it happens
+   the moment the chapter finishes resolving, wherever that
+   resolution came from. Chapter effects are read with the
+   shared trigger vocabulary (plus the clause parser for
+   search / removal shapes), so a chapter the vocabulary cannot
+   run fires as a manual note at the right moment, exactly
+   like an unparsed trigger elsewhere; a chapter carrying a
+   printed chapter NAME ("I — Lightning — …") is read with and
+   without the name and the better parse wins. A Saga CREATURE
+   (the FF summons) is a creature in every way while its
+   chapters run — it attacks, blocks, takes damage and dies —
+   and is still sacrificed when its story ends. READ AHEAD
+   (choose which chapter to start on) is NOT modelled: a
+   read-ahead Saga starts at chapter I like any other and the
+   choice is named in "How it plays". Lore counters are a real
+   counter kind here: proliferate can add them (and the new
+   chapter fires), which playProliferateObjects offers.
+
+   VEHICLES + CREW (playParseCrew / playCrewVehicle): a
+   Vehicle is an artifact, NOT a creature, until it is crewed.
+   Crew N taps any number of the controller's untapped
+   creatures with total power N or more — summoning-sick
+   creatures CAN crew (crewing is not a {T} ability of the
+   creature), exactly as printed. While crewed, the permanent's
+   card is swapped for a derived copy that IS a creature (same
+   name, text, printed power/toughness — only the creature
+   flag changes), so every combat, targeting, static and death
+   check in the engine sees the crewed state with no special
+   cases; the true card rides on pm.baseCard and is restored
+   at cleanup (the Vehicle stops being a creature) or the
+   moment it leaves the battlefield (so a graveyard never
+   holds a "creature" that was only crewed). The Vehicle's OWN
+   summoning sickness is untouched by crewing: a Vehicle that
+   entered this turn and is crewed still cannot attack unless
+   it has haste — the printed rule, and stated in "How it
+   plays". The human crews through a tap flow (tap the
+   Vehicle, tap the crew, confirm); the AI crews a Vehicle in
+   its first main when the Vehicle could attack and it has
+   power to spare (creatures that cannot attack anyway crew
+   first).
+
+   ADVENTURE cards (layout 'adventure'): the whole card is
+   modelled as its creature face with norm.faces carrying both
+   faces (the v70/v74 face machinery). Casting the Adventure
+   half is casting that instant/sorcery at its own cost; when
+   it resolves, the WHOLE card goes to exile "on an adventure"
+   (registered on G.adventures) instead of the graveyard, and
+   the creature half can later be cast FROM exile at its own
+   cost (playCastFromExile) — or the creature is simply cast
+   from hand and no adventure happens. Zone tracking is exact:
+   exile → battlefield as the creature; death → graveyard as
+   the whole card. OMEN cards (the Tarkir variant on the same
+   layout — the spell face is an Omen, not an Adventure) share
+   the machinery except the ending: an Omen shuffles into its
+   owner's library when it resolves instead of waiting in
+   exile, exactly as printed. */
+
+const PLAY_ROMAN = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 };
+function playRomanNum(r) { return PLAY_ROMAN[String(r || '').toUpperCase()] || 0; }
+function playNumRoman(n) { const T = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X']; return T[n] || String(n); }
+
+/* Is this oracle line nothing but a keyword list ("Trample,
+   haste")? Used to keep a Saga's trailing keyword line from
+   being glued onto its last chapter as a continuation. */
+function playLineIsKeywords(line) {
+  const parts = String(line || '').replace(/\.$/, '').split(/[,;]/).map(x => x.trim()).filter(Boolean);
+  return parts.length > 0 && parts.every(p => !!playKeywordTerm(p));
+}
+
+/* Read one chapter's effect text with the shared vocabulary.
+   Returns { effects, partial, leftover }: effects in printed
+   order; partial when something was parsed but a real remainder
+   was not (the parsed part resolves, the rest is logged — the
+   house rule). A chapter with "you may" is NEVER auto-run
+   (effects [] — it fires as a manual note), like every
+   optional trigger in this engine. */
+function playParseSagaChapter(text, card) {
+  const raw = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return { text: raw, effects: [], partial: false, leftover: 0 };
+  if (/you may/i.test(raw)) return { text: raw, effects: [], partial: false, leftover: raw.length, optional: true };
+  /* a printed chapter NAME ("Lightning — …") is not part of
+     the effect: try the text with and without it and keep the
+     better parse (more effects, then less leftover). */
+  const cands = [raw];
+  const nm = raw.match(/^[^.—{}]{1,40}?—\s*(.+)$/);
+  if (nm) cands.push(nm[1].trim());
+  let best = null;
+  cands.forEach(cand => {
+    const r = playParseSagaChapterText(cand, card);
+    if (!best || r.effects.length > best.effects.length ||
+      (r.effects.length === best.effects.length && r.leftover < best.leftover)) best = r;
+  });
+  return { text: raw, effects: best.effects, partial: best.effects.length > 0 && best.leftover > 3, leftover: best.leftover };
+}
+
+function playParseSagaChapterText(text, card) {
+  const nameFull = String((card && card.name) || '').split(' // ')[0];
+  const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const effects = [];
+  let leftover = 0;
+  const sentences = [];
+  (String(text).match(/[^.]+\./g) || [String(text)]).forEach(s2 => { const v = s2.trim(); if (v) sentences.push(v); });
+  sentences.forEach(s => {
+    let clause = s.replace(/\.$/, '').trim();
+    let guard = 0;
+    while (clause && guard++ < 3) {
+      const parsed = playParseTriggerEffectText(clause);
+      if (!parsed) break;
+      effects.push(parsed.effect);
+      clause = parsed.rest.replace(/^[\s,]+/, '').replace(/^(and|then)\s+/i, '').trim();
+    }
+    if (clause) {
+      /* the clause parser owns the shapes the trigger
+         vocabulary does not (library search above all) — but
+         only when it consumes the WHOLE remaining clause. */
+      const before = effects.length;
+      const ce = playParseClauseEffect(clause, nameFull);
+      if (ce) { effects.push(ce); clause = ''; }
+      if (effects.length === before && clause) {
+        let rest = clause;
+        [nameFull, nameFull.split(',')[0]].forEach(n2 => { if (n2) rest = rest.replace(new RegExp(esc(n2), 'gi'), ' '); });
+        const filler = rest.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards|creature|saga|permanent)\b/gi, ' ')
+          .replace(/[^a-z0-9 ]/gi, ' ').trim();
+        leftover += filler.length;
+      }
+    }
+  });
+  return { effects: effects, leftover: leftover };
+}
+
+/* Parse a Saga's chapters at normalize time. Returns
+   { maxChapter, chapters: { n: {text, effects, partial,
+   optional} } } or null when the card is not a Saga (or its
+   chapters cannot be read at all — the card then plays as a
+   plain enchantment/creature with its text, as before v75).
+   Chapter lines may name several chapters at once ("I, II —
+   …"); a wrapped continuation line joins the open chapter
+   only while that chapter's text has not ended a sentence. */
+function playParseSaga(card) {
+  if (!card || card.isSplit || !/\bSaga\b/.test(card.typeLine || '')) return null;
+  const rawText = String(card.oracleText || '');
+  if (!rawText) return null;
+  let maxChapter = 0;
+  const sm = rawText.match(/sacrifice after ([IVX]+)/i);
+  if (sm) maxChapter = playRomanNum(sm[1]);
+  const rawChapters = {};
+  let curNums = null;
+  rawText.split('\n').forEach(line0 => {
+    const line = line0.replace(/\s+/g, ' ').trim();
+    if (!line) return;
+    const m = line.match(/^((?:[IVX]+)(?:\s*,\s*[IVX]+)*)\s*—\s*(.+)$/);
+    if (m) {
+      curNums = m[1].split(',').map(x => playRomanNum(x.trim())).filter(n => n > 0);
+      curNums.forEach(n => { rawChapters[n] = m[2].trim(); if (n > maxChapter) maxChapter = n; });
+      return;
+    }
+    if (curNums && curNums.length && !/^\(/.test(line) && !playLineIsKeywords(line)) {
+      const cur = rawChapters[curNums[0]];
+      if (cur && !/\.$/.test(cur)) curNums.forEach(n => { rawChapters[n] = (rawChapters[n] + ' ' + line).trim(); });
+    }
+  });
+  if (!maxChapter || !Object.keys(rawChapters).length) return null;
+  const out = { maxChapter: maxChapter, chapters: {} };
+  Object.keys(rawChapters).forEach(k => { out.chapters[k] = playParseSagaChapter(rawChapters[k], card); });
+  return out;
+}
+
+/* "Crew N" — the printed crew cost of a Vehicle, or null. */
+function playParseCrew(card) {
+  if (!card || card.isSplit) return null;
+  const m = String(card.oracleText || '').match(/\bcrew (\d+)\b/i);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+/* Put one chapter ability of a Saga on the stack (the caller
+   drains). A chapter the vocabulary could not read still goes
+   on as an item with no effects — playResolveTriggerEffects
+   turns it into a manual note at exactly the right moment. */
+function playQueueChapter(G, who, pm, n) {
+  const saga = pm.card.saga || (pm.baseCard && pm.baseCard.saga) || null;
+  const ch = saga && saga.chapters ? saga.chapters[n] : null;
+  if (!ch) return false;
+  const item = {
+    kind: 'trigger', who: who, sourceName: pm.card.name, sourceCard: pm.card, sourcePermId: pm.id,
+    label: pm.card.name + ' — chapter ' + playNumRoman(n),
+    effects: ch.effects || [], target: null, partial: !!ch.partial,
+    chapter: n, chapterText: ch.text
+  };
+  item.needsTarget = item.effects.some(playEffectNeedsTarget);
+  if (!G.stack) G.stack = [];
+  G.stack.push(item);
+  playLog(G, 'On the stack: ' + item.label + (item.effects.length ? ' (' + item.effects.map(playDescribeEffect).join(', ') + ')' : ' — not auto-run; resolve it from the card text') + '.');
+  return true;
+}
+
+/* The beginning of the controller's precombat main phase, for
+   Sagas: each of that player's Sagas gains a lore counter and
+   its new chapter goes on the stack. Fired from
+   playFirePrecombatMain alongside the rad trigger (the same
+   printed window); the caller checks for pauses before rad
+   fires, so a chapter waiting on a target never has the rad
+   trigger jump the queue. */
+function playFireSagaTriggers(G, who) {
+  const P = G.players[who];
+  let queued = false;
+  P.battlefield.slice().forEach(pm => {
+    if (G.winner) return;
+    if (pm.lore == null) return;
+    pm.lore += 1;
+    playLog(G, pm.card.name + ' gained a lore counter (' + pm.lore + ' now).');
+    if (playQueueChapter(G, who, pm, pm.lore)) queued = true;
+  });
+  if (queued) playResolveStack(G);
+}
+
+/* Crew a Vehicle: tap the chosen creatures (their total power
+   must meet the crew cost) and make the Vehicle a creature
+   until end of turn. Every check runs BEFORE anything taps —
+   a refused crew taps nothing. Summoning sickness is no bar
+   to crewing (the creatures are not using a {T} ability);
+   the Vehicle's own sickness is a separate, untouched fact
+   playCanAttack already judges. */
+function playCrewVehicle(G, who, vehId, crewIds) {
+  const P = G.players[who];
+  const veh = P.battlefield.find(pm => pm.id === vehId);
+  if (!veh) return { ok: false, reason: 'That Vehicle is not on your battlefield.' };
+  if (!veh.card.isVehicle) return { ok: false, reason: veh.card.name + ' is not a Vehicle.' };
+  if (veh.card.isCreature) return { ok: false, reason: veh.card.name + ' is already a creature.' };
+  if (veh.crewed) return { ok: false, reason: veh.card.name + ' is already crewed.' };
+  const need = veh.card.crewN;
+  if (need == null) return { ok: false, reason: veh.card.name + ' has no crew cost the game can read.' };
+  const crew = [];
+  let total = 0;
+  const ids = crewIds || [];
+  for (let i = 0; i < ids.length; i++) {
+    const c = P.battlefield.find(pm => pm.id === ids[i]);
+    if (!c || c === veh) return { ok: false, reason: 'You can only crew with your own creatures.' };
+    if (crew.indexOf(c) >= 0) continue;
+    if (!c.card.isCreature) return { ok: false, reason: c.card.name + ' is not a creature right now — only creatures can crew.' };
+    if (c.tapped) return { ok: false, reason: c.card.name + ' is tapped — it cannot crew.' };
+    crew.push(c);
+    total += playEffPower(c);
+  }
+  if (!crew.length || total < need) {
+    return { ok: false, reason: 'Crew ' + need + ' needs creatures with total power ' + need + ' or more — those have ' + total + '.' };
+  }
+  crew.forEach(c => { c.tapped = true; });
+  veh.baseCard = veh.card;
+  veh.card = Object.assign({}, veh.card, { isCreature: true });
+  veh.crewed = true;
+  playLog(G, P.name + ' crewed ' + veh.baseCard.name + ' with ' + crew.map(c => c.card.name).join(', ') +
+    ' (total power ' + total + ') — it is a creature until end of turn.');
+  playRefreshStatics(G);
+  return { ok: true };
+}
+
+/* The AI's crewing, on the stated heuristic: in its first
+   main it crews a Vehicle that could attack this turn (not
+   tapped, and not summoning sick unless it has haste) when it
+   has the power to spare — creatures that cannot attack anyway
+   (sick, defender, tapped-down lines) crew first, then the
+   smallest others. Called at the top of playAiChooseAttackers
+   so a freshly crewed Vehicle is among the candidates. */
+function playAiCrewVehicles(G) {
+  const P = G.players.ai;
+  P.battlefield.slice().forEach(veh => {
+    if (G.winner) return;
+    if (!veh.card.isVehicle || veh.crewed || veh.card.isCreature || veh.card.crewN == null || veh.tapped) return;
+    if (veh.sick && (veh.card.keywords || []).indexOf('haste') < 0) return; /* crewing could not let it attack */
+    const cands = P.battlefield.filter(c => c !== veh && !c.tapped && c.card.isCreature)
+      .sort((a, b) => ((playCanAttack(a) ? 1 : 0) - (playCanAttack(b) ? 1 : 0)) || (playEffPower(a) - playEffPower(b)));
+    const picked = [];
+    let total = 0;
+    for (let i = 0; i < cands.length && total < veh.card.crewN; i++) { picked.push(cands[i]); total += playEffPower(cands[i]); }
+    if (picked.length && total >= veh.card.crewN) playCrewVehicle(G, 'ai', veh.id, picked.map(c => c.id));
+  });
+}
+
+/* An Adventure card whose spell half resolved waits in exile
+   (registered here); an Omen shuffles home instead. */
+function playAdventureToExile(G, who, item) {
+  const P = G.players[who];
+  const whole = item.wholeCard || item.card;
+  const creature = whole.faces ? whole.faces[0] : whole;
+  if (item.omen) {
+    P.library.push(whole);
+    playShuffleArr(P.library);
+    playLog(G, item.card.name + ' was an Omen — ' + whole.name + ' is shuffled into ' + P.name + '’s library, as printed.');
+    return;
+  }
+  if (P.exile.indexOf(whole) < 0) P.exile.push(whole);
+  if (!G.adventures) G.adventures = [];
+  if (!G.adventures.some(a => a.who === who && a.card === whole)) G.adventures.push({ who: who, card: whole });
+  playLog(G, item.card.name + ' resolved — ' + creature.name + ' is now ON AN ADVENTURE in exile. ' +
+    P.name + ' may cast ' + creature.name + ' from exile later, at its own cost.');
+}
+
+/* Cast the creature half of an Adventure card FROM exile.
+   Mirrors playCast's payment and stack shape for a permanent
+   spell; the card leaves exile and the adventure registry the
+   moment it is cast, and the permanent that enters is the
+   creature face (the whole card rides as pm.wholeCard, so
+   death later buries the whole card, as the rules have it). */
+function playCastFromExile(G, who, card, target) {
+  const P = G.players[who];
+  const adv = (G.adventures || []).find(a => a.who === who && a.card === card);
+  const ei = P.exile.indexOf(card);
+  if (!adv || ei < 0) return { ok: false, reason: 'That card is not on an adventure.' };
+  const creature = card.faces ? card.faces[0] : card;
+  const etbT = playEtbTargetEffect(creature);
+  if (etbT && !target) return { ok: false, reason: 'needs-target' };
+  const effCost = playReducedCost(G, who, creature, creature.cost);
+  const pay = playPayCost(G, who, effCost);
+  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (creature.manaCost || 'its cost') + '.' };
+  P.exile.splice(ei, 1);
+  G.adventures = G.adventures.filter(a => a !== adv);
+  playLog(G, P.name + ' cast ' + creature.name + ' from exile (it was on an adventure)' + pay.desc + '.');
+  if (effCost.reducedBy) playLog(G, 'Its cost was reduced by {' + effCost.reducedBy + '} (' + effCost.reducedNames.join(', ') + ').');
+  if (!G.stack) G.stack = [];
+  const item = {
+    kind: 'spell', who: who, card: creature, wholeCard: card, effect: playParseEffect(creature),
+    target: target || null, isPerm: true, commander: false, label: creature.name, fromAdventure: true
+  };
+  G.stack.push(item);
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: creature }, playEventWatchers(G)));
+  playResolveStack(G);
+  return { ok: true };
+}
+
 /* ================= v72 (Play abilities batch 7): STATIC /
    CONTINUOUS EFFECTS + ETB round 2 =================
    Audit pattern ② (the biggest remaining family — 151 of
@@ -10632,6 +10976,30 @@ function playNormalizeCard(raw) {
   norm.totemArmor = !!norm.isAura && /\btotem armor\b/i.test(oracle);
   norm.doubleStrike = kwInfo.keywords.indexOf('double strike') >= 0;
   norm.firstStrike = kwInfo.keywords.indexOf('first strike') >= 0;
+  /* v75: Saga chapters and Vehicle crew ride on the
+     normalised card like every other parse. */
+  norm.saga = playParseSaga(norm);
+  norm.isSaga = !!norm.saga;
+  norm.isVehicle = /\bVehicle\b/.test(typeLine);
+  norm.crewN = playParseCrew(norm);
+  /* v75: Adventure cards (and Omens — the same layout). The
+     whole card PLAYS as its creature face; norm.faces carries
+     both faces for the cast chooser. Scryfall prints a
+     combined type line and mana cost on the whole card, so
+     the scalar fields are taken from the creature face
+     outright — the combined "cost" is not a real cost. */
+  if (raw.layout === 'adventure' && Array.isArray(raw.card_faces) && raw.card_faces.length >= 2) {
+    norm.faces = raw.card_faces.map(f => playNormalizeCard(f));
+    const f0 = norm.faces[0];
+    ['manaCost', 'cost', 'cmc', 'typeLine', 'oracleText', 'power', 'toughness', 'colors',
+      'isLand', 'isCreature', 'isLegendary', 'isEquipment', 'isArtifact', 'isEnchantment',
+      'isInstant', 'isSorcery', 'isPlaneswalker', 'producedMana', 'loyalty', 'entersTapped',
+      'manaAbility', 'keywords', 'protection', 'equipGrants', 'statics',
+      'isAura', 'auraTarget', 'auraBonus', 'auraGrants', 'totemArmor',
+      'isVehicle', 'crewN', 'isSaga', 'saga'].forEach(k => { norm[k] = f0[k]; });
+    norm.isAdventure = true;
+    norm.isOmen = /\bOmen\b/.test(String((raw.card_faces[1] || {}).type_line || ''));
+  }
   return norm;
 }
 
@@ -11487,6 +11855,14 @@ function playParseTriggerEffectText(clause) {
      combat-damage form; "they" is the damaged player. */
   m = s.match(/they get (\d+|a|an|one|two|three|four|five|six|seven) rad counters?/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'rad', n: n, who: 'defender' }); }
+  /* v75: energy gains — "you get {E}{E}" (count the symbols)
+     and "you get N energy counters". Only the GAIN is modelled
+     (the v73 player-counter framework carries it); spending
+     {E} in a cost is not, and is named in "How it plays". */
+  m = s.match(/you get ((?:\{E\}\s*)+)/i);
+  if (m) { const n = (m[1].match(/\{E\}/gi) || []).length; if (n) take(m, { kind: 'energy', n: n }); }
+  m = s.match(/you get (\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten) energy counters?/i);
+  if (m) { const n = playNumWord(m[1]) || parseInt(m[1], 10); if (n) take(m, { kind: 'energy', n: n }); }
   /* v73: proliferate and investigate, the keyword actions.
      Proliferate is claimed only standing alone as the whole
      clause (its printed form — a spell's last sentence, a
@@ -11700,7 +12076,7 @@ function playSubjCrossesClause(subj, nameFull) {
 function playParseEventSentence(card, s) {
   const nameFull = String(card.name || '').split(' // ')[0];
   const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const SELF = '(?:this (?:creature|permanent|equipment|enchantment|artifact|land)|' + esc(nameFull) + '|' + esc(nameFull.split(',')[0]) + '|' + esc(nameFull.split(' the ')[0]) + ')';
+  const SELF = '(?:this (?:creature|permanent|equipment|enchantment|artifact|land|vehicle)|' + esc(nameFull) + '|' + esc(nameFull.split(',')[0]) + '|' + esc(nameFull.split(' the ')[0]) + ')';
   let m = null, d = null;
   if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' dies\\b', 'i')))) d = { event: 'dies', selfOnly: true };
   else if ((m = s.match(/^when(?:ever)? (.+?) dies\b/i))) { if (playSubjCrossesClause(m[1], nameFull)) return null; const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'dies' }, a); }
@@ -12124,6 +12500,7 @@ function playDescribeEffect(e) {
   if (e.kind === 'reanimate') return 'return a card from a graveyard to ' + (e.dest === 'battlefield' ? 'the battlefield' : 'its owner’s hand'); /* v72 */
   if (e.kind === 'search') return 'search for ' + (e.upTo ? 'up to ' : '') + e.count + ' ' + playSearchFilterNoun(e.filter) + ' card' + (e.count > 1 ? 's' : '');
   /* v73 kinds */
+  if (e.kind === 'energy') return 'get ' + e.n + ' energy counter' + (e.n === 1 ? '' : 's');
   if (e.kind === 'rad') return (e.who === 'each' ? 'each player gets ' : e.who === 'opponent' ? 'each opponent gets ' : e.who === 'targetPlayer' ? 'target player gets ' : e.who === 'defender' ? 'the damaged player gets ' : 'get ') +
     (e.amountFrom ? 'a number of' : (e.xScale ? 'X' : e.n)) + ' rad counter' + (e.n === 1 && !e.xScale ? '' : 's');
   if (e.kind === 'proliferate') return 'proliferate';
@@ -12332,6 +12709,7 @@ function playProliferateObjects(G) {
       const kinds = [];
       if ((pm.counters || 0) > 0) kinds.push('plus');
       if ((pm.minusCounters || 0) > 0) kinds.push('minus');
+      if ((pm.lore || 0) > 0) kinds.push('lore'); /* v75: lore counters proliferate like any other kind */
       if (kinds.length) out.push({ key: 'perm:' + w + ':' + pm.id, type: 'perm', player: w, permId: pm.id, name: pm.card.name, kinds: kinds });
     });
     Object.keys(playPlayerCounters(P)).forEach(kind => {
@@ -12352,6 +12730,14 @@ function playApplyProliferate(G, who, chosenKeys, label) {
       if (!pm) return;
       if (o.kinds.indexOf('plus') >= 0) pm.counters += 1;
       if (o.kinds.indexOf('minus') >= 0) pm.minusCounters = (pm.minusCounters || 0) + 1;
+      /* v75: a proliferated lore counter is a real lore counter
+         — the Saga's next chapter goes on the stack (the
+         caller's stack drain picks it up right after). */
+      if (o.kinds.indexOf('lore') >= 0 && pm.lore != null) {
+        pm.lore += 1;
+        playLog(G, pm.card.name + ' gained a lore counter from proliferate (' + pm.lore + ' now).');
+        playQueueChapter(G, o.player, pm, pm.lore);
+      }
       names.push(pm.card.name);
     } else {
       playPlayerCounters(G.players[o.player])[o.counterKind] += 1;
@@ -12432,6 +12818,12 @@ function playFinishMillPick(G) {
 
 function playResolveTriggerEffects(G, item) {
   const P = G.players[item.who];
+  /* v75: a Saga chapter the vocabulary could not read resolves
+     as a manual note at exactly the right moment (it still
+     went on the stack in the right order). */
+  if (item.chapter != null && !(item.effects || []).length) {
+    playLog(G, item.label + ' is not auto-run — resolve it manually from the card text: ' + (item.chapterText || ''));
+  }
   /* v72: reanimation effects resolve LAST in the item (they
      may pause for the human's graveyard pick; everything else
      on the trigger should already have happened). */
@@ -12557,6 +12949,12 @@ function playResolveTriggerEffects(G, item) {
       else victims = [item.who];
       if (!victims.length || !(e.n > 0)) { playLog(G, item.label + ' fizzled — its target was already gone.'); return; }
       victims.forEach(v => playAddPlayerCounter(G, v, 'rad', e.n));
+    } else if (e.kind === 'energy') {
+      /* v75: energy counters are gained through the same v73
+         player-counter framework (the player bar shows them).
+         SPENDING energy ({E} in a cost) is not modelled — it
+         is named in "How it plays". */
+      playAddPlayerCounter(G, item.who, 'energy', e.n);
     } else if (e.kind === 'radmill') {
       /* v73: the rad phase trigger itself (playFireRadTrigger):
          mill one card per rad counter, then for each nonland
@@ -12759,6 +13157,13 @@ function playResolveTriggerEffects(G, item) {
     playLog(G, item.label + ' — pick the card to return ' + (e.dest === 'battlefield' ? 'to the battlefield.' : 'to your hand.'));
   });
   if (item.partial) playLog(G, 'Part of ' + item.sourceName + '’s trigger is not auto-run — the rest is on the card text.');
+  /* v75: a resolved chapter is recorded on its Saga BEFORE the
+     closing sweep — the state-based sacrifice there only fires
+     once the FINAL chapter has finished resolving. */
+  if (item.chapter != null && item.sourcePermId != null) {
+    const spm = P.battlefield.find(x => x.id === item.sourcePermId);
+    if (spm && spm.lore != null) spm.sagaResolved = Math.max(spm.sagaResolved || 0, item.chapter);
+  }
   playSweepDeaths(G);
   playCheckEnd(G);
 }
@@ -12822,7 +13227,15 @@ function playResolveStackItem(G, item) {
        (removal family, sweeps, search, counters, modes, the
        trigger vocabulary). A search pause defers the graveyard —
        playApplySearch pushes the spell when the pick is made. */
-    if (!playResolveSpellEffect(G, who, card, item)) P.graveyard.push(item.wholeCard || card); /* v70: a cast split half buries the whole card */
+    const deferred = playResolveSpellEffect(G, who, card, item);
+    if (item.adventure) {
+      /* v75: an Adventure spell does NOT go to the graveyard
+         when it resolves — the whole card goes on an adventure
+         (exile), or home into the library for an Omen. A search
+         pause defers the landing: playFinishSearch consults
+         the adventure flag when it places the spell card. */
+      if (!deferred) playAdventureToExile(G, who, item);
+    } else if (!deferred) P.graveyard.push(item.wholeCard || card); /* v70: a cast split half buries the whole card */
   }
   playSweepDeaths(G);
   playCheckEnd(G);
@@ -12885,7 +13298,15 @@ function playFinishSearch(G, who, effect, picks, spellCard, sourceName) {
   if (effect.partial && effect.restText) {
     playLog(G, 'Part of ' + (sourceName || 'the spell') + ' is not auto-run — resolve it manually from the card text: ' + effect.restText);
   }
-  if (spellCard) P.graveyard.push(spellCard);
+  if (spellCard) {
+    /* v75: a spell card that was cast as an Adventure/Omen
+       half lands in exile (registered) or back in the library
+       — never the graveyard. */
+    if (G._advSearch && G._advSearch.card === spellCard) {
+      playAdventureToExile(G, who, { card: { name: G._advSearch.name }, wholeCard: spellCard, omen: G._advSearch.omen });
+      G._advSearch = null;
+    } else P.graveyard.push(spellCard);
+  }
   playProcessEvents(G);
 }
 function playApplySearch(G) {
@@ -13029,7 +13450,14 @@ function playResolveSpellEffect(G, who, card, item) {
     return false;
   }
   if (effect.kind === 'counter') { playResolveCounterItem(G, item); return false; }
-  if (effect.kind === 'search') return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : (item.wholeCard || card)); /* v70: wholeCard, as in playResolveStackItem */
+  if (effect.kind === 'search') {
+    /* v75: an Adventure/Omen spell that searches (Beanstalk
+       Giant // Fertile Footsteps is exactly this shape) must
+       land in exile / the library when the search finishes,
+       not the graveyard — the flag rides to playFinishSearch. */
+    if (item.adventure) G._advSearch = { who: who, card: item.wholeCard || card, omen: !!item.omen, name: card.name };
+    return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : (item.wholeCard || card)); /* v70: wholeCard, as in playResolveStackItem */
+  }
   /* v73: an X spell — its clauses resolve through the shared
      trigger resolver on a pseudo-item carrying the chosen X;
      unparsed clauses stay a logged manual note. */
@@ -13238,9 +13666,31 @@ function playDrawStep(G, who) {
     G.step = 'main1'; playLog(G, 'First main phase.');
     /* v73: the beginning of the precombat main phase is when
        rad counters do their work (they may pause the turn on a
-       human mill pick — playFireRadTrigger marks it). */
-    playFireRadTrigger(G, who);
+       human mill pick — playFireRadTrigger marks it). v75:
+       Sagas add their lore counter in that same window; both
+       go through one wrapper — saga chapters first, rad
+       second, and a chapter that pauses for a target never
+       has the rad trigger jump the queue. */
+    playFirePrecombatMain(G, who);
   }
+}
+
+/* v75: everything that happens at the beginning of the
+   precombat main phase, in one place: first Saga chapters
+   (lore counter + chapter ability), then the rad trigger.
+   Each step checks the shared pause flags before the next
+   fires; a pause parks the turn on G.beginPaused ('saga') and
+   playContinueBeginTurn picks it back up. */
+function playPrecombatPaused(G) {
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch ||
+    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick);
+}
+function playFirePrecombatMain(G, who) {
+  if (G.winner) return;
+  playFireSagaTriggers(G, who);
+  if (G.winner) return;
+  if (playPrecombatPaused(G)) { G.beginPaused = 'saga'; return; }
+  playFireRadTrigger(G, who);
 }
 
 /* Resume a beginning phase that paused on a human target / look
@@ -13250,7 +13700,11 @@ function playContinueBeginTurn(G) {
   const stage = G.beginPaused;
   G.beginPaused = null;
   if (stage === 'draw') playDrawStep(G, G.active);
-  else if (stage === 'main1' && !G.winner) { G.step = 'main1'; playLog(G, 'First main phase.'); }
+  else if (stage === 'main1' && !G.winner) { G.step = 'main1'; playLog(G, 'First main phase.'); playFirePrecombatMain(G, G.active); }
+  /* v75: stage 'saga' — the Saga chapters in the precombat
+     window settled; the rad trigger still owes its fire (it
+     was held behind them), so fire it now. */
+  else if (stage === 'saga' && !G.winner) { G.step = 'main1'; playFireRadTrigger(G, G.active); }
   /* v73: stage 'rad' — the turn is already in its first main
      phase; the rad trigger (or a mill pick it caused) has
      settled, so there is nothing left to resume. */
@@ -14000,7 +14454,10 @@ function playNewGame(youCards, aiCards, opts) {
        gets another counter, and The Wise Mothman's mill trigger
        waiting on the human's picks of which creatures get the
        +1/+1 counters the mill earned. */
-    pendingProliferate: null, pendingMillPick: null
+    pendingProliferate: null, pendingMillPick: null,
+    /* v75: Adventure cards waiting in exile — { who, card }
+       entries; the card itself sits in that player's exile. */
+    adventures: []
   };
   if (commander) {
     if (opts.youCommander) G.players.you.commandZone = opts.youCommander;
@@ -14093,7 +14550,14 @@ function playNewPerm(G, card) {
        not a walker. attachedToPlayer is the aura host for an
        "Enchant player" aura (its attachedTo stays null — there
        is no host permanent). */
-    loyalty: null, attachedToPlayer: null
+    loyalty: null, attachedToPlayer: null,
+    /* v75: a Saga's lore counters, its final chapter number,
+       and the highest chapter that has RESOLVED (the state-
+       based sacrifice in playSweepDeaths reads it); a crewed
+       Vehicle's true card rides on baseCard while pm.card is
+       the derived creature copy. */
+    lore: null, sagaMax: 0, sagaResolved: 0,
+    crewed: false, baseCard: null
   };
 }
 
@@ -14189,6 +14653,12 @@ function playRemovePerm(G, who, pm, dest) {
   const fallenAuras = P.battlefield.filter(x => x.attachedTo === pm.id && x.card.isAura);
   P.battlefield.forEach(x => { if (x.attachedTo === pm.id) x.attachedTo = null; });
   pm.attachedTo = null;
+  /* v75: a crewed Vehicle that leaves the battlefield stops
+     being a creature the moment it goes — the zone it lands in
+     receives the TRUE card (the leaves/dies records above were
+     collected against the crewed creature first, which is what
+     the rules say those triggers see). */
+  if (pm.crewed && pm.baseCard) { pm.card = pm.baseCard; pm.baseCard = null; pm.crewed = false; }
   P.battlefield = P.battlefield.filter(x => x !== pm);
   if (pm.isCommander) {
     P.commandZone = pm.card;
@@ -14474,6 +14944,15 @@ function playEnterPermanent(G, who, card, target, xValue) {
     pm.loyalty = card.loyalty != null ? card.loyalty : 0;
     playLog(G, card.name + ' entered with ' + pm.loyalty + ' loyalty counters.');
   }
+  /* v75: a Saga enters with ONE lore counter (a replacement
+     effect — the counter is simply there, like entering with
+     +1/+1 counters); chapter I is queued at the END of this
+     function, after its own ETB if it has one. */
+  if (card.isSaga && card.saga) {
+    pm.lore = 1;
+    pm.sagaMax = card.saga.maxChapter;
+    playLog(G, card.name + ' enters with a lore counter — chapter I begins.');
+  }
   /* v68: other permanents' enters watchers see this entry. The
      records queue only (matched against the battlefield as it now
      stands, the new permanent included — it still never matches
@@ -14557,6 +15036,10 @@ function playEnterPermanent(G, who, card, target, xValue) {
   if (!etb.length && !modalEtb && playHasEtbText(card) && !entersTriggerRuns) {
     playLog(G, card.name + ' has an enter-the-battlefield trigger the game does not auto-run — resolve it manually from the card text.');
   }
+  /* v75: chapter I goes on the stack last — after the Saga's
+     own ETB if it has one (the chapter IS the entry's main
+     event on most Sagas). */
+  if (card.isSaga && card.saga) playQueueChapter(G, who, pm, 1);
   playRefreshEquip(G);
   return pm;
 }
@@ -14599,10 +15082,12 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
      that is what the old combined-cost behaviour accidentally
      charged, and it stays out. */
   let castCard = card;
-  if ((card.isSplit || card.isMdfc) && card.faces && card.faces.length) {
+  if ((card.isSplit || card.isMdfc || card.isAdventure) && card.faces && card.faces.length) {
     /* v74: a modal double-faced card casts exactly like a split
        card — ONE face at that face's own cost; the unchosen
-       face does not exist for this casting. */
+       face does not exist for this casting. v75: an ADVENTURE
+       card rides the same chooser — face 0 is the creature,
+       face 1 the Adventure (or Omen) spell. */
     let fi = (typeof faceIdx === 'number' && card.faces[faceIdx]) ? faceIdx : -1;
     if (fi < 0) {
       fi = card.faces.findIndex(f => !!playPlanPayment(P, f.cost));
@@ -14687,7 +15172,13 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
     /* v73: the chosen X rides the stack item into resolution —
        "enters with X counters" and every X-scaling effect read
        it from here. */
-    xValue: xv
+    xValue: xv,
+    /* v75: this casting is the Adventure half of an Adventure
+       card (its resolution sends the whole card to exile
+       instead of the graveyard — see playResolveStackItem);
+       an Omen half shuffles home instead. */
+    adventure: !!(card.isAdventure && card.faces && castCard === card.faces[1] && !isPerm),
+    omen: !!(card.isAdventure && card.isOmen)
   };
   /* v69: an AI spell carries the counterspell window flag — when
      it reaches the top of the stack, the human may be offered a
@@ -14911,6 +15402,21 @@ function playSweepDeaths(G) {
             playRemovePerm(G, who, pm, 'graveyard');
             removedAny = true;
           }
+        });
+      /* v75: a Saga whose FINAL chapter has resolved is
+         sacrificed — but only once no chapter ability from it
+         is still on the stack (a proliferate can add the last
+         lore counter while an earlier chapter is mid-stack,
+         and the story ends when the last chapter finishes,
+         not before). */
+      P.battlefield.filter(pm => pm.lore != null && pm.sagaMax > 0 && pm.lore >= pm.sagaMax && (pm.sagaResolved || 0) >= pm.sagaMax)
+        .forEach(pm => {
+          if (P.battlefield.indexOf(pm) < 0) return;
+          const onStack = (G.stack || []).some(it => it.chapter != null && it.sourcePermId === pm.id);
+          if (onStack) return;
+          playLog(G, pm.card.name + '’s final chapter is complete — the Saga is sacrificed.');
+          playRemovePerm(G, who, pm, 'graveyard');
+          removedAny = true;
         });
     });
     ['you', 'ai'].forEach(who => {
@@ -15369,7 +15875,12 @@ function playAiBlockAssignments(G) {
 
 function playCleanup(G) {
   ['you', 'ai'].forEach(who => {
-    G.players[who].battlefield.forEach(pm => { pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; pm.baseP = null; pm.baseT = null; /* v73: base P/T settings end with the turn */ });
+    G.players[who].battlefield.forEach(pm => {
+      pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; pm.baseP = null; pm.baseT = null; /* v73: base P/T settings end with the turn */
+      /* v75: a crewed Vehicle stops being a creature at
+         cleanup — its true card comes back. */
+      if (pm.crewed && pm.baseCard) { pm.card = pm.baseCard; pm.baseCard = null; pm.crewed = false; }
+    });
   });
   /* v72: attacking-state statics switch back off with the flags */
   playRefreshStatics(G);
@@ -15432,12 +15943,23 @@ function playAiMain(G, who) {
     const cc = playCommanderCost(G, who);
     if (cc && playTryPayCard(G, who, P.commandZone, cc)) { playCastCommander(G, who, playAiEtbTarget(G, who, P.commandZone)); if (paused()) return; }
   }
+  /* v75: a creature waiting on an adventure in the AI's exile
+     is cast from there when the AI can pay for it — before the
+     hand scan, so a stranded creature comes back promptly. */
+  (G.adventures || []).filter(a => a.who === who && P.exile.indexOf(a.card) >= 0).forEach(a => {
+    if (G.winner || paused()) return;
+    const cr = a.card.faces ? a.card.faces[0] : a.card;
+    if (playTryPayCard(G, who, cr, cr.cost)) playCastFromExile(G, who, a.card, playAiEtbTarget(G, who, cr));
+  });
+  if (paused()) return;
   let guard = 0;
   while (guard++ < 24 && !G.winner && !paused()) {
     const creatures = P.hand.map((c, i) => ({ c: c, i: i }))
       .filter(x => x.c.isCreature && playTryPayCard(G, who, x.c, x.c.cost))
       .sort((a, b) => b.c.cmc - a.c.cmc);
-    if (creatures.length) { playCast(G, who, creatures[0].i, playAiEtbTarget(G, who, creatures[0].c)); continue; }
+    /* v75: the AI always plays an Adventure card as its
+       CREATURE (face 0) — it never sends one on an adventure. */
+    if (creatures.length) { playCast(G, who, creatures[0].i, playAiEtbTarget(G, who, creatures[0].c), null, creatures[0].c.isAdventure ? 0 : undefined); continue; }
     const perms = P.hand.map((c, i) => ({ c: c, i: i }))
       .filter(x => (x.c.isArtifact || x.c.isEnchantment || x.c.isPlaneswalker) &&
         /* v70: a split permanent (a Room) is payable if either half is;
@@ -15561,6 +16083,9 @@ function playAiMain(G, who) {
    deathtouch and indestructible. */
 function playAiChooseAttackers(G) {
   const P = G.players.ai, D = G.players.you;
+  /* v75: crew first — a Vehicle the AI crews now is among the
+     attackers judged below. */
+  playAiCrewVehicles(G);
   const defs = D.battlefield.filter(pm => pm.card.isCreature && !pm.tapped);
   return P.battlefield.filter(pm => playCanAttack(pm)).filter(a => {
     if (!defs.length) return true;
@@ -15779,6 +16304,10 @@ const playUI = {
      collected ({ permId, idx, label, stage, sacPermId,
      discardIdxs }). */
   splitCast: null, pendingAbility: null,
+  /* v75: pendingCrew = a crew cost being collected by taps
+     ({ vehId, picked: [permIds] }) — the Vehicle's panel opens
+     it, creature taps toggle the picks, "Crew it" confirms. */
+  pendingCrew: null,
   /* v74: attackTargets = { attackerPermId: walkerPermId } —
      which of your chosen attackers are aimed at an enemy
      planeswalker instead of the enemy player (attackers step). */
@@ -16093,7 +16622,7 @@ async function playStartGame() {
     playUI.game.log.push(playUI.deckSizeNote);
     playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null; playUI.modeCast = null;
     playUI.splitCast = null; playUI.pendingAbility = null;
-    playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
+    playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
     $('#play-game').hidden = false;
     playLockScroll(true);
@@ -16144,7 +16673,7 @@ function playQuitGame() {
   playUI.game = null;
   playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.modeCast = null;
   playUI.splitCast = null; playUI.pendingAbility = null;
-  playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
+  playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
   const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
   const look = $('#play-look'); if (look) look.hidden = true;
   playLockScroll(false);
@@ -16164,6 +16693,11 @@ function playTileLabel(pm, P) {
   if (c.isPlaneswalker) s += ' · ' + (pm.loyalty != null ? pm.loyalty : (c.loyalty || 0)) + ' loyalty';
   if (pm.counters) s += ' · +' + pm.counters + ' counter' + (pm.counters > 1 ? 's' : '');
   if (pm.minusCounters) s += ' · -' + pm.minusCounters + ' counter' + (pm.minusCounters > 1 ? 's' : '');
+  /* v75: a Saga's lore counters ride the label (chapter
+     playNumRoman(lore) of sagaMax), and a crewed Vehicle says
+     so (its P/T above comes from the derived creature card). */
+  if (pm.lore != null) s += ' · ' + pm.lore + ' lore';
+  if (pm.crewed) s += ' · crewed';
   if (P && pm.attachedTo != null) {
     const host = P.battlefield.find(x => x.id === pm.attachedTo);
     if (host) s += ' · on ' + host.card.name;
@@ -16254,7 +16788,17 @@ function playFieldHtml(P, side) {
      render order changes — the permanents and game state are the
      same objects either way. */
   const html = side === 'ai' ? landsRow + othersRow : othersRow + landsRow;
-  return html || '<p class="muted small play-none">Nothing on the battlefield yet.</p>';
+  /* v75: cards waiting "on an adventure" in exile get a
+     visible strip of their own (exile otherwise has no display
+     at all) — the creature face's name, ready to be cast from
+     the actions panel. */
+  const G2 = playUI.game;
+  const advs = G2 && G2.adventures ? G2.adventures.filter(a => a.who === side && P.exile.indexOf(a.card) >= 0) : [];
+  const advRow = advs.length ? '<div class="play-row play-adv-row"><span class="play-zone-label">On an adventure:</span>' + advs.map(a => {
+    const creature = a.card.faces ? a.card.faces[0] : a.card;
+    return '<span class="play-tile play-zone-tile">' + playTileArt(a.card) + '<span class="play-tile-label">' + esc(creature.name) + ' · in exile</span></span>';
+  }).join('') + '</div>' : '';
+  return (html || '<p class="muted small play-none">Nothing on the battlefield yet.</p>') + advRow;
 }
 
 /* The command zone strip for one player (Commander mode only):
@@ -16625,7 +17169,11 @@ function renderPlayActions() {
          still casts, at face value, like any manual spell). */
       const sc = playUI.splitCast;
       html = '<p><strong>' + esc(sc.card.name) + '</strong> ' +
-        (sc.card.isMdfc
+        (sc.card.isAdventure
+          ? (sc.card.isOmen
+            ? 'is an Omen card — cast the creature, or cast the Omen spell first (it resolves, then the card shuffles into your library):'
+            : 'is an Adventure card — cast the creature, or cast the Adventure spell first (it resolves, then the card waits in exile and the creature can be cast from there):')
+          : sc.card.isMdfc
           ? 'is a modal double-faced card — play ONE face; the other face does not happen:'
           : 'is a split card — cast ONE half at its own cost:') +
         '</p><div class="row wrap gap">' +
@@ -16644,6 +17192,7 @@ function renderPlayActions() {
           const fAfford = !!playTryPayCard(G, 'you', f, f.cost); /* v72: reducers count */
           return '<button type="button" class="btn ' + (fAfford ? 'btn-accent' : 'btn-ghost') + '" data-pact="btn" data-act="cast-face" data-midx="' + fi + '"' + (fAfford ? '' : ' disabled') + '>' +
             esc(f.name) + (f.manaCost ? ' (' + esc(f.manaCost) + ')' : '') +
+            (sc.card.isAdventure && fi === 1 ? ' — ' + (sc.card.isOmen ? 'Omen' : 'Adventure') : '') +
             (fEff.kind === 'none' ? ' <span class="muted">(manual effect)</span>' : '') +
             '<br><span class="small">' + esc(firstLine) + '</span></button>';
         }).join('') +
@@ -16696,7 +17245,7 @@ function renderPlayActions() {
            Cast button opens the half-chooser. v74: same for a
            modal double-faced card, whose land face counts as
            affordable while the turn's land play is unused. */
-        const afford = (sel.isSplit || sel.isMdfc) ? sel.faces.some(f => f.isLand ? you.landsPlayed < 1 : !!playTryPayCard(G, 'you', f, f.cost)) : !!playTryPayCard(G, 'you', sel, sel.cost); /* v72: reducers count */
+        const afford = (sel.isSplit || sel.isMdfc || sel.isAdventure) ? sel.faces.some(f => f.isLand ? you.landsPlayed < 1 : !!playTryPayCard(G, 'you', f, f.cost)) : !!playTryPayCard(G, 'you', sel, sel.cost); /* v72: reducers count */
         html = '<p><strong>' + esc(sel.name) + '</strong> — ' + esc(sel.typeLine) + (sel.manaCost ? ' · ' + esc(sel.manaCost) : '') + '</p><div class="row wrap gap">';
         if (sel.isLand) {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="play-land"' + (you.landsPlayed >= 1 ? ' disabled' : '') + '>Play land</button>';
@@ -16706,6 +17255,8 @@ function renderPlayActions() {
           if (!afford) html += '<span class="muted small">Not enough mana yet.</span>';
           if (sel.isSplit) html += '<span class="muted small">A split card — you cast ONE half at that half’s own cost; the other half does not happen.</span>';
           if (sel.isMdfc) html += '<span class="muted small">A modal double-faced card — you play ONE face at that face’s own cost (a land face is played as a land); the other face does not happen.</span>';
+          if (sel.isAdventure && !sel.isOmen) html += '<span class="muted small">An Adventure card — Cast opens both halves: the creature itself, or the Adventure spell first. After the spell resolves the card waits in exile “on an adventure” and the creature can be cast from there later.</span>';
+          if (sel.isAdventure && sel.isOmen) html += '<span class="muted small">An Omen card — Cast opens both halves: the creature itself, or the Omen spell first. After the spell resolves the card shuffles back into your library, as printed.</span>';
           if (sel.isAura && sel.auraTarget) html += '<span class="muted small">An aura — you’ll tap the ' + esc(sel.auraTarget.text.replace(/^Enchant\s+/i, '')) + ' it enchants after tapping Cast.</span>';
           if (etbT) html += '<span class="muted small">Its enter effect needs a target — you’ll tap it after tapping Cast.</span>';
           if (eff.kind === 'modal') html += '<span class="muted small">Choose one — you’ll pick which mode happens when you cast it.</span>';
@@ -16730,10 +17281,31 @@ function renderPlayActions() {
         html += playAbilityButtonsHtml(G, selPm, 'main') +
           '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
+      } else if (playUI.pendingCrew) {
+        /* v75: the crew flow — tap your untapped creatures to
+           pick the crew; the total must reach the crew cost. */
+        const pc = playUI.pendingCrew;
+        const veh = you.battlefield.find(pm => pm.id === pc.vehId);
+        const need = veh ? (veh.card.crewN || 0) : 0;
+        const pickedPms = pc.picked.map(id => you.battlefield.find(pm => pm.id === id)).filter(Boolean);
+        const total = pickedPms.reduce((s, pm) => s + playEffPower(pm), 0);
+        html = '<p><strong>Crewing ' + esc(veh ? veh.card.name : 'the Vehicle') + '</strong> — tap your untapped creatures to crew it. ' +
+          'Picked power: ' + total + ' / ' + need + ' needed.' +
+          (pickedPms.length ? ' (' + pickedPms.map(pm => pm.card.name).join(', ') + ')' : '') +
+          ' Summoning-sick creatures CAN crew — crewing is not a tap ability of theirs.</p>' +
+          '<div class="row wrap gap">' +
+          '<button type="button" class="btn btn-accent" data-pact="btn" data-act="crew-confirm"' + (total >= need && pickedPms.length ? '' : ' disabled') + '>🚗 Crew it</button>' +
+          '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="cancel-crew">Cancel</button></div>';
       } else if (selPm) {
         const hosts = you.battlefield.filter(pm => pm.attachedTo === selPm.id).map(pm => pm.card.name);
+        /* v75: an uncrewed Vehicle gets its Crew button here —
+           main phases only (the stated simplification: no
+           crewing in the blockers step). */
+        const crewBtn = (selPm.card.isVehicle && !selPm.crewed && !selPm.card.isCreature && selPm.card.crewN != null)
+          ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="crew-start">🚗 Crew ' + selPm.card.crewN + '…</button>' : '';
+        const crewNote = selPm.crewed ? '<span class="muted small">Crewed — it is a creature until end of turn.</span>' : '';
         html = '<p><strong>' + esc(selPm.card.name) + '</strong>' + (hosts.length ? ' — carrying ' + esc(hosts.join(', ')) : '') + '</p>' +
-          '<div class="row wrap gap">' + playAbilityButtonsHtml(G, selPm, 'main') +
+          '<div class="row wrap gap">' + crewBtn + playAbilityButtonsHtml(G, selPm, 'main') + crewNote +
           '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
       } else {
@@ -16747,6 +17319,16 @@ function renderPlayActions() {
           '★ Cast commander — ' + esc(you.commandZone.name) + ' (' + esc(you.commandZone.manaCost || 'no cost') + (you.commanderCasts ? ' + tax {' + (2 * you.commanderCasts) + '}' : '') + ')</button>' +
           (affordC ? '' : '<span class="muted small">Not enough mana yet.</span>') + '</div>';
       }
+      /* v75: creatures waiting on an adventure in your exile
+         can be cast from there, at their own cost. */
+      (G.adventures || []).filter(a => a.who === 'you' && you.exile.indexOf(a.card) >= 0).forEach(a => {
+        const creature = a.card.faces ? a.card.faces[0] : a.card;
+        const affordA = !!playTryPayCard(G, 'you', creature, creature.cost);
+        html += '<div class="row wrap gap" style="margin-top:8px;">' +
+          '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-adventure" data-midx="' + you.exile.indexOf(a.card) + '"' + (affordA ? '' : ' disabled') + '>' +
+          '🧭 Cast ' + esc(creature.name) + ' from exile — on an adventure (' + esc(creature.manaCost || 'no cost') + ')</button>' +
+          (affordA ? '' : '<span class="muted small">Not enough mana yet.</span>') + '</div>';
+      });
       html += '<div class="row wrap gap" style="margin-top:8px;">' +
         (G.step === 'main1' ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="go-combat">⚔ Go to combat</button>' : '') +
         '<button type="button" class="btn" data-pact="btn" data-act="end-turn">End turn →</button></div>';
@@ -16900,6 +17482,7 @@ function playResolvePendingCast(target) {
   playUI.pendingCast = null;
   let res;
   if (pc.commander) res = playCastCommander(G, 'you', target, pc.xValue);
+  else if (pc.adventureCard) res = playCastFromExile(G, 'you', pc.adventureCard, target); /* v75: a creature cast from exile, off an adventure */
   else res = playCast(G, 'you', pc.idx, target, pc.modeEffect || null, pc.faceIdx, pc.xValue); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too */
   if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4000);
   playUI.selHand = -1;
@@ -17057,6 +17640,22 @@ function playHandlePermTap(side, pid) {
       if (!res.ok) showNotice(res.reason === 'no-equip-cost' ? 'That Equipment’s equip cost isn’t a plain mana cost — equip it by hand from the card text.' : res.reason, 4000);
       playUI.pendingEquip = null;
       playUI.selPerm = null;
+      renderPlay();
+    }
+    return;
+  }
+  /* v75: picking the crew — taps on your creatures toggle them
+     in the crew list (the panel shows the running power total);
+     "Crew it" in the panel confirms. Main phases only. */
+  if (playUI.pendingCrew && (G.step === 'main1' || G.step === 'main2')) {
+    if (side === 'you' && pm) {
+      const pc = playUI.pendingCrew;
+      if (pid === pc.vehId) { showNotice('That’s the Vehicle being crewed — tap your creatures to crew it, or Cancel.', 3500); return; }
+      const ix = pc.picked.indexOf(pid);
+      if (ix >= 0) pc.picked.splice(ix, 1);
+      else if (!pm.card.isCreature) showNotice(pm.card.name + ' is not a creature right now — only creatures can crew.', 4000);
+      else if (pm.tapped) showNotice(pm.card.name + ' is tapped — it cannot crew.', 4000);
+      else pc.picked.push(pid);
       renderPlay();
     }
     return;
@@ -17366,12 +17965,13 @@ function playHandleButton(act, midx, pid, aidx) {
     const idx = playUI.selHand;
     const card = you.hand[idx];
     if (!card) return;
-    if (card.isSplit || card.isMdfc) {
+    if (card.isSplit || card.isMdfc || card.isAdventure) {
       /* v70: a split card opens the half-chooser — you cast ONE
          half at its own cost; the whole-card cost is never what
          a half costs. v74: a modal double-faced card opens the
          same chooser for its faces (a land face is played as a
-         land from there). */
+         land from there). v75: an Adventure card opens it too —
+         creature face, or the Adventure/Omen spell face. */
       playUI.splitCast = { idx: idx, card: card };
       renderPlay();
       return;
@@ -17452,6 +18052,41 @@ function playHandleButton(act, midx, pid, aidx) {
     return;
   }
   if (act === 'cancel-equip') { playUI.pendingEquip = null; renderPlay(); return; }
+  /* v75: the crew flow's buttons. */
+  if (act === 'crew-start') {
+    if (playUI.selPerm != null) { playUI.pendingCrew = { vehId: playUI.selPerm, picked: [] }; playUI.selPerm = null; renderPlay(); }
+    return;
+  }
+  if (act === 'crew-confirm') {
+    const pc = playUI.pendingCrew;
+    if (pc) {
+      const res = playCrewVehicle(G, 'you', pc.vehId, pc.picked.slice());
+      if (!res.ok) showNotice(res.reason, 4000);
+      playUI.pendingCrew = null;
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'cancel-crew') { playUI.pendingCrew = null; renderPlay(); return; }
+  /* v75: cast a creature from exile — it was on an adventure.
+     A creature whose enter effect needs a target collects the
+     tap first, like a hand cast. */
+  if (act === 'cast-adventure') {
+    const card = you.exile[Number(midx)];
+    if (!card || !(G.adventures || []).some(a => a.who === 'you' && a.card === card)) { showNotice('That card is no longer on an adventure.', 4000); return; }
+    const creature = card.faces ? card.faces[0] : card;
+    const etbT = playEtbTargetEffect(creature);
+    if (etbT) {
+      playUI.pendingCast = { adventureCard: card, card: creature, effect: etbT, etb: true };
+      renderPlay();
+    } else {
+      const res = playCastFromExile(G, 'you', card, null);
+      if (!res.ok) showNotice(res.reason, 4000);
+      if (G.pendingLook) playUI.lookBottom = new Set();
+      renderPlay();
+    }
+    return;
+  }
   if (act === 'deselect-perm') { playUI.selPerm = null; renderPlay(); return; }
   if (act === 'view-perm') {
     const pm = you.battlefield.find(x => x.id === playUI.selPerm);
