@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v61'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v62'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -10549,6 +10549,7 @@ async function playStartGame() {
       label + ' — ' + built.cards.length + ' cards in the library' +
       (built.wantedTotal > built.cards.length + (youCommander ? 1 : 0) ? ' (' + (built.wantedTotal - built.cards.length - (youCommander ? 1 : 0)) + ' listed copies left out — you don’t own them)' : '') +
       '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).' + modeNote;
+    playUI.game.log.push(playUI.deckSizeNote);
     playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null;
     playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
@@ -10565,11 +10566,29 @@ async function playStartGame() {
 /* Phase 1.5, per Jakson: NO scrolling while playing. While a game
    is up, the page becomes one fixed board sized to the viewport
    (see the play-locked / play-active rules in styles.css); the
-   setup screen scrolls normally. */
+   setup screen scrolls normally.
+   v62 hardening — Jakson's phone STILL scrolled under the v61 lock:
+   v61 set overflow:hidden on <body> only, but on phones the
+   document scroller is <html>, so the page underneath kept moving.
+   Now the lock class goes on BOTH elements (with overscroll-behavior:
+   none in CSS), and a touchmove guard swallows any drag that does
+   not start inside one of the board's own scroll strips (the two
+   battlefields, the hand, the look panel, the actions box, the log,
+   the zoom card), so the board itself can never be dragged around.
+   The lock is applied once in playStartGame and removed only in
+   playQuitGame — nothing else in the app touches these classes. */
+function playTouchGuard(e) {
+  if (e.target && e.target.closest &&
+      e.target.closest('#play-ai-field, #play-you-field, #play-hand, #play-look, .play-actions, .play-log, .play-zoom-card')) return;
+  e.preventDefault();
+}
 function playLockScroll(on) {
+  document.documentElement.classList.toggle('play-locked', !!on);
   document.body.classList.toggle('play-locked', !!on);
   const page = $('#page-play');
   if (page) page.classList.toggle('play-active', !!on);
+  if (on) document.addEventListener('touchmove', playTouchGuard, { passive: false });
+  else document.removeEventListener('touchmove', playTouchGuard);
 }
 
 function playQuitGame() {
@@ -10602,11 +10621,23 @@ function playTileLabel(pm, P) {
   return s;
 }
 
+/* v62: every Play tile renders through this fixed-shape picture box.
+   The box keeps the card aspect ratio whether or not the image has
+   loaded, the card NAME is always rendered as text inside it, and
+   the <img> (eager — never lazy, so a hand card starts loading the
+   moment it is dealt) fills the box on top of the name once it
+   arrives. A tile can never collapse to zero size waiting on an
+   image, which is what made the opening hand invisible in v61. */
+function playTileArt(c) {
+  return '<span class="play-tile-art"><span class="play-tile-artname">' + esc(c.name) + '</span>' +
+    (c.image ? '<img src="' + esc(c.image) + '" alt="" decoding="async">' : '') + '</span>';
+}
+
 function playPermTile(pm, side, extraClass, P) {
   const c = pm.card;
   return '<button type="button" class="play-tile' + (pm.tapped ? ' tapped' : '') + (extraClass ? ' ' + extraClass : '') +
     '" data-pact="perm" data-side="' + side + '" data-pid="' + pm.id + '">' +
-    (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
+    playTileArt(c) +
     '<span class="play-tile-label">' + esc(playTileLabel(pm, P)) + '</span></button>';
 }
 
@@ -10639,7 +10670,7 @@ function playZoneHtml(P, side) {
   if (P.commandZone) {
     const c = P.commandZone;
     html += '<button type="button" class="play-tile play-zone-tile" data-pact="zone" data-side="' + side + '">' +
-      (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
+      playTileArt(c) +
       '<span class="play-tile-label">' + esc(c.name) + ' ★' + (P.commanderCasts ? ' · tax +{' + (2 * P.commanderCasts) + '}' : '') + '</span></button>';
   } else {
     html += '<span class="muted small">commander is on the battlefield</span>';
@@ -10668,7 +10699,7 @@ function renderPlayLook() {
     'Tap any you want on the <strong>bottom</strong>; the rest stay on top in this order.</p>' +
     '<div class="play-row">' + cards.map((c, i) =>
       '<button type="button" class="play-tile play-hand-tile' + (playUI.lookBottom.has(i) ? ' sel' : '') + '" data-pact="look" data-idx="' + i + '">' +
-      (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
+      playTileArt(c) +
       '<span class="play-tile-label">' + esc(c.name) + (playUI.lookBottom.has(i) ? ' · → bottom' : ' · stays on top') + '</span></button>'
     ).join('') + '</div>' +
     '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="look-done">Done</button></div>';
@@ -10687,13 +10718,15 @@ function renderPlay() {
   $('#play-ai-field').innerHTML = playFieldHtml(ai, 'ai');
   $('#play-you-field').innerHTML = playFieldHtml(you, 'you');
   renderPlayLook();
-  $('#play-mid').innerHTML = '<span>' + esc(playUI.deckSizeNote) + '</span>' +
-    '<span class="play-turn">Turn ' + G.turn + ' — ' + (G.step === 'over' ? 'game over' : (G.active === 'you' ? 'your turn' : 'Practice AI’s turn')) + '</span>';
+  /* v62: play-mid lives in the pinned top bar now, so it carries only
+     the turn line; the long deck-size note was pushed into the game
+     log once at start (see playStartGame). */
+  $('#play-mid').innerHTML = '<span class="play-turn">Turn ' + G.turn + ' — ' + (G.step === 'over' ? 'game over' : (G.active === 'you' ? 'your turn' : 'Practice AI’s turn')) + '</span>';
   const hand = $('#play-hand');
   hand.innerHTML = you.hand.map((c, i) => {
     const cls = (i === playUI.selHand) ? 'sel' : '';
     return '<button type="button" class="play-tile play-hand-tile ' + cls + '" data-pact="hand" data-idx="' + i + '">' +
-      (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
+      playTileArt(c) +
       '<span class="play-tile-label">' + esc(c.name) + (c.manaCost ? ' · ' + esc(c.manaCost) : '') + '</span></button>';
   }).join('') || '<p class="muted small play-none">Your hand is empty.</p>';
   renderPlayActions();

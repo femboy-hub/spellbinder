@@ -586,15 +586,24 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 .play-life { font-size: 1.25rem; font-weight: 800; color: var(--accent); }
 .play-field { margin-bottom: .4rem; }
 .play-row { display: flex; flex-wrap: wrap; gap: .45rem; margin-bottom: .45rem; }
-.play-tile { width: 76px; padding: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; color: var(--text); }
+.play-tile { width: 76px; padding: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; color: var(--text); display: flex; flex-direction: column; text-align: left; }
+/* v62: the picture box has a FIXED card shape (63:88) whether or not
+   the image has loaded. The card name is rendered as text inside the
+   box and the <img> fills the box on top of it once it arrives, so a
+   tile can never collapse to zero height waiting on an image — it is
+   always visible and tappable. */
+.play-tile-art { position: relative; display: block; width: 100%; aspect-ratio: 63 / 88; background: var(--border); overflow: hidden; flex: 0 0 auto; }
+.play-tile-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.play-tile-artname { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: .25rem; font-size: .62rem; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
 .play-lands .play-tile { width: 56px; }
-.play-tile img { display: block; width: 100%; height: auto; }
-.play-tile.tapped img { transform: rotate(10deg); opacity: .5; }
+.play-tile.tapped .play-tile-art { transform: rotate(10deg); opacity: .55; }
 .play-tile.sel { outline: 3px solid var(--accent); outline-offset: 1px; }
 .play-tile.blocking { outline: 3px solid var(--ok); outline-offset: 1px; }
 .play-tile.blocked { outline: 3px solid var(--danger); outline-offset: 1px; }
-.play-tile-label { display: block; font-size: .6rem; line-height: 1.2; padding: .2rem .25rem; overflow-wrap: anywhere; }
+.play-tile-label { display: block; font-size: .6rem; line-height: 1.2; padding: .2rem .25rem; overflow-wrap: anywhere; flex: 0 0 auto; }
 .play-tile-name { display: block; padding: .6rem .3rem; font-size: .7rem; }
+.play-topbar { display: flex; align-items: center; gap: .5rem; }
+.play-quit-btn { flex: 0 0 auto; white-space: nowrap; }
 .play-hand-tile { width: 88px; }
 .play-none { padding: .3rem 0; }
 .play-mid { display: flex; flex-wrap: wrap; gap: .3rem .8rem; justify-content: space-between; font-size: .8rem; color: var(--muted); border-top: 1px dashed var(--border); border-bottom: 1px dashed var(--border); padding: .35rem 0; margin: .4rem 0; }
@@ -617,27 +626,41 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 .play-look { background: var(--surface); border: 2px solid var(--accent); border-radius: var(--radius-sm); padding: .6rem .7rem; margin: .6rem 0; }
 .play-look p { margin-bottom: .45rem; }
 
-/* Play Phase 1.5 (v61) — NO SCROLLING WHILE PLAYING (Jakson's rule):
-   while a game is active the Play page is one fixed board sized to
-   the viewport. The page itself never scrolls (body.play-locked +
-   #page-play.play-active); each battlefield and the hand shrink and
-   scroll INSIDE their own strip if they ever overflow, and the log
-   keeps its own small internal scroll. The setup screen is not
-   affected — it scrolls normally. */
-body.play-locked { overflow: hidden; }
-#page-play.play-active { position: fixed; inset: 0; height: 100dvh; z-index: 45; background: var(--bg); overflow: hidden; display: flex; flex-direction: column; padding: .5rem .6rem; box-sizing: border-box; }
-#page-play.play-active .page-head { flex: 0 0 auto; margin: 0 0 .2rem; }
+/* Play Phase 1.5 (v61) + v62 hardening — NO SCROLLING WHILE PLAYING
+   (Jakson's rule): while a game is active the Play page is one fixed
+   board sized to the viewport and EVERY essential zone fits inside
+   it. The setup screen is not affected — it scrolls normally.
+   v62 changes, from Jakson's real-phone report that v61 still
+   scrolled and the hand was invisible:
+   - the lock class goes on BOTH <html> and <body> (v61 locked only
+     <body>, but on phones <html> is the scroller, so the page kept
+     scrolling), with overscroll-behavior: none on top;
+   - playLockScroll also swallows touch drags that start outside the
+     board's own scroll strips (see app.js);
+   - the board is a bounded flex column: every zone may shrink
+     (min-height: 0), tiles scale with the viewport height via
+     clamp(), the log is a fixed-height strip, and Quit lives in the
+     top bar — nothing essential can sit below the fold. */
+html.play-locked, body.play-locked { overflow: hidden; overscroll-behavior: none; }
+html.play-locked { height: 100%; }
+body.play-locked { height: 100%; }
+#page-play.play-active { position: fixed; top: 0; right: 0; bottom: 0; left: 0; max-height: 100dvh; z-index: 45; background: var(--bg); overflow: hidden; display: flex; flex-direction: column; padding: .4rem .5rem; box-sizing: border-box; }
+#page-play.play-active .page-head { display: none; }
 #page-play.play-active #play-game { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
-#page-play.play-active .play-bar { flex: 0 0 auto; margin: .25rem 0 .15rem; }
-#page-play.play-active .play-zone { flex: 0 0 auto; }
-#page-play.play-active #play-ai-field, #page-play.play-active #play-you-field { flex: 1 1 0; min-height: 40px; overflow-y: auto; margin-bottom: .15rem; }
-#page-play.play-active .play-mid { flex: 0 0 auto; }
-#page-play.play-active #play-game h3.family-title { display: none; }
-#page-play.play-active #play-hand { flex: 0 1 auto; max-height: 21dvh; overflow-y: auto; margin-bottom: .15rem; }
-#page-play.play-active #play-look { flex: 0 1 auto; max-height: 30dvh; overflow-y: auto; margin: .3rem 0; }
-#page-play.play-active .play-actions { flex: 0 0 auto; margin: .3rem 0; padding: .45rem .6rem; max-height: 24dvh; overflow-y: auto; }
-#page-play.play-active .play-log { flex: 0 0 58px; max-height: 58px; overflow-y: auto; }
-#page-play.play-active .play-tile { width: 56px; }
-#page-play.play-active .play-lands .play-tile { width: 42px; }
-#page-play.play-active .play-hand-tile { width: 64px; }
-#page-play.play-active .play-zone-tile { width: 44px; }
+#page-play.play-active #play-topbar { flex: 0 0 auto; margin-bottom: .1rem; }
+#page-play.play-active .play-mid { flex: 1 1 auto; min-width: 0; margin: 0; padding: .1rem 0; border-top: 0; border-bottom: 0; font-size: .78rem; }
+#page-play.play-active .play-bar { flex: 0 0 auto; margin: .15rem 0 .1rem; }
+#page-play.play-active .play-bar-main { padding: .3rem .5rem; }
+#page-play.play-active .play-life { font-size: 1.05rem; }
+#page-play.play-active .play-zone { flex: 0 0 auto; margin: .1rem 0; }
+#page-play.play-active #play-ai-field, #page-play.play-active #play-you-field { flex: 1 1 0; min-height: 0; overflow-y: auto; margin-bottom: .1rem; }
+#page-play.play-active #play-hand { position: relative; z-index: 2; flex: 0 1 auto; min-height: 0; max-height: 26dvh; overflow-y: auto; margin-bottom: .1rem; }
+#page-play.play-active #play-look { flex: 0 1 auto; min-height: 0; max-height: 30dvh; overflow-y: auto; margin: .2rem 0; }
+#page-play.play-active .play-actions { position: relative; z-index: 1; flex: 0 1 auto; min-height: 0; margin: .2rem 0; padding: .4rem .55rem; max-height: 22dvh; overflow-y: auto; }
+#page-play.play-active .play-log { flex: 0 0 46px; max-height: 46px; overflow-y: auto; font-size: .78rem; padding: .3rem .5rem; }
+#page-play.play-active .play-tile { width: clamp(38px, 9.5dvh, 56px); }
+#page-play.play-active .play-lands .play-tile { width: clamp(30px, 7.5dvh, 44px); }
+#page-play.play-active .play-hand-tile { width: clamp(46px, 12.5dvh, 68px); }
+#page-play.play-active .play-zone-tile { width: clamp(34px, 8.5dvh, 46px); }
+#page-play.play-active .play-tile-label { padding: .12rem .2rem; }
+#page-play.play-active .play-zone-tile .play-tile-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

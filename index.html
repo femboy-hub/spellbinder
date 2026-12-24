@@ -370,7 +370,7 @@
           <p id="live-status" class="muted small"></p>
           <p id="live-ai-timing" class="muted small" hidden></p>
           <p id="live-ai-debug" class="muted small" hidden></p>
-          <p class="muted small">Spellbinder <span id="app-version-scanner">v61</span></p>
+          <p class="muted small">Spellbinder <span id="app-version-scanner">v62</span></p>
           <div id="live-stage" class="live-stage" hidden>
             <video id="live-video" playsinline muted></video>
             <div id="live-guide" class="live-guide"></div>
@@ -405,7 +405,7 @@
     </section>
 
 
-    <!-- Play (Package v61, Phase 1.5): a solo practice duel against a
+    <!-- Play (Package v62, Phase 1.5 + phone fixes): a solo practice duel against a
          simple built-in AI, with decks built from your own
          collection. The game runs entirely in memory — it reads your
          decks and Main Collection and writes nothing back. While a
@@ -450,22 +450,23 @@
           away.</p>
       </div>
       <div id="play-game" hidden>
+        <!-- v62: the top bar is pinned inside the fixed board — the
+             turn line and the Quit button are ALWAYS on screen,
+             never dependent on scroll position. -->
+        <div id="play-topbar" class="play-topbar">
+          <div id="play-mid" class="play-mid"></div>
+          <button id="play-quit" class="btn btn-ghost play-quit-btn" type="button">✕ Quit</button>
+        </div>
         <div id="play-ai-bar" class="play-bar"></div>
         <div id="play-ai-zone" class="play-zone" hidden></div>
         <div id="play-ai-field" class="play-field"></div>
-        <div id="play-mid" class="play-mid"></div>
         <div id="play-you-field" class="play-field"></div>
         <div id="play-you-zone" class="play-zone" hidden></div>
         <div id="play-you-bar" class="play-bar"></div>
-        <h3 class="family-title">Your hand</h3>
-        <div id="play-hand" class="play-field"></div>
+        <div id="play-hand" class="play-field" aria-label="Your hand"></div>
         <div id="play-look" class="play-look" hidden></div>
         <div id="play-actions" class="play-actions"></div>
-        <h3 class="family-title">Game log</h3>
-        <div id="play-log" class="play-log"></div>
-        <div class="row wrap gap" style="margin-top:10px;">
-          <button id="play-quit" class="btn btn-ghost" type="button">Quit game</button>
-        </div>
+        <div id="play-log" class="play-log" aria-label="Game log"></div>
       </div>
       <div id="play-zoom" class="play-zoom" hidden>
         <div class="play-zoom-card">
@@ -603,7 +604,7 @@
 
         <button class="btn btn-accent" type="submit">Save profile</button>
         <p id="profile-status" class="muted"></p>
-        <p class="muted small">Spellbinder <span id="app-version-profile">v61</span></p>
+        <p class="muted small">Spellbinder <span id="app-version-profile">v62</span></p>
         <p id="profile-error" class="error" hidden></p>
       </form>
     </section>
