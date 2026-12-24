@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v78'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v79'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -11393,6 +11393,10 @@ function playKwOf(pm) {
      exactly like its own — blocking legality, combat, the tile
      badge and the zoom all read through here. */
   (pm.staticKw || []).forEach(k => { if (out.indexOf(k) < 0) out.push(k); });
+  /* v79: keywords granted until end of turn by a resolved
+     effect ("gains menace until end of turn") — playCleanup
+     clears pm.tempKw with the pumps. */
+  (pm.tempKw || []).forEach(k => { if (out.indexOf(k) < 0) out.push(k); });
   return out;
 }
 function playHasKw(pm, kw) { return !!pm && playKwOf(pm).indexOf(kw) >= 0; }
@@ -11644,6 +11648,11 @@ function playNormalizeCard(raw) {
      the permanent on the battlefield is the front face). */
   norm.isBattle = /\bBattle\b/.test(typeLine);
   norm.isSiege = norm.isBattle && /\bSiege\b/.test(typeLine);
+  /* v79: a Duskmourn Room — an enchantment split card whose
+     type line names Room. The whole card carries the flag (for
+     the cast chooser and the classifier); each FACE carries it
+     too (a face on the battlefield is the Room permanent). */
+  norm.isRoom = /\bRoom\b/.test(typeLine);
   norm.defense = (face.defense != null && !isNaN(parseInt(face.defense, 10))) ? parseInt(face.defense, 10) : null;
   if (norm.isBattle && raw && raw.layout === 'transform' && Array.isArray(raw.card_faces) && raw.card_faces.length >= 2) {
     norm.faces = raw.card_faces.map(f => playNormalizeCard(f));
@@ -12177,7 +12186,7 @@ function playParseEffect(card) {
      divided spell whose only other sentence is a plain draw
      (Electrolyze) runs the draw as its follow-up, the same
      rider treatment proliferate / investigate get. */
-  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided')) {
+  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover')) {
     const restTxt = text.slice(first.length).trim();
     const drawM = clauseEff.kind === 'divided' ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
     if (drawM) clauseEff.after = [{ kind: 'draw', n: playNumWord(drawM[1]) || 1 }];
@@ -12385,6 +12394,35 @@ function playParseEtb(card) {
   if (m) effects.push({ kind: 'connive', n: m[1] && /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : 1, self: true });
   m = s.match(/\btarget (?:attacking )?creature(?: you control)? connives\b/i);
   if (m) effects.push({ kind: 'connive', n: 1, target: 'creature' });
+  /* v79: keyword-action ETBs — explore (including Jadelight
+     Ranger's "explores, then it explores again"), amass,
+     incubate, discover. The X forms read their where-clause
+     through the same helper the shared vocabulary uses. */
+  m = s.match(/\b(?:this creature|it) explores\b/i);
+  if (m) { effects.push({ kind: 'explore', self: true }); if (/\bexplores again\b/i.test(s)) effects.push({ kind: 'explore', self: true }); }
+  m = s.match(/\btarget creature explores\b/i);
+  if (m) effects.push({ kind: 'explore', target: 'creature' });
+  m = s.match(/\bamass\s+(?:([a-z]+)\s+)?(\d+|x)\b/i);
+  if (m) {
+    const eff = { kind: 'amass', subtype: m[1] ? (m[1].charAt(0).toUpperCase() + m[1].slice(1).replace(/s$/, '')) : null };
+    if (/^\d+$/.test(m[2])) eff.n = parseInt(m[2], 10);
+    else { const wx = playParseWhereX(s.slice(m.index + m[0].length)); if (wx) Object.assign(eff, wx); }
+    if (eff.n != null || eff.amountFrom || eff.countSpec) effects.push(eff);
+  }
+  m = s.match(/\bincubate\s+(\d+|x)\b(\s+twice)?/i);
+  if (m) {
+    const eff = { kind: 'incubate', times: m[2] ? 2 : 1 };
+    if (/^\d+$/.test(m[1])) eff.n = parseInt(m[1], 10);
+    else { const wx = playParseWhereX(s.slice(m.index + m[0].length)); if (wx) Object.assign(eff, wx); }
+    if (eff.n != null || eff.amountFrom || eff.countSpec) effects.push(eff);
+  }
+  m = s.match(/\bdiscover\s+(\d+|x)\b/i);
+  if (m) {
+    const eff = { kind: 'discover' };
+    if (/^\d+$/.test(m[1])) eff.n = parseInt(m[1], 10);
+    else { const wx = playParseWhereX(s.slice(m.index + m[0].length)); if (wx) Object.assign(eff, wx); }
+    if (eff.n != null || eff.amountFrom || eff.countSpec) effects.push(eff);
+  }
   m = s.match(/create (\d+|a|an|one|two|three|four|five) (\d+)\/(\d+) ([a-z ]*?)creature tokens?/i);
   if (m && !/for each/i.test(m[4])) {
     const n = playNumWord(m[1]);
@@ -12470,7 +12508,7 @@ function playParseEtb(card) {
   if (!/choose one/i.test(s)) {
     const effPart = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
     const clauses = effPart.split(/\s*,\s*|\s+and\s+/).map(x => x.trim()).filter(Boolean);
-    const OWNED = /(look at the top|scry \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power)/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above */
+    const OWNED = /(look at the top|scry \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power|explores|amass|incubate|discover)/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above; v79: explore / amass / incubate / discover are owned by the v79 patterns above */
     clauses.forEach(cl => {
       if (OWNED.test(cl)) return;
       if (/^(if|unless|where|as long as)\b/i.test(cl)) return;
@@ -12796,7 +12834,108 @@ function playParseTriggerEffectText(clause) {
   if (m) take(m, { kind: 'connive', n: 1, target: 'creature' });
   m = s.match(/^(this creature|it|he|she) connives\b(?: (\d+|X))?/i);
   if (m) take(m, { kind: 'connive', n: m[2] && /^\d+$/.test(m[2]) ? parseInt(m[2], 10) : 1, self: true });
+  /* v79: GRANTED KEYWORDS until end of turn — "target Villain
+     you control gains menace until end of turn" (Doctor Doom's
+     first sentence), the plain "target creature gains …" form,
+     and the self form. The grant lives on the permanent as
+     tempKw and playCleanup clears it with the pumps. Strict:
+     the type words must parse as a target spec and the gained
+     words must parse as a clean keyword list, or the sentence
+     stays unclaimed. */
+  m = s.match(/\btarget ([a-z ]+?) you control gains ([a-z ]+?) until end of turn\b/i);
+  if (m) { const gt = playParseGrantTarget(m[1]); const kw = gt ? playParseKwList(m[2]) : null; if (gt && kw) take(m, { kind: 'grantkw', kws: kw.keywords, subtype: gt.subtype, target: 'creature', ownOnly: true }); }
+  m = s.match(/\btarget ([a-z ]+?) gains ([a-z ]+?) until end of turn\b/i);
+  if (m) { const gt = playParseGrantTarget(m[1]); const kw = gt ? playParseKwList(m[2]) : null; if (gt && kw) take(m, { kind: 'grantkw', kws: kw.keywords, subtype: gt.subtype, target: 'creature' }); }
+  m = s.match(/^(this creature|it|that creature) gains ([a-z ]+?) until end of turn\b/i);
+  if (m) { const kw = playParseKwList(m[2]); if (kw) take(m, { kind: 'grantkw', kws: kw.keywords, self: true }); }
+  /* v79: EXPLORE — the real rule (702.40): the exploring
+     creature's controller reveals the top card of their library;
+     if it's a land, they put it into their hand; otherwise they
+     put a +1/+1 counter on the exploring creature, then they MAY
+     put the revealed card into their graveyard (it otherwise
+     stays on top). The choice is playResolveExplore's panel. */
+  m = s.match(/^(this creature|it|that creature) explores\b/i);
+  if (m) take(m, { kind: 'explore', self: true });
+  m = s.match(/^explores\b/i);
+  if (m) take(m, { kind: 'explore', self: true });
+  m = s.match(/\btarget creature explores\b/i);
+  if (m) take(m, { kind: 'explore', target: 'creature' });
+  /* v79: AMASS — modern text is typed ("amass Orcs 2"); the
+     pre-LTR bare form is just "amass 2" (a plain Army). X forms
+     carry their where-clause, read by playParseWhereX. */
+  m = s.match(/\bamass\s+(?:([a-z]+)\s+)?(\d+|x)\b/i);
+  if (m) {
+    const eff = { kind: 'amass', subtype: m[1] ? (m[1].charAt(0).toUpperCase() + m[1].slice(1).replace(/s$/, '')) : null };
+    if (/^\d+$/.test(m[2])) eff.n = parseInt(m[2], 10);
+    else { const wx = playParseWhereX(s.slice(m.index + m[0].length)); if (wx) Object.assign(eff, wx); }
+    if (eff.n != null || eff.amountFrom || eff.countSpec) take(m, eff);
+  }
+  /* v79: INCUBATE — creates an Incubator token (an artifact
+     token, NOT a creature) entering with N +1/+1 counters; its
+     printed "{2}: Transform this token." runs through the
+     activated-ability system (see playMakeIncubatorCard). */
+  m = s.match(/\bincubate\s+(\d+|x)\b(\s+twice)?/i);
+  if (m) {
+    const eff = { kind: 'incubate', times: m[2] ? 2 : 1 };
+    if (/^\d+$/.test(m[1])) eff.n = parseInt(m[1], 10);
+    else { const wx = playParseWhereX(s.slice(m.index + m[0].length)); if (wx) Object.assign(eff, wx); }
+    if (eff.n != null || eff.amountFrom || eff.countSpec) take(m, eff);
+  }
+  /* v79: DISCOVER — cascade's cousin: exile cards from the top
+     of your library until you exile a nonland card with mana
+     value N or less; you may cast it without paying its mana
+     cost, and if you don't, put it into your hand; the other
+     exiled cards go on the bottom of your library in a random
+     order. Resolution is playResolveDiscover's. */
+  m = s.match(/\bdiscover\s+(\d+|x)\b/i);
+  if (m) {
+    const eff = { kind: 'discover' };
+    if (/^\d+$/.test(m[1])) eff.n = parseInt(m[1], 10);
+    else { const wx = playParseWhereX(s.slice(m.index + m[0].length)); if (wx) Object.assign(eff, wx); }
+    if (eff.n != null || eff.amountFrom || eff.countSpec) take(m, eff);
+  }
+  /* v79: TRANSFORM THIS TOKEN — the Incubator token's own
+     printed ability text, claimed here so the activated-ability
+     parser (which reuses this vocabulary) can run it. Only an
+     Incubator token transforms; anything else fizzles with a
+     note (see the resolver). */
+  m = s.match(/^transform this (token|creature|permanent)\.?$/i);
+  if (m) take(m, { kind: 'transform-self' });
   return best ? { effect: best.effect, rest: best.rest } : null;
+}
+
+/* v79: the where-clause of an X keyword action — "where X is
+   that spell's mana value" (baked from the cast event, like
+   damage / power before it), "where X is this creature's
+   power" (baked from the event's power), or "where X is the
+   number of …" (a count spec, evaluated when the effect
+   resolves). Anything else stays unclaimed — the action is
+   only as automatic as its amount. */
+/* v79: the target words of a keyword grant — "creature" (any
+   creature) or ONE subtype word ("Villain"). The strict target
+   spec parser only knows card TYPES, and a grant's restriction
+   is a subtype, so grants carry their own matcher: a creature
+   whose type line carries the subtype (playSubtypeIn). Any
+   longer phrase refuses — the sentence stays unclaimed. */
+function playParseGrantTarget(words) {
+  const w = String(words || '').trim().toLowerCase();
+  if (w === 'creature') return { subtype: null };
+  if (/^[a-z]+$/.test(w)) return { subtype: w.charAt(0).toUpperCase() + w.slice(1) };
+  return null;
+}
+function playGrantkwMatches(e, pm) {
+  if (!pm || !pm.card.isCreature) return false;
+  if (!e.subtype) return true;
+  return playSubtypeIn(pm.card.typeLine, e.subtype.toLowerCase());
+}
+
+function playParseWhereX(tail) {
+  const t = String(tail || '');
+  if (/^,?\s*where x is (?:equal to )?that spell's mana value\b/i.test(t)) return { amountFrom: 'spellCmc' };
+  if (/^,?\s*where x is (?:equal to )?this creature's power\b/i.test(t)) return { amountFrom: 'power' };
+  const m = t.match(/^,?\s*where x is (?:equal to )?the number of (.+?)(?:\.|,|$)/i);
+  if (m) { const cs = playParseCountSpec(m[1]); if (cs) return { countSpec: cs }; }
+  return null;
 }
 
 const PLAY_STEP_TRIGGERS = [
@@ -12812,15 +12951,67 @@ const PLAY_STEP_TRIGGERS = [
   { re: /^at end of combat\b/i, when: 'endcombat', scope: 'each' }
 ];
 
+/* v79: run the shared trigger vocabulary over ONE clause
+   repeatedly (up to 3 effects), the way the event parser and
+   the saga chapters already do — "you lose 1 life and amass
+   Zombies 2" is two effects in one sentence, and both run, in
+   printed order. Returns { effects, partial }: partial when
+   claimed effects left real words behind (the resolution-time
+   note covers those), or when nothing was claimed at all. */
+function playParseMultiEffects(clause) {
+  const effects = [];
+  let rest = String(clause || '').replace(/\s+/g, ' ').trim();
+  let guard = 0;
+  while (rest && effects.length < 3 && guard++ < 4) {
+    const p = playParseTriggerEffectText(rest);
+    if (!p) break;
+    effects.push(p.effect);
+    const next = p.rest.replace(/^[\s,;]+/, '').replace(/^(and|then)\s+/i, '').trim();
+    if (next === rest) break;
+    rest = next;
+  }
+  const filler = rest.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
+  return { effects: effects, partial: !effects.length || filler.length > 3 };
+}
+
+/* v79: does this sentence CONTINUE the trigger sentence before
+   it (same ability, next printed sentence)? Continuations are
+   pronoun- or connector-led ("It connives.", "Then…", "You…",
+   "Each player…") or open with a bare vocabulary imperative
+   ("Draw a card."). Anything else — a new step pattern, a
+   when/whenever sentence, a keyword line, an activated or
+   loyalty line, an ability-word line, a quoted granted ability,
+   or any noun-led sentence — starts something new and stops
+   the consumption. Corpus survey (1,588 step triggers, 767
+   following sentences): continuations are pronoun/connector-
+   led; noun-led sentences start new abilities or statics. */
+function playStepContinuationStart(sent) {
+  const s = String(sent || '').trim();
+  if (!s) return false;
+  if (/^\(/.test(s)) return false; // a reminder-text fragment, never a continuation
+  for (let i = 0; i < PLAY_STEP_TRIGGERS.length; i++) if (PLAY_STEP_TRIGGERS[i].re.test(s)) return false;
+  if (/^when(ever)?\b/i.test(s)) return false;
+  if (/^["“]/.test(s)) return false;
+  if (/:/.test(s.split('.')[0])) return false; // an activated / loyalty cost line
+  if (/\s—\s/.test(s)) return false; // an ability-word line
+  if (playLineIsKeywords(s.replace(/\.$/, ''))) return false;
+  return /^(it|they|he|she|that creature|that player|that permanent|that token|those|then|you|each player|each opponent|if you do|if that|draw|put|create|sacrifice|destroy|exile|untap|tap|mill|gain|amass|incubate|discover|proliferate|investigate|return)\b/i.test(s);
+}
+
 /* Read a card's step triggers ("At the beginning of your upkeep,
-   …" and friends). Returns [{ when, scope, effect, partial,
-   optional, sentence }]: effect is the one simple parsed effect
-   (null when the trigger's text is beyond the simple shapes, or
-   the trigger is optional — "you may" triggers are never
-   auto-run); partial means an effect was parsed but part of the
-   clause was not, so the engine resolves what it parsed and logs
-   a note about the rest. scope 'yours' fires only on the
-   controller's own turn step; 'each' fires on every player's. */
+   …" and friends). Returns [{ when, scope, effect, effects,
+   parts, notes, partial, optional, sentence }]: effect is the
+   FIRST claimed effect (kept for older callers); effects is
+   every claimed effect of the whole trigger in printed order;
+   parts lists each sentence of the trigger as { sentence,
+   effect, partial } — a part with effect null is an unclaimed
+   (or "you may") sentence: it is named in notes and logged as
+   a manual note when the trigger FIRES, while the claimed
+   sentences still run (v79: one bad sentence never vetoes the
+   trigger). partial means a claimed sentence left real words
+   behind. "you may" sentences are never auto-run. scope
+   'yours' fires only on the controller's own turn step; 'each'
+   fires on every player's. */
 function playParseStepTrigger(card) {
   if (!card || card.isSplit) return []; // v70: a split whole card never sits on the battlefield — its faces do
   const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
@@ -12834,22 +13025,166 @@ function playParseStepTrigger(card) {
     if (clean) (clean.match(/[^.]+\./g) || [clean]).forEach(s2 => sentences.push(s2));
   });
   const out = [];
-  sentences.forEach(rawS => {
-    const s = rawS.trim();
+  for (let si = 0; si < sentences.length; si++) {
+    const s = sentences[si].trim();
+    let pat = null, m = null;
     for (let i = 0; i < PLAY_STEP_TRIGGERS.length; i++) {
-      const p = PLAY_STEP_TRIGGERS[i];
-      const m = s.match(p.re);
-      if (!m) continue;
-      const clause = s.slice(m[0].length).replace(/^[\s,]+/, '').replace(/\.$/, '').trim();
-      if (/you may/i.test(s)) { out.push({ when: p.when, scope: p.scope, effect: null, partial: false, optional: true, sentence: s }); return; }
-      const parsed = playParseTriggerEffectText(clause);
-      if (!parsed) { out.push({ when: p.when, scope: p.scope, effect: null, partial: false, optional: false, sentence: s }); return; }
-      const filler = parsed.rest.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
-      out.push({ when: p.when, scope: p.scope, effect: parsed.effect, partial: filler.length > 3, optional: false, sentence: s });
-      return;
+      const mm = s.match(PLAY_STEP_TRIGGERS[i].re);
+      if (mm) { pat = PLAY_STEP_TRIGGERS[i]; m = mm; break; }
     }
-  });
+    if (!pat) continue;
+    const clause = s.slice(m[0].length).replace(/^[\s,]+/, '').replace(/\.$/, '').trim();
+    const parts = [];
+    const addSentence = (sent, clauseText) => {
+      if (/^you may\b/i.test(clauseText) || /\byou may\b/i.test(sent) && parts.length === 0) {
+        parts.push({ sentence: sent, effect: null, partial: false, optional: true });
+        return;
+      }
+      const r = playParseMultiEffects(clauseText);
+      if (!r.effects.length) { parts.push({ sentence: sent, effect: null, partial: false }); return; }
+      parts.push({ sentence: sent, effect: r.effects[0], effects: r.effects, partial: r.partial });
+    };
+    addSentence(s, clause);
+    /* v79: consume continuation sentences in printed order —
+       each is claimed (or noted) on its own. */
+    let ci = si + 1;
+    while (ci < sentences.length && playStepContinuationStart(sentences[ci])) {
+      const cs = sentences[ci].trim();
+      addSentence(cs, cs.replace(/\.$/, '').trim());
+      ci++;
+    }
+    si = ci - 1;
+    const effects = [];
+    parts.forEach(p => { (p.effects || (p.effect ? [p.effect] : [])).forEach(e => effects.push(e)); });
+    /* v79: a pronoun continuation's connive ("It connives.")
+       after a TARGETED sentence connives with the TARGET, not
+       with this trigger's source — the printed "It" is the
+       creature the first sentence aimed at (Doctor Doom: the
+       Villain gains menace, then IT connives). Rewrite the
+       self form into the targeted form; the shared item.target
+       carries the one tap to both effects. */
+    if (effects.some(playEffectNeedsTarget)) {
+      effects.forEach(e => { if (e.kind === 'connive' && e.self) { delete e.self; e.target = 'creature'; } });
+    }
+    out.push({
+      when: pat.when, scope: pat.scope,
+      effect: effects.length ? effects[0] : null,
+      effects: effects,
+      parts: parts,
+      notes: parts.filter(p => !p.effect).map(p => p.sentence),
+      partial: parts.some(p => p.partial),
+      optional: parts.length > 0 && parts.every(p => !p.effect) && parts.some(p => p.optional),
+      sentence: s
+    });
+  }
   return out;
+}
+
+/* ================= v79 (Play abilities batch 14): Rooms ====
+   A Duskmourn Room is a split enchantment: you cast ONE door
+   (pay that door's cost; only that door is face-up — the v70
+   face machinery already enters the chosen face with the whole
+   card riding as pm.wholeCard). The other door starts LOCKED:
+   pm.roomOther holds its face norm. Unlocking is a special
+   action at sorcery speed — pay the locked door's mana cost
+   (through the same payment code as everything else); the
+   permanent then becomes the MERGED card (both doors' text on
+   one normalised card, so every parser — statics, step and
+   event triggers — sees both doors from then on) and the newly
+   unlocked door's "when you unlock this door" trigger fires.
+   Casting a door counts as unlocking it, so the cast door's
+   unlock trigger fires as the Room enters. Stated
+   simplifications: a Room that enters WITHOUT being cast (a
+   reanimation, say) enters on the face it was given with no
+   unlock trigger and no locked door tracked; "unlock"
+   watchers on other cards are not modelled. */
+function playParseUnlockTrigger(faceNorm) {
+  if (!faceNorm) return null;
+  const lines = String(faceNorm.oracleText || '').split('\n');
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li].replace(/\([^)]*\)/g, '').replace(/\s+/g, ' ').trim();
+    const m = line.match(/^when you unlock this door,\s*(.+)$/i);
+    if (!m) continue;
+    const clause = m[1].replace(/\.$/, '').trim();
+    if (/^you may\b/i.test(clause)) return { effects: [], partial: false, optional: true, text: clause };
+    const r = playParseMultiEffects(clause);
+    /* a clause-parser pass too (search / modal shapes the
+       trigger vocabulary does not carry). */
+    if (!r.effects.length) {
+      const ce = playParseClauseEffect(clause, faceNorm.name);
+      if (ce && ce.kind && ce.kind !== 'none') return { effects: [ce], partial: false, optional: false, text: clause };
+      return null;
+    }
+    return { effects: r.effects, partial: r.partial, optional: false, text: clause };
+  }
+  return null;
+}
+
+/* Queue a door's unlock trigger on the stack (the caller's
+   drain resolves it). A door with no unlock trigger, or an
+   optional one, is a log line only — "you may" never auto-runs. */
+function playFireRoomUnlock(G, who, pm, faceNorm) {
+  const ut = playParseUnlockTrigger(faceNorm);
+  if (!ut) return;
+  if (ut.optional || !ut.effects.length) {
+    playLog(G, faceNorm.name + '’s unlock trigger is not auto-run — resolve it manually from the card text: “When you unlock this door, ' + ut.text + '.”');
+    return;
+  }
+  const item = {
+    kind: 'trigger', who: who, sourceName: faceNorm.name, sourceCard: faceNorm, sourcePermId: pm.id,
+    label: faceNorm.name + ' — door unlocked',
+    effects: ut.effects, target: null, partial: !!ut.partial
+  };
+  item.needsTarget = item.effects.some(playEffectNeedsTarget);
+  if (!G.stack) G.stack = [];
+  G.stack.push(item);
+  playLog(G, 'On the stack: ' + item.label + ' (' + item.effects.map(playDescribeEffect).join('; ') + ').');
+}
+
+/* The merged card of a fully unlocked Room: both doors' text
+   on one normalised enchantment. Parsers read pm.card live,
+   so swapping pm.card is all it takes for both doors' statics
+   and triggers to count from now on. */
+function playMergedRoomNorm(pm) {
+  const whole = pm.wholeCard;
+  const faces = (whole && whole.faces) || [];
+  const kws = [];
+  faces.forEach(f => (f.keywords || []).forEach(k => { if (kws.indexOf(k) < 0) kws.push(k); }));
+  const merged = playNormalizeCard({
+    name: whole ? whole.name : pm.card.name,
+    type_line: 'Enchantment — Room',
+    oracle_text: faces.map(f => f.oracleText || '').join('\n'),
+    mana_cost: pm.card.manaCost || '',
+    cmc: faces.reduce((sum, f) => sum + (f.cmc || 0), 0),
+    keywords: kws
+  });
+  merged.isRoom = true;
+  return merged;
+}
+
+/* Unlock the locked door of one of your Rooms: sorcery speed
+   (your main phase, empty stack), the locked door's mana cost
+   paid through the ordinary payment code. On success the
+   permanent becomes the merged two-door card and the newly
+   unlocked door's unlock trigger goes on the stack. */
+function playUnlockRoom(G, who, pmId) {
+  const P = G.players[who];
+  const pm = P.battlefield.find(x => x.id === pmId);
+  if (!pm || !pm.card.isRoom || !pm.roomOther || pm.roomUnlocked) return { ok: false, reason: 'That Room has no locked door to unlock.' };
+  if (G.active !== who || (G.step !== 'main1' && G.step !== 'main2') || (G.stack && G.stack.length)) {
+    return { ok: false, reason: 'Unlocking a door is a sorcery-speed action — it needs your main phase with nothing on the stack.' };
+  }
+  const other = pm.roomOther;
+  const pay = playPayCost(G, who, other.cost, { payFor: { kind: 'ability', card: other } });
+  if (!pay) return { ok: false, reason: 'Not enough mana to unlock ' + other.name + ' (' + (other.manaCost || 'no cost') + ').' };
+  pm.card = playMergedRoomNorm(pm);
+  pm.roomUnlocked = true;
+  pm.roomOther = null;
+  playLog(G, P.name + ' unlocks ' + other.name + pay.desc + ' — both doors of the Room are now open, and both halves of its text count.');
+  playRefreshStatics(G);
+  playFireRoomUnlock(G, who, pm, other);
+  playResolveStack(G);
+  return { ok: true };
 }
 
 /* ================= v68 (Play abilities batch 4): the event-trigger
@@ -13228,6 +13563,12 @@ function playCollectEventItems(G, evt, watchers) {
            this trigger (playDeclareAttackers carries it on the
            event). */
         if (e.xFrom === 'attackers' && evt.attackerCount != null) { const c = Object.assign({}, e); delete c.xFrom; c.n = evt.attackerCount; return c; }
+        /* v79: an X keyword action whose X is the mana value of
+           the spell that was just cast ("amass X, where X is
+           that spell's mana value") — the cast event carries the
+           card, so its mana value is baked here like damage and
+           power before it. */
+        if (e.amountFrom === 'spellCmc' && evt.type === 'cast' && evt.card) { const c = Object.assign({}, e); delete c.amountFrom; c.n = evt.card.cmc || 0; return c; }
         /* v77: a bite's power is the BITING creature's — for a
            dies trigger that is the dying creature's last known
            power (the sweep passes it as evt.power); for an
@@ -13401,6 +13742,11 @@ function playEffectNeedsTarget(e) {
      a linked multi targets when any of its halves does. */
   if (e.kind === 'fight' || e.kind === 'bite') return true;
   if (e.kind === 'connive') return e.target === 'creature';
+  /* v79: a keyword grant targets unless it is the self form; a
+     targeted explore targets the exploring creature; amass,
+     incubate, discover and a token's own transform never do. */
+  if (e.kind === 'grantkw') return !e.self;
+  if (e.kind === 'explore') return e.target === 'creature';
   if (e.kind === 'multi') return (e.effects || []).some(playEffectNeedsTarget);
   return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump' || e.kind === 'baseset') && e.target === 'creature';
 }
@@ -13458,6 +13804,13 @@ function playDescribeEffect(e) {
   if (e.kind === 'bite') return 'deal damage equal to its power to a target';
   if (e.kind === 'connive') return 'connive' + (e.n && e.n > 1 ? ' ' + e.n : '') + ' (draw, then discard — a +1/+1 counter per nonland card discarded)';
   if (e.kind === 'divided') return 'deal ' + e.amount + ' damage divided as you choose among targets';
+  /* v79 kinds */
+  if (e.kind === 'grantkw') return (e.self ? 'this creature gains ' : 'target ' + (e.subtype ? e.subtype + ' ' : '') + 'creature' + (e.ownOnly ? ' you control' : '') + ' gains ') + (e.kws || []).join(' and ') + ' until end of turn';
+  if (e.kind === 'explore') return (e.self ? 'this creature explores' : 'a target creature explores') + ' (reveal the top card: a land goes to hand, otherwise a +1/+1 counter and the card stays on top or goes to the graveyard)';
+  if (e.kind === 'amass') return 'amass ' + (e.subtype ? e.subtype + 's ' : '') + (e.n != null ? e.n : 'X') + ' (grow your Army, or create a 0/0 black ' + (e.subtype ? e.subtype + ' ' : '') + 'Army token first)';
+  if (e.kind === 'incubate') return 'incubate ' + (e.n != null ? e.n : 'X') + (e.times > 1 ? ' twice' : '') + ' (create an Incubator token with that many +1/+1 counters; {2} transforms it into a 0/0 Phyrexian creature)';
+  if (e.kind === 'discover') return 'discover ' + (e.n != null ? e.n : 'X') + ' (exile from the top until a nonland card with mana value ' + (e.n != null ? e.n : 'X') + ' or less — cast it free or put it into your hand)';
+  if (e.kind === 'transform-self') return 'transform this token (it becomes a 0/0 Phyrexian artifact creature — its counters stay on it)';
   if (e.kind === 'multi') return (e.effects || []).map(playDescribeEffect).join(', then ');
   return 'an effect';
 }
@@ -13538,12 +13891,21 @@ function playTriggerHasLegalTarget(G, item) {
   if (eff.kind === 'divided') return true;
   if (eff.kind === 'multi') { const inner = (eff.effects || []).find(playEffectNeedsTarget); return inner ? playFightHasLegal(G, item, inner) : true; }
   if (eff.kind === 'fight' || eff.kind === 'bite') return playFightHasLegal(G, item, eff);
+  /* v79: a keyword grant matches by subtype, not by the type
+     spec — its own matcher, on its own side when the printed
+     text says "you control". */
+  if (eff.kind === 'grantkw') {
+    const sides = eff.ownOnly ? [item.who] : ['you', 'ai'];
+    return sides.some(w => G.players[w].battlefield.some(pm =>
+      playGrantkwMatches(eff, pm) && playTargetLegal(G, item.who, item.sourceCard, w, pm).ok));
+  }
   /* v69: spec-targeted removal — any permanent matching the spec
      that is also a legal target for this source. */
   if (eff.spec) {
     /* v72: an opponent-controls-only spec (the exile-linked
-       shape) only ever looks at the other side. */
-    const sides = eff.oppOnly ? [item.who === 'you' ? 'ai' : 'you'] : ['you', 'ai'];
+       shape) only ever looks at the other side. v79: a
+       you-control-only grant only ever looks at your own. */
+    const sides = eff.oppOnly ? [item.who === 'you' ? 'ai' : 'you'] : eff.ownOnly ? [item.who] : ['you', 'ai'];
     return sides.some(w => G.players[w].battlefield.some(pm =>
       playSpecMatchesPm(eff.spec, pm) && playTargetLegal(G, item.who, item.sourceCard, w, pm).ok));
   }
@@ -13561,6 +13923,17 @@ function playAiTriggerTarget(G, who, effects, sourceCard) {
   const eff = (effects || []).find(playEffectNeedsTarget);
   if (!eff) return null;
   const foeKey = who === 'you' ? 'ai' : 'you';
+  /* v79: a keyword grant goes on the AI's OWN biggest matching
+     creature (it is a gift, not removal — the spec branch below
+     would aim it at the enemy); a targeted explore explores
+     with its biggest creature too. */
+  if (eff.kind === 'grantkw' || eff.kind === 'explore') {
+    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
+      (eff.kind === 'explore' || playGrantkwMatches(eff, pm)) &&
+      playTargetLegal(G, who, sourceCard, who, pm).ok)
+      .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
+    return own ? { kind: 'perm', player: who, permId: own.id } : null;
+  }
   /* v69: spec-targeted removal — the AI hits the opponent's most
      expensive matching permanent (destroy skips indestructible). */
   if (eff.spec) {
@@ -14127,6 +14500,246 @@ function playResolveConnive(G, item, e) {
   }
 }
 
+/* v79: the effective amount of an amass / incubate / discover
+   effect at resolution time. Fixed amounts ride on e.n; a
+   countSpec is counted live (playCountOf, the statics'
+   evaluator); an amountFrom that no event baked (an ETB whose
+   X names the cast spell, say) returns null and the caller
+   logs the honest manual note instead of guessing. */
+function playKeywordAmount(G, item, e) {
+  if (e.n != null) return Math.max(0, e.n);
+  if (e.countSpec) {
+    const srcPm = item.sourcePermId != null ? G.players[item.who].battlefield.find(x => x.id === item.sourcePermId) : null;
+    return Math.max(0, playCountOf(G, item.who, e.countSpec, srcPm || null));
+  }
+  return null;
+}
+
+/* v79: EXPLORE, by the real rule. The exploring creature's
+   controller reveals the top card of their library: a land goes
+   into their hand; a nonland puts a +1/+1 counter on the
+   exploring creature, after which the player MAY put the
+   revealed card into their graveyard (it otherwise stays on
+   top — that choice is the human's panel, G.pendingLook with
+   explore: true; the Practice AI's stated heuristic is to bin
+   a cheap card (mana value 2 or less) and keep anything bigger
+   on top to draw). */
+function playResolveExplore(G, item, e) {
+  let explorer = null, ctrlKey = item.who;
+  if (e.target === 'creature') {
+    if (!item.target || item.target.kind !== 'perm') { playLog(G, item.label + ' fizzled — the exploring creature is gone.'); return; }
+    explorer = G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) || null;
+    if (!explorer) { playLog(G, item.label + ' fizzled — the exploring creature is gone.'); return; }
+    const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, explorer);
+    if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+    ctrlKey = item.target.player;
+  } else {
+    explorer = G.players[item.who].battlefield.find(pm => pm.id === item.sourcePermId) || null;
+    if (!explorer) { playLog(G, item.label + ': the exploring creature is gone — nothing explores.'); return; }
+  }
+  const P = G.players[ctrlKey];
+  if (!P.library.length) { playLog(G, item.label + ': ' + P.name + '’s library is empty — nothing to reveal.'); return; }
+  const top = P.library[P.library.length - 1];
+  if (top.isLand) {
+    P.library.pop();
+    P.hand.push(top);
+    playLog(G, item.label + ': ' + explorer.card.name + ' explores — ' + P.name + ' reveals ' + top.name + ', a land, and puts it into their hand.');
+    return;
+  }
+  explorer.counters = (explorer.counters || 0) + 1;
+  playLog(G, item.label + ': ' + explorer.card.name + ' explores — ' + P.name + ' reveals ' + top.name + ' (not a land), so ' + explorer.card.name + ' gets a +1/+1 counter.');
+  if (ctrlKey === 'you') {
+    G.pendingLook = { player: 'you', n: 1, cardName: item.label, explore: true, permId: explorer.id };
+    playLog(G, item.label + ' — the revealed card stays on top, or put it into your graveyard (your choice, in the panel above your hand).');
+  } else if ((top.cmc || 0) <= 2) {
+    P.library.pop();
+    P.graveyard.push(top);
+    playLog(G, item.label + ': the Practice AI puts the revealed ' + top.name + ' into its graveyard.');
+  } else {
+    playLog(G, item.label + ': the Practice AI leaves the revealed ' + top.name + ' on top of its library.');
+  }
+}
+
+/* v79: finish the human's explore choice (panel buttons). The
+   counter is already on the exploring creature; this only
+   settles where the revealed card lives, then resumes the
+   stack drain like every other look-panel finish. */
+function playApplyExplore(G, toGrave) {
+  const pend = G.pendingLook;
+  if (!pend || !pend.explore) return false;
+  const P = G.players[pend.player];
+  const top = P.library[P.library.length - 1];
+  G.pendingLook = null;
+  if (top && toGrave) {
+    P.library.pop();
+    P.graveyard.push(top);
+    playLog(G, 'You put the revealed ' + top.name + ' into your graveyard.');
+  } else if (top) {
+    playLog(G, 'You leave the revealed ' + top.name + ' on top of your library.');
+  }
+  playResolveStack(G);
+  return true;
+}
+
+/* v79: AMASS. If the controller already has an Army creature
+   (a printed one or an earlier token), the counters go on it;
+   otherwise a 0/0 black <Subtype> Army creature token is
+   created first and the counters go on it. The token's subtype
+   is the printed one ("amass Orcs" makes an Orc Army); the old
+   bare "amass N" makes a plain Army. */
+function playResolveAmass(G, item, e) {
+  const n = playKeywordAmount(G, item, e);
+  if (n == null) { playLog(G, item.label + ': the amass amount depends on something the game does not track here — resolve it manually from the card text.'); return; }
+  const P = G.players[item.who];
+  let army = P.battlefield.find(pm => pm.card.isCreature && /\bArmy\b/.test(pm.card.typeLine || ''));
+  if (!army) {
+    const typeName = (e.subtype ? e.subtype + ' ' : '') + 'Army';
+    army = playNewPerm(G, playMakeTokenCard(0, 0, typeName, { colors: ['B'] }));
+    P.battlefield.push(army);
+    const watchers = playEventWatchers(G);
+    playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: item.who, pm: army, card: army.card }, watchers));
+    playLog(G, item.label + ': ' + P.name + ' creates a 0/0 black ' + typeName + ' creature token.');
+  }
+  army.counters = (army.counters || 0) + n;
+  playLog(G, item.label + ': amass ' + (e.subtype ? e.subtype + 's ' : '') + n + ' — ' + army.card.name + ' gets ' + n + ' +1/+1 counter' + (n === 1 ? '' : 's') + ' (now a ' + playEffPower(army) + '/' + playEffToughness(army) + ').');
+}
+
+/* v79: INCUBATE. Creates one Incubator token per time, each
+   entering with the printed number of +1/+1 counters on it.
+   The token is an artifact, not a creature; its "{2}:
+   Transform this token." ability is printed on the token card
+   itself, so the activated-ability system offers it like a
+   Clue's. */
+function playResolveIncubate(G, item, e) {
+  const n = playKeywordAmount(G, item, e);
+  if (n == null) { playLog(G, item.label + ': the incubate amount depends on something the game does not track here — resolve it manually from the card text.'); return; }
+  const P = G.players[item.who];
+  const times = e.times || 1;
+  const watchers = playEventWatchers(G);
+  for (let i = 0; i < times; i++) {
+    const tpm = playNewPerm(G, playMakeIncubatorCard());
+    tpm.counters = n;
+    P.battlefield.push(tpm);
+    playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: item.who, pm: tpm, card: tpm.card }, watchers));
+  }
+  playLog(G, item.label + ': incubate ' + n + (times > 1 ? ' twice' : '') + ' — ' + P.name + ' creates ' + (times > 1 ? times + ' Incubator tokens' : 'an Incubator token') + ', each with ' + n + ' +1/+1 counter' + (n === 1 ? '' : 's') + ' on it. Pay {2} on one to transform it into a 0/0 Phyrexian creature (its counters stay on it).');
+}
+
+/* v79: DISCOVER. Exile cards from the top of the controller's
+   library until a nonland card with mana value <= N is exiled
+   (that card too). The human chooses cast-free or hand in the
+   panel (G.pendingDiscover); the Practice AI casts for free
+   when the card is a permanent or a spell the engine can run
+   without a cast-time target, and takes it into hand
+   otherwise (stated heuristic). The rest of the exiled cards
+   go on the bottom of the library in a random order when the
+   choice is made. */
+function playResolveDiscover(G, item, e) {
+  const n = playKeywordAmount(G, item, e);
+  if (n == null) { playLog(G, item.label + ': the discover amount depends on something the game does not track here — resolve it manually from the card text.'); return; }
+  const P = G.players[item.who];
+  const exiled = [];
+  let found = null;
+  while (P.library.length) {
+    const c = P.library.pop();
+    if (!c.isLand && (c.cmc || 0) <= n) { found = c; break; }
+    exiled.push(c);
+  }
+  if (!found) {
+    const rest = playShuffleArr(exiled.slice());
+    P.library = rest.concat(P.library);
+    playLog(G, item.label + ': discover ' + n + ' — no nonland card with mana value ' + n + ' or less was exiled; everything exiled goes on the bottom of the library.');
+    return;
+  }
+  playLog(G, item.label + ': discover ' + n + ' — ' + P.name + ' exiles ' + (exiled.length + 1) + ' card' + (exiled.length ? 's' : '') + ' and finds ' + found.name + ' (mana value ' + (found.cmc || 0) + ').');
+  if (item.who === 'you') {
+    G.pendingDiscover = { who: 'you', card: found, rest: exiled, label: item.label, n: n };
+    playLog(G, item.label + ' — cast ' + found.name + ' for free, or put it into your hand (in the panel above your hand).');
+    return;
+  }
+  playFinishDiscover(G, item.who, found, exiled, playDiscoverAiWantsCast(G, item.who, found), item.label);
+}
+
+/* v79: the AI's discover heuristic — cast for free when the
+   card can actually land: a permanent, or a spell whose effect
+   the engine runs and which needs no target it cannot pick at
+   resolution. Everything else is worth more in hand. */
+function playDiscoverAiWantsCast(G, who, card) {
+  if (card.isLand) return false;
+  const eff = playParseEffect(card);
+  if (eff.kind === 'counter' || eff.kind === 'none') return false;
+  if (playSpellNeedsTarget(eff)) return false;
+  return true;
+}
+
+/* v79: settle a discover — the non-chosen exiled cards go on
+   the bottom of the library in a random order, then the found
+   card is cast for free or put into its owner's hand. */
+function playFinishDiscover(G, who, found, rest, castIt, label) {
+  const P = G.players[who];
+  const shuffled = playShuffleArr((rest || []).slice());
+  if (shuffled.length) P.library = shuffled.concat(P.library);
+  if (castIt) {
+    playLog(G, label + ': ' + P.name + ' casts ' + found.name + ' without paying its mana cost.');
+    playCastDiscovered(G, who, found, label);
+  } else {
+    P.hand.push(found);
+    playLog(G, label + ': ' + P.name + ' puts ' + found.name + ' into their hand.');
+  }
+}
+
+/* v79: finish the human's discover choice (panel buttons),
+   then resume the stack drain. */
+function playApplyDiscover(G, castIt) {
+  const pd = G.pendingDiscover;
+  if (!pd) return false;
+  G.pendingDiscover = null;
+  playFinishDiscover(G, pd.who, pd.card, pd.rest, castIt, pd.label);
+  playResolveStack(G);
+  return true;
+}
+
+/* v79: cast a discovered card without paying its mana cost,
+   through the same stack-item path as any cast (Adventure's
+   cast-from-exile is the model). Stated simplifications: X is
+   0 on a free cast (the real rule — you cannot pay for X when
+   no mana is paid); a modal spell uses its first mode the
+   engine can run and says so in the log; a spell that needs a
+   target pauses for the human's tap (or the AI's pick) exactly
+   like a paid cast. */
+function playCastDiscovered(G, who, card, label) {
+  const eff = playParseEffect(card);
+  const isPerm = card.isCreature || card.isArtifact || card.isEnchantment || card.isPlaneswalker || card.isBattle;
+  const item = {
+    kind: 'spell', who: who, card: card, wholeCard: null, sourceCard: card,
+    label: card.name + ' (discovered)', isPerm: isPerm, commander: false,
+    effect: eff, freeCast: true, target: null, xValue: 0
+  };
+  if (eff.kind === 'modal') {
+    const mi = eff.modes.findIndex(mm => mm.effect);
+    if (mi >= 0) {
+      item.chosenMode = mi;
+      item.modeText = eff.modes[mi].text;
+      item.effect = eff.modes[mi].effect;
+      playLog(G, label + ': ' + card.name + ' is modal — the free cast uses its first runnable mode (“' + eff.modes[mi].text + '”).');
+    }
+  }
+  /* A targeted spell rides the drain's ordinary target
+     machinery, exactly like a defeated Siege's back face: the
+     human is asked, the AI picks by its heuristics. */
+  if (!isPerm && playSpellNeedsTarget(item.effect)) {
+    item.needsTarget = true;
+    item.effects = [item.effect];
+  }
+  if (!G.stack) G.stack = [];
+  G.stack.push(item);
+  /* "Whenever you cast a spell" watchers see the free cast too
+     — it goes on the stack on top of the spell, as printed. The
+     caller's drain (or the outer drain, for the AI's discover)
+     resolves everything from here. */
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: card }, playEventWatchers(G)));
+}
+
 /* Is this permanent a legal divided-damage target under the
    printed phrase (and a legal target of the source at all)?
    Shared by the human's taps and the AI's plan. */
@@ -14656,6 +15269,55 @@ function playResolveTriggerEffects(G, item) {
          human's allocation panel (the drain pauses on
          G.pendingDivide). */
       playResolveDivided(G, item, e);
+    } else if (e.kind === 'grantkw') {
+      /* v79: a keyword granted until end of turn — it lands on
+         the permanent as tempKw (playKwOf reads it; playCleanup
+         clears it with the pumps). */
+      const tp = e.self
+        ? G.players[item.who].battlefield.find(x => x.id === item.sourcePermId)
+        : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+      if (tp && !e.self && item.target) {
+        const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tp);
+        if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+      }
+      if (tp) {
+        tp.tempKw = (tp.tempKw || []).slice();
+        (e.kws || []).forEach(k => { if (tp.tempKw.indexOf(k) < 0) tp.tempKw.push(k); });
+        playLog(G, item.label + ': ' + tp.card.name + ' gains ' + (e.kws || []).join(' and ') + ' until end of turn.');
+        playRefreshStatics(G);
+      } else {
+        playLog(G, item.label + ' fizzled — its target was already gone.');
+      }
+    } else if (e.kind === 'explore') {
+      /* v79: explore — the real rule lives in
+         playResolveExplore (the human's graveyard choice
+         pauses the drain on G.pendingLook). */
+      playResolveExplore(G, item, e);
+    } else if (e.kind === 'amass') {
+      /* v79: amass — grow the Army you have, or make one. */
+      playResolveAmass(G, item, e);
+    } else if (e.kind === 'incubate') {
+      /* v79: incubate — an Incubator token with counters. */
+      playResolveIncubate(G, item, e);
+    } else if (e.kind === 'discover') {
+      /* v79: discover — the human's cast-or-hand choice
+         pauses the drain on G.pendingDiscover. */
+      playResolveDiscover(G, item, e);
+    } else if (e.kind === 'transform-self') {
+      /* v79: an Incubator token transforms into its back face
+         (a 0/0 Phyrexian artifact creature). Counters, tapped
+         state and summoning sickness all carry over — only the
+         card shape changes. Anything that is not an Incubator
+         token fizzles with a note. */
+      const tp = G.players[item.who].battlefield.find(x => x.id === item.sourcePermId);
+      if (tp && tp.card.isIncubator) {
+        tp.card = playMakePhyrexianTokenCard();
+        playLog(G, item.label + ': the Incubator token transforms — it is now a 0/0 Phyrexian artifact creature with ' + (tp.counters || 0) + ' +1/+1 counter' + (tp.counters === 1 ? '' : 's') + ' on it.');
+        playRefreshStatics(G);
+        playSweepDeaths(G);
+      } else {
+        playLog(G, item.label + ': only an Incubator token can transform this way — nothing happened.');
+      }
     }
   });
   /* v72: reanimation, deferred from the main loop above. The
@@ -14707,6 +15369,15 @@ function playResolveStackItem(G, item) {
        which is what later leaves to the graveyard / exile /
        hand (playRemovePerm honours pm.wholeCard). */
     if (item.wholeCard) enteredPm.wholeCard = item.wholeCard;
+    /* v79: a Room entering from a cast tracks its LOCKED door
+       (the face that was not cast) on the permanent, and the
+       cast door's unlock trigger fires — casting a door counts
+       as unlocking it. */
+    if (card.isRoom && item.wholeCard && item.wholeCard.faces) {
+      const otherFace = item.wholeCard.faces.find(f => f.name !== card.name) || null;
+      if (otherFace) { enteredPm.roomOther = otherFace; enteredPm.roomUnlocked = false; }
+      if (item.roomCast) playFireRoomUnlock(G, who, enteredPm, card);
+    }
     /* v74: an AURA enters attached to the host chosen at cast
        time. The host is re-validated NOW: if it left, stopped
        matching the enchant spec, or gained protection from the
@@ -14990,7 +15661,7 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi'].indexOf(effect.kind) >= 0) {
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover'].indexOf(effect.kind) >= 0) {
     /* v77: fight / bite / connive / divided resolve through the
        shared resolver like every other effect kind. A LINKED
        spell (multi) resolves its two halves in printed order
@@ -15092,6 +15763,7 @@ function playResolveStack(G) {
     if (G.pendingMillPick) return 'millpick'; /* v73 */
     if (G.pendingDivide) return 'divide'; /* v77 */
     if (G.pendingSiege) return 'siege'; /* v78 */
+    if (G.pendingDiscover) return 'discover'; /* v79 */
     if (G.pendingLook) return 'look';
     if (G.pendingDiscard) return 'discard'; /* v68 */
     if (G.pendingSearch) return 'search'; /* v69 */
@@ -15173,12 +15845,15 @@ function playFireStepTriggers(G, when) {
     const item = {
       kind: 'trigger', who: f.who, sourceName: f.pm.card.name, sourceCard: f.pm.card, sourcePermId: f.pm.id,
       label: f.pm.card.name + '’s ' + PLAY_STEP_LABELS[when] + ' trigger',
-      effects: [f.tr.effect], target: null, partial: !!f.tr.partial
+      effects: (f.tr.effects && f.tr.effects.length) ? f.tr.effects : [f.tr.effect], target: null, partial: !!f.tr.partial
     };
     item.needsTarget = item.effects.some(playEffectNeedsTarget);
     if (!G.stack) G.stack = [];
     G.stack.push(item);
-    playLog(G, 'On the stack: ' + item.label + ' (' + playDescribeEffect(f.tr.effect) + ').');
+    playLog(G, 'On the stack: ' + item.label + ' (' + item.effects.map(playDescribeEffect).join('; ') + ').');
+    /* v79: the trigger's unclaimed sentences are noted at FIRE
+       time, by name — the claimed sentences still resolve. */
+    (f.tr.notes || []).forEach(nt => playLog(G, 'Part of ' + f.pm.card.name + '’s trigger is not auto-run: “' + nt + '” — resolve that sentence by hand.'));
   });
   /* v68: also drain when event records processed earlier in this
      step left items on the stack. */
@@ -15192,7 +15867,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -15201,7 +15876,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -15359,6 +16034,47 @@ function playMakeClueCard() {
     firstStrike: false, doubleStrike: false,
     keywords: [], protection: [],
     equipGrants: { keywords: [], protection: [] }, statics: []
+  };
+}
+
+/* v79: an Incubator token, in the same normalised shape as a
+   Clue. It is an artifact token, NOT a creature, entering with
+   +1/+1 counters on it (playResolveIncubate sets them), and its
+   printed "{2}: Transform this token." runs through the v70
+   activated-ability system — the transform itself is the
+   'transform-self' effect in the shared vocabulary. */
+function playMakeIncubatorCard() {
+  return {
+    name: 'Incubator token', manaCost: '', cost: { generic: 0, pips: [], x: 0 }, cmc: 0,
+    typeLine: 'Token Artifact — Incubator',
+    oracleText: '{2}: Transform this token.',
+    power: null, toughness: null, image: '', imageLarge: '', colors: [],
+    isLand: false, isCreature: false, isLegendary: false, isEquipment: false,
+    isArtifact: true, isEnchantment: false, isInstant: false, isSorcery: false,
+    isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null,
+    firstStrike: false, doubleStrike: false,
+    keywords: [], protection: [],
+    equipGrants: { keywords: [], protection: [] }, statics: [], isIncubator: true
+  };
+}
+
+/* v79: the back face of an Incubator token — a 0/0 colourless
+   Phyrexian artifact creature. Transforming swaps pm.card to
+   this shape; the permanent's counters, tapped state and
+   summoning sickness all stay exactly as they were (a
+   transform never resets them). */
+function playMakePhyrexianTokenCard() {
+  return {
+    name: 'Phyrexian token', manaCost: '', cost: { generic: 0, pips: [], x: 0 }, cmc: 0,
+    typeLine: 'Token Artifact Creature — Phyrexian',
+    oracleText: '(The transformed back face of an Incubator token.)',
+    power: 0, toughness: 0, image: '', imageLarge: '', colors: [],
+    isLand: false, isCreature: true, isLegendary: false, isEquipment: false,
+    isArtifact: true, isEnchantment: false, isInstant: false, isSorcery: false,
+    isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null,
+    firstStrike: false, doubleStrike: false,
+    keywords: [], protection: [],
+    equipGrants: { keywords: [], protection: [] }, statics: [], isIncubatorBack: true
   };
 }
 
@@ -15836,6 +16552,15 @@ function playAiUseAbilities(G, who) {
       }
     }
     if (!acted) break;
+  }
+  /* v79: the AI unlocks a locked Room door in its main phase
+     whenever it can pay — unlocking is almost always good
+     (stated heuristic). playUnlockRoom itself validates the
+     timing (own main phase, empty stack), so calling this from
+     any AI step is safe: it just declines. */
+  if (who === 'ai' && G.active === 'ai' && (G.step === 'main1' || G.step === 'main2')) {
+    const room = P.battlefield.find(pm => pm.card.isRoom && pm.roomOther && !pm.roomUnlocked);
+    if (room) playUnlockRoom(G, 'ai', room.id);
   }
 }
 
@@ -17020,7 +17745,11 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
        instead of the graveyard — see playResolveStackItem);
        an Omen half shuffles home instead. */
     adventure: !!(card.isAdventure && card.faces && castCard === card.faces[1] && !isPerm),
-    omen: !!(card.isAdventure && card.isOmen)
+    omen: !!(card.isAdventure && card.isOmen),
+    /* v79: a Room door being cast — casting a door unlocks it,
+       so its unlock trigger fires as the Room enters (see
+       playResolveStackItem). */
+    roomCast: !!castCard.isRoom
   };
   /* v69: an AI spell carries the counterspell window flag — when
      it reaches the top of the stack, the human may be offered a
@@ -17944,7 +18673,7 @@ function playAiBlockAssignments(G) {
 function playCleanup(G) {
   ['you', 'ai'].forEach(who => {
     G.players[who].battlefield.forEach(pm => {
-      pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; pm.baseP = null; pm.baseT = null; /* v73: base P/T settings end with the turn */
+      pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; pm.baseP = null; pm.baseT = null; pm.tempKw = null; /* v73: base P/T settings end with the turn; v79: until-end-of-turn keyword grants end too */
       /* v75: a crewed Vehicle stops being a creature at
          cleanup — its true card comes back. */
       if (pm.crewed && pm.baseCard) { pm.card = pm.baseCard; pm.baseCard = null; pm.crewed = false; }
@@ -18841,6 +19570,9 @@ function playTileLabel(pm, P) {
      so (its P/T above comes from the derived creature card). */
   if (pm.lore != null) s += ' · ' + pm.lore + ' lore';
   if (pm.crewed) s += ' · crewed';
+  /* v79: a Room's doors ride the tile — one door open (the
+     other still locked) or both doors open. */
+  if (c.isRoom) s += pm.roomUnlocked ? ' · 🚪 both doors open' : (pm.roomOther ? ' · 🚪 one door open' : '');
   if (P && pm.attachedTo != null) {
     const host = P.battlefield.find(x => x.id === pm.attachedTo);
     if (host) s += ' · on ' + host.card.name;
@@ -18997,7 +19729,21 @@ function renderPlayLook() {
   if (G && G.pendingMillPick) { box.hidden = false; renderPlayMillPick(box); return; } /* v73 */
   if (G && G.pendingDivide) { box.hidden = false; renderPlayDivide(box); return; } /* v77 */
   if (G && G.pendingSiege) { box.hidden = false; renderPlaySiege(box); return; } /* v78 */
+  if (G && G.pendingDiscover) { box.hidden = false; renderPlayDiscover(box); return; } /* v79 */
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
+  /* v79: the explore choice — the revealed nonland card is on
+     top of the library and its creature already has its
+     counter; the only question left is where the card lives. */
+  if (G.pendingLook.explore) {
+    const topCard = G.players.you.library[G.players.you.library.length - 1];
+    box.innerHTML = '<p><strong>' + esc(G.pendingLook.cardName) + '</strong> — you explored and revealed ' +
+      (topCard ? '<strong>' + esc(topCard.name) + '</strong>' : 'a card') +
+      ' (not a land — the exploring creature already got its +1/+1 counter). The revealed card stays on top of your library, or put it into your graveyard:</p>' +
+      '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="explore-top">Leave it on top</button>' +
+      '<button type="button" class="btn" data-pact="btn" data-act="explore-grave">Put it into my graveyard</button></div>';
+    box.hidden = false;
+    return;
+  }
   const cards = playPeekTop(G, 'you', G.pendingLook.n);
   /* v76: pickLand mode — the look-and-take-a-land panel. Tap a
      LAND to choose it for the battlefield (tapped); everything
@@ -19137,6 +19883,22 @@ function renderPlaySiege(box) {
     'without paying its mana cost. Cast it transformed, or leave the card in exile.</p>' +
     '<div class="play-actions"><button type="button" class="btn btn-primary" data-pact="btn" data-act="siege-cast">Cast ' + esc(back ? back.name : 'it') + ' for free</button>' +
     '<button type="button" class="btn" data-pact="btn" data-act="siege-decline">Leave it in exile</button></div>';
+  box.hidden = false;
+}
+
+/* v79: the discover choice — the found card was exiled from
+   the top of your library; cast it without paying its mana
+   cost, or put it into your hand. The other exiled cards go
+   on the bottom of your library in a random order either way
+   (playFinishDiscover does that when the choice lands). */
+function renderPlayDiscover(box) {
+  const G = playUI.game, pend = G.pendingDiscover;
+  const c = pend.card;
+  box.innerHTML = '<p><strong>' + esc(pend.label) + '</strong> — discover ' + pend.n + ' found <strong>' + esc(c.name) + '</strong> (' +
+    esc(c.typeLine || '') + (c.manaCost ? ' · ' + esc(c.manaCost) : '') + '). ' +
+    'Cast it without paying its mana cost, or put it into your hand. The other exiled cards go on the bottom of your library in a random order.</p>' +
+    '<div class="play-actions"><button type="button" class="btn btn-primary" data-pact="btn" data-act="discover-cast">Cast ' + esc(c.name) + ' for free</button>' +
+    '<button type="button" class="btn" data-pact="btn" data-act="discover-hand">Put it into my hand</button></div>';
   box.hidden = false;
 }
 
@@ -19291,6 +20053,10 @@ function renderPlayActions() {
     /* v78: the defeated Siege's offer lives in the panel above
        the hand (renderPlaySiege); this line just points at it. */
     html = '<p><strong>' + esc(G.pendingSiege.card.name) + ' was defeated</strong> — cast its back face for free, or leave it in exile, in the panel above your hand.</p>';
+  } else if (G.pendingDiscover) {
+    /* v79: the discover choice lives in the panel above the
+       hand (renderPlayDiscover); this line just points at it. */
+    html = '<p><strong>' + esc(G.pendingDiscover.label) + '</strong> — cast the discovered card for free, or put it into your hand, in the panel above your hand.</p>';
   } else if (G.pendingStackTarget) {
     /* v66: a trigger of YOURS is on the stack waiting for its
        target — this outranks every other action panel. */
@@ -19558,8 +20324,19 @@ function renderPlayActions() {
         const crewBtn = (selPm.card.isVehicle && !selPm.crewed && !selPm.card.isCreature && selPm.card.crewN != null)
           ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="crew-start">🚗 Crew ' + selPm.card.crewN + '…</button>' : '';
         const crewNote = selPm.crewed ? '<span class="muted small">Crewed — it is a creature until end of turn.</span>' : '';
+        /* v79: a Room with a locked door gets its Unlock button
+           here — sorcery speed, the locked door's own cost,
+           through the payment planner. An unpayable door is
+           shown disabled WITH the reason beside it (the v71
+           no-silent-dead-button rule). */
+        const unlockBtn = (selPm.card.isRoom && selPm.roomOther && !selPm.roomUnlocked) ? (() => {
+          const affordU = !!playTryPayCard(G, 'you', selPm.roomOther, selPm.roomOther.cost, { kind: 'ability', card: selPm.roomOther });
+          return '<button type="button" class="btn btn-accent" data-pact="btn" data-act="room-unlock" data-pid="' + selPm.id + '"' + (affordU ? '' : ' disabled') + '>🚪 Unlock ' + esc(selPm.roomOther.name) + (selPm.roomOther.manaCost ? ' (' + esc(selPm.roomOther.manaCost) + ')' : '') + '</button>' +
+            (affordU ? '' : '<span class="muted small">Not enough mana to unlock that door yet.</span>');
+        })() : '';
+        const unlockNote = selPm.roomUnlocked ? '<span class="muted small">🚪 Both doors open — both halves of this Room count.</span>' : '';
         html = '<p><strong>' + esc(selPm.card.name) + '</strong>' + (hosts.length ? ' — carrying ' + esc(hosts.join(', ')) : '') + '</p>' +
-          '<div class="row wrap gap">' + crewBtn + playAbilityButtonsHtml(G, selPm, 'main') + crewNote +
+          '<div class="row wrap gap">' + crewBtn + unlockBtn + unlockNote + playAbilityButtonsHtml(G, selPm, 'main') + crewNote +
           '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
       } else {
@@ -19812,6 +20589,17 @@ function playHandlePermTap(side, pid) {
       if (!legal.ok) { showNotice(legal.reason, 4000); return; }
       if (ffInner.self === false) playResolveStackTarget2(G, tapT);
       else playResolveStackTarget(G, tapT);
+      playAfterStack();
+      return;
+    }
+    /* v79: a keyword grant matches by subtype (and by side,
+       when the text says "you control") — a wrong tap says why. */
+    if (pm && eff && eff.kind === 'grantkw') {
+      if (eff.ownOnly && side !== G.pendingStackTarget.who) { showNotice('That grant is for a ' + (eff.subtype || 'creature') + ' its controller controls — tap one of your own.', 3500); return; }
+      if (!playGrantkwMatches(eff, pm)) { showNotice('That grant needs ' + (eff.subtype ? 'a ' + eff.subtype + ' creature.' : 'a creature.'), 3500); return; }
+      const legal = playTargetLegal(G, G.pendingStackTarget.who, G.pendingStackTarget.sourceCard, side, pm);
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+      playResolveStackTarget(G, { kind: 'perm', player: side, permId: pid });
       playAfterStack();
       return;
     }
@@ -20487,6 +21275,28 @@ function playHandleButton(act, midx, pid, aidx) {
   if (act === 'siege-cast' || act === 'siege-decline') {
     const r = playApplySiegeCast(G, act === 'siege-cast');
     if (!r.ok) { showNotice(r.reason, 4000); renderPlay(); return; }
+    playAfterStack();
+    return;
+  }
+  /* v79: the discover choice — cast the found card for free,
+     or put it into your hand. */
+  if (act === 'discover-cast' || act === 'discover-hand') {
+    playApplyDiscover(G, act === 'discover-cast');
+    playAfterStack();
+    return;
+  }
+  /* v79: the explore choice — the revealed card stays on top,
+     or goes to the graveyard. */
+  if (act === 'explore-top' || act === 'explore-grave') {
+    playApplyExplore(G, act === 'explore-grave');
+    playAfterStack();
+    return;
+  }
+  /* v79: unlock a Room's locked door — a refused unlock says
+     why on screen (the v71 rule). */
+  if (act === 'room-unlock') {
+    const r = playUnlockRoom(G, 'you', Number(pid));
+    if (!r.ok) showNotice(r.reason, 4500);
     playAfterStack();
     return;
   }
