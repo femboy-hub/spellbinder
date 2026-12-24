@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v83'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v84'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -11916,13 +11916,20 @@ function playParseSearchSentence(sentence) {
   return { filter: filter, count: count, upTo: upTo, dests: dests };
 }
 function playSearchFilterMatches(card, filter) {
-  if (!card || !card.isLand || !filter) return false;
+  if (!card || !filter) return false;
+  /* v84: a TYPECYCLING filter ("Wizardcycling — search for a
+     Wizard card") matches any card whose type line carries the
+     subtype, land or not — the land-only gate below belongs to
+     the land filters alone. */
+  if (filter.subtype) return (card.typeLine || '').indexOf(filter.subtype) >= 0;
+  if (!card.isLand) return false;
   if (filter.basic) return /\bBasic\b/.test(card.typeLine || '');
   if (filter.types) return filter.types.some(t => (card.typeLine || '').indexOf(t) >= 0);
   return true;
 }
 function playSearchFilterNoun(filter) {
   if (!filter) return 'land';
+  if (filter.subtype) return filter.subtype + ' card';
   if (filter.basic) return 'basic land';
   if (filter.types) return filter.types.join(' or ') + ' card';
   return 'land';
@@ -11943,8 +11950,12 @@ function playParseClauseEffect(rawClause, cardName) {
      additional-cost OPTION (choose both modes), not part of the
      mode itself — a single-mode cast is unaffected by it, so the
      mode still parses. playParseModal flags the card partial:
-     the choose-both option itself is not offered. */
-  s = s.replace(/\.?\s*entwine \{[^}]*\}(\s*\{[^}]*\})?\s*$/i, '').trim();
+     the choose-both option itself is not offered.
+     v84: the strip now allows ANY number of mana symbols —
+     the old two-symbol cap silently failed on One Dozen Eyes'
+     {G}{G}{G}, leaving its second mode unparsed (and its
+     entwine unclaimable) for a purely mechanical reason. */
+  s = s.replace(/\.?\s*entwine (\{[^}]*\}\s*)+$/i, '').trim();
   if (!s) return null;
   let m = s.match(/^(destroy|exile) target (.+)$/i);
   if (m) {
@@ -12067,6 +12078,20 @@ function playParseModal(card) {
   /* an entwine line after the modes: the modes parse, but the
      choose-both option is not offered — the card is partial. */
   if (got && /\bentwine \{/i.test(tail)) got.partial = true;
+  /* v84: the entwine COST itself is read here (plain mana only)
+     so playCast can offer the choose-all-modes cast when the
+     claim rule holds (every mode parses, at most one mode
+     needs a target). The partial flag above stays as it was —
+     the classifier re-judges it against the claim. */
+  if (got) {
+    const em = tail.match(/\bentwine (\{[^}]*\}(?:\{[^}]*\})*)/i);
+    if (em) {
+      const ec = playParseManaCost(em[1].replace(/\s+/g, ''));
+      const toks = em[1].match(/\{[^}]*\}/g) || [];
+      const syms = (ec.generic > 0 ? 1 : 0) + ec.pips.length + (ec.x > 0 ? 1 : 0);
+      if (toks.length && ec.x <= 0 && syms === toks.length) got.entwine = { cost: ec, costText: em[1].replace(/\s+/g, '') };
+    }
+  }
   return got;
 }
 
@@ -12119,6 +12144,10 @@ function playAttachRest(card, effect, spanText) {
     if (ix >= 0) rest = (rest.slice(0, ix) + ' ' + rest.slice(ix + f.length)).replace(/\s+/g, ' ').trim();
   }
   if (!rest || /^it can'?t be regenerated\.?$/i.test(rest)) return effect;
+  /* v84: a bare "Fuse" line on a split face is a CASTING
+     option (both halves together), not an effect rider — the
+     face's effect is whole without it. */
+  if (/^fuse\.?$/i.test(rest)) return effect;
   effect.partial = true;
   effect.restText = rest.slice(0, 110);
   return effect;
@@ -12284,7 +12313,7 @@ function playParseEffect(card) {
   const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
   if (!text) return { kind: 'none' };
   const modal = playParseModal(card);
-  if (modal) return { kind: 'modal', modes: modal.modes, partial: modal.partial };
+  if (modal) return { kind: 'modal', modes: modal.modes, partial: modal.partial, entwine: modal.entwine || null }; /* v84: the entwine cost rides along */
   /* v73: a spell with {X} in its cost whose text scales with X
      gets the X parser — the chosen X rides the stack item and
      materialises each clause at resolution. If the X parser
@@ -12474,12 +12503,35 @@ function playParseEtb(card) {
        (item.xValue). A cast that never chose an X (a reanimated
        copy, say) enters with zero — the honest default. */
     effects.push({ kind: 'counters-self', n: 0, xCount: true });
+  } else if ((m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (?:it|him|her|them) for each time (?:it|he|she|they|this creature|this permanent) was kicked/i))) {
+    /* v84: the MULTIKICKER count (Gnarlid Pack, Batroc the
+       Leaper) — N counters PER kick, the kick count chosen and
+       paid at cast time and carried on the stack item
+       (item.kicks), applied in playEnterPermanent. This branch
+       sits BEFORE the plain match and outside the "for each"
+       guard below: the v72 correction refused the whole "for
+       each" family as scaling; the kicked form is claimed now
+       because its count is a real, paid-for number. Other
+       "for each" counts stay unclaimed, exactly as v72 left
+       them. (Everflowing Chalice's CHARGE counters are not
+       +1/+1 counters and never match this pattern.) */
+    const n = playNumWord(m[1]);
+    if (n) effects.push({ kind: 'counters-self', n: n, kickEach: true });
   } else if ((m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?[^.]*?\bif (.+?)(?=\.|$)/i))) {
     const n = playNumWord(m[1]);
     if (n) {
-      const cond = playStaticCondShape(m[2].trim());
-      if (cond) effects.push({ kind: 'counters-self', n: n, cond: cond, condChecked: true });
-      else effects.push({ kind: 'counters-self', n: n, condUnchecked: true });
+      /* v84: "…if it was kicked" is not a board condition — it
+         is the cast's own kick flag, honoured exactly in
+         playEnterPermanent (counters only when kicked). The
+         condition must be EXACTLY that phrase (a dual-kicker
+         "if it was kicked with its {R} kicker" stays on the
+         uncheckable path below). */
+      if (/^it was kicked$/i.test(m[2].trim())) effects.push({ kind: 'counters-self', n: n, kickCond: true });
+      else {
+        const cond = playStaticCondShape(m[2].trim());
+        if (cond) effects.push({ kind: 'counters-self', n: n, cond: cond, condChecked: true });
+        else effects.push({ kind: 'counters-self', n: n, condUnchecked: true });
+      }
     }
   } else if (!/enters(?: the battlefield)? with [^.]*?\+1\/\+1 counters?[^.]*?\bfor each\b/i.test(text)) {
     m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?/i);
@@ -12521,6 +12573,25 @@ function playParseEtb(card) {
   }
   if (!s) return effects;
   if (/you may/i.test(s)) return effects; // optional triggers stay manual
+  /* v84: a kicked enters trigger — "When this creature enters,
+     if it was kicked, …". The clause sits INSIDE the sentence;
+     the patterns below read the effect part exactly as before,
+     and every effect this sentence produces is flagged
+     kickCond: playEnterPermanent runs them only when the cast
+     was actually kicked (and says so when it was not). */
+  const etbMark84 = effects.length;
+  /* the clause must be exactly "if … was kicked" followed by
+     the effect (a comma or the sentence's end) — "if it was
+     kicked WITH ITS {R} KICKER" (the and/or dual kickers) is a
+     different, unclaimed shape and must not match. */
+  const kickCond84 = /,\s*if (?:it|this creature|this permanent) was kicked\s*(?=,|$)/i.test(s) ||
+    new RegExp(',\\s*if (?:' + nameEsc + '|' + shortEsc + ') was kicked\\s*(?=,|$)', 'i').test(s);
+  /* v84: a kicked clause in an UNCLAIMED shape ("if it was
+     kicked with its {R} kicker" — the and/or dual kickers)
+     suppresses the whole sentence: its effects must not run
+     unconditionally, so the sentence stays manual, exactly
+     like an optional ("you may") one above. */
+  if (/\bwas kicked\b/i.test(s) && !kickCond84) return effects;
   m = s.match(/look at the top (\d+|a|an|one|two|three|four|five|six|seven) cards? of your library/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'look', n: n }); }
   /* v83: energy gains on entry — "you get {E}{E}" / "you get N
@@ -12720,6 +12791,9 @@ function playParseEtb(card) {
       if (filler.length <= 3) effects.push(t.effect);
     });
   }
+  /* v84: flag everything this sentence produced as kicked-only
+     when the sentence carried the kicked clause. */
+  if (kickCond84) for (let ki = etbMark84; ki < effects.length; ki++) effects[ki].kickCond = true;
   return effects;
 }
 
@@ -13515,7 +13589,9 @@ const PLAY_EVENT_LABELS = {
      enters-or-attacks trigger (The Wise Mothman). */
   mill: 'mill', entersOrAttacks: 'enters-or-attacks',
   /* v80: discarding and sacrificing. */
-  discard: 'discard', sacrifice: 'sacrifice'
+  discard: 'discard', sacrifice: 'sacrifice',
+  /* v84: cycling (and the combined cycle-or-discard watcher). */
+  cycle: 'cycle', cycleOrDiscard: 'cycle-or-discard'
 };
 
 function playEventSubtypeHit(card, subtype) {
@@ -13641,6 +13717,46 @@ function playParseEventSentence(card, s) {
   }
   else if ((m = s.match(/^when(?:ever)? (you lose|a player loses|an opponent loses) life\b/i))) {
     d = { event: 'loselife', scope: m[1].toLowerCase() === 'you lose' ? 'yours' : (m[1].toLowerCase().indexOf('opponent') >= 0 ? 'opponents' : 'any') };
+  }
+  /* v84: cycle watchers. Same player-subject grammar as the
+     discard branch below. Two forms: cycle alone, and the
+     combined "cycles or discards" (Archfiend of Ifnir) which
+     fires on EITHER event (see playCollectEventItems). The
+     noun must be a card phrase — "when you cycle THIS card"
+     is a self-trigger of the cycled card, not a battlefield
+     watcher, and stays unclaimed (playSubjCrossesClause-style
+     honesty: the \bthis\b guard in the discard branch's
+     spirit). A "one or more" phrase is accepted and ignored:
+     a cycle is always exactly one card, and a discard batch
+     already fires a per-card watcher once per record the
+     collector expands. */
+  else if ((m = s.match(/^when(?:ever)? (you|a player|an opponent) cycles? or discards? /i))) {
+    const scopeC = m[1].toLowerCase() === 'you' ? 'yours' : (m[1].toLowerCase() === 'an opponent' ? 'opponents' : 'any');
+    const tailC = s.slice(m[0].length);
+    const segsC = tailC.split(',');
+    let npC = null, consumedC = 0;
+    for (let ci = 0; ci < Math.min(3, segsC.length); ci++) {
+      const cand = segsC.slice(0, ci + 1).join(',');
+      if (/\bcards?\b/i.test(cand)) { npC = cand.trim(); consumedC = cand.length; break; }
+    }
+    if (npC == null) return null;
+    if (/\bthis\b/.test(npC.toLowerCase())) return null;
+    d = { event: 'cycleOrDiscard', scope: scopeC, perCard: true, filter: null };
+    m = [s.slice(0, m[0].length + consumedC)]; /* rest0 must start at the effect clause */
+  }
+  else if ((m = s.match(/^when(?:ever)? (you|a player|an opponent) cycles? /i))) {
+    const scopeC = m[1].toLowerCase() === 'you' ? 'yours' : (m[1].toLowerCase() === 'an opponent' ? 'opponents' : 'any');
+    const tailC = s.slice(m[0].length);
+    const segsC = tailC.split(',');
+    let npC = null, consumedC = 0;
+    for (let ci = 0; ci < Math.min(3, segsC.length); ci++) {
+      const cand = segsC.slice(0, ci + 1).join(',');
+      if (/\bcards?\b/i.test(cand)) { npC = cand.trim(); consumedC = cand.length; break; }
+    }
+    if (npC == null) return null;
+    if (/\bthis\b/.test(npC.toLowerCase())) return null;
+    d = { event: 'cycle', scope: scopeC };
+    m = [s.slice(0, m[0].length + consumedC)]; /* rest0 must start at the effect clause */
   }
   /* v80: discard watchers. The subject grammar is the PLAYER
      ("you discard", "a player discards", "an opponent
@@ -13770,8 +13886,9 @@ function playParseEventSentence(card, s) {
   /* v80: a discard/sacrifice watcher whose effect clause the
      vocabulary cannot run at all is partial, never auto — at
      fire time the engine logs it as a manual note, and the
-     classifier must not claim more than that. */
-  if ((d.event === 'discard' || d.event === 'sacrifice') && !d.effects.length && !d.optional) d.partial = true;
+     classifier must not claim more than that. v84: the cycle
+     watchers join the same honesty rule. */
+  if ((d.event === 'discard' || d.event === 'sacrifice' || d.event === 'cycle' || d.event === 'cycleOrDiscard') && !d.effects.length && !d.optional) d.partial = true;
   d.sentence = s;
   return d;
 }
@@ -13890,6 +14007,10 @@ function playEventMatches(d, C, W, evt) {
       }
       return true;
     }
+    /* v84: a cycle watcher matches the CYCLING player; the
+       combined form matches on either of its two events (the
+       collector routes both event types to it). */
+    case 'cycle': case 'cycleOrDiscard': return scopeHit(d.scope);
     /* v80: a sacrifice watcher matches the SACRIFICING
        player; the type / subtype filter reads the sacrificed
        card itself (evt.card, captured before it left). */
@@ -13914,7 +14035,16 @@ function playCollectEventItems(G, evt, watchers) {
   (watchers || []).forEach(W => {
     playParseEventTriggers(W.pm.card).forEach(d => {
       if (d.event !== evt.type && !(evt.type === 'enters' && (d.event === 'entersCreature' || d.event === 'entersLand')) &&
-          !(d.event === 'entersOrAttacks' && (evt.type === 'enters' || evt.type === 'attacks'))) return;
+          !(d.event === 'entersOrAttacks' && (evt.type === 'enters' || evt.type === 'attacks')) &&
+          /* v84: the combined cycle-or-discard watcher answers
+             to BOTH of its events. */
+          !(d.event === 'cycleOrDiscard' && (evt.type === 'cycle' || evt.type === 'discard')) &&
+          /* v84: a plain discard watcher also answers to a
+             CYCLE event — cycling a card is discarding it, and
+             playCycleCard fires exactly one event for it (the
+             card is lifted out of the discard batch, so no
+             watcher ever sees the same discard twice). */
+          !(evt.type === 'cycle' && d.event === 'discard')) return;
       if (!playEventMatches(d, W.who, W, evt)) return;
       /* v73: effects whose amount is defined by the event
          itself ("that many rad counters", "a number of rad
@@ -15909,7 +16039,10 @@ function playResolveStackItem(G, item) {
   } else if (item.isPerm) {
     /* v73: the chosen X rides along — "enters with X +1/+1
        counters" reads it in playEnterPermanent. */
-    const enteredPm = playEnterPermanent(G, who, card, item.target, item.xValue);
+    /* v84: the kick count rides along the same way — the
+       kicked enters forms (per-kick counters, if-kicked
+       counters, if-kicked enters triggers) read it there. */
+    const enteredPm = playEnterPermanent(G, who, card, item.target, item.xValue, item.kicks || 0);
     /* v70: a split permanent (a Duskmourn Room) enters as the
        chosen FACE; the physical card is the whole split card,
        which is what later leaves to the graveyard / exile /
@@ -15974,7 +16107,29 @@ function playResolveStackItem(G, item) {
        (removal family, sweeps, search, counters, modes, the
        trigger vocabulary). A search pause defers the graveyard —
        playApplySearch pushes the spell when the pick is made. */
-    const deferred = playResolveSpellEffect(G, who, card, item);
+    /* v84: a FUSED split cast resolves its two halves in order
+       (left, then right) as one spell; a KICKED spell resolves
+       its kicked clauses — INSTEAD of its own effect when a
+       clause says "instead", otherwise right after it. A main
+       effect that pauses on a search defers the kicked clauses
+       too: they are stashed and playFinishSearch runs them
+       once the spell card is filed. An unkicked cast with
+       kicked clauses logs that they do not happen. */
+    let deferred = false;
+    if (item.fuse && item.faceEffects) {
+      deferred = playResolveFusedSpell(G, who, card, item);
+    } else if ((item.kicks || 0) > 0 && item.kickedReplace && item.kickedEffects && item.kickedEffects.length) {
+      playResolveKickedEffects(G, who, card, item);
+      if (item.kickedManual) playLog(G, 'Part of ' + card.name + '’s kicked effect is not auto-run — resolve it manually from the card text.');
+    } else {
+      deferred = playResolveSpellEffect(G, who, card, item);
+      if ((item.kicks || 0) > 0 && item.kickedEffects && item.kickedEffects.length) {
+        if (deferred) G._kickAfter = { who: who, spellCard: item.wholeCard || card, card: card, item: item };
+        else playResolveKickedEffects(G, who, card, item);
+      }
+      if ((item.kicks || 0) > 0 && item.kickedManual) playLog(G, 'Part of ' + card.name + '’s kicked effect is not auto-run — resolve it manually from the card text.');
+      if (!((item.kicks || 0) > 0) && item.hadKickedClauses) playLog(G, card.name + ' was not kicked — its kicked effect does not happen.');
+    }
     if (item.adventure) {
       /* v75: an Adventure spell does NOT go to the graveyard
          when it resolves — the whole card goes on an adventure
@@ -16069,6 +16224,20 @@ function playFinishSearch(G, who, effect, picks, spellCard, sourceName) {
       playLog(G, spellCard.name + ' was exiled after resolving (its ' + (G._graveSearch.mode || 'graveyard') + ' cast).');
       G._graveSearch = null;
     } else P.graveyard.push(spellCard);
+  }
+  /* v84: a kicked spell whose main effect paused on this
+     search runs its kicked clauses now that the spell card is
+     filed; a fused cast whose half paused on a search files
+     its whole card now (its halves carried no spell card). */
+  if (G._kickAfter && (!spellCard || G._kickAfter.spellCard === spellCard)) {
+    const ka = G._kickAfter;
+    G._kickAfter = null;
+    playResolveKickedEffects(G, ka.who, ka.card, ka.item);
+  }
+  if (G._fuseAfter) {
+    const fa = G._fuseAfter;
+    G._fuseAfter = null;
+    G.players[fa.who].graveyard.push(fa.card);
   }
   playProcessEvents(G);
 }
@@ -16218,6 +16387,22 @@ function playResolveSpellEffect(G, who, card, item) {
     return false;
   }
   if (effect.kind === 'counter') { playResolveCounterItem(G, item); return false; }
+  /* v84: an ENTWINED modal spell — every mode resolves, in
+     printed order, through the shared resolver (the one
+     targeted mode, when there is one, uses the stack item's
+     target — the claim rule in playCast guarantees there is
+     at most one). A mode with no parsed effect resolves as
+     the standard manual note for that mode. */
+  if (effect.kind === 'entwine') {
+    (effect.modes || []).forEach(m2 => {
+      if (m2.effect) {
+        playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [m2.effect], target: item.target || null, partial: false });
+      } else {
+        playLog(G, 'The entwined mode of ' + card.name + ' — "' + m2.text + '" — is not auto-run; resolve it manually from the card text.');
+      }
+    });
+    return false;
+  }
   if (effect.kind === 'search') {
     /* v75: an Adventure/Omen spell that searches (Beanstalk
        Giant // Fertile Footsteps is exactly this shape) must
@@ -16228,7 +16413,11 @@ function playResolveSpellEffect(G, who, card, item) {
        exile-after mode lands in exile when the search finishes,
        not the graveyard (playFinishSearch consults this). */
     if (item.exileAfter) G._graveSearch = { card: item.wholeCard || card, mode: item.graveMode };
-    return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : (item.wholeCard || card)); /* v70: wholeCard, as in playResolveStackItem */
+    /* v84: a fused half that searches must not file a phantom
+       FACE card when the pick is made — the whole card is
+       filed once by playResolveStackItem / the _fuseAfter
+       hook, so the search carries no spell card at all. */
+    return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : (item.fusePart ? null : (item.wholeCard || card))); /* v70: wholeCard, as in playResolveStackItem */
   }
   /* v73: an X spell — its clauses resolve through the shared
      trigger resolver on a pseudo-item carrying the chosen X;
@@ -17132,6 +17321,331 @@ function playFireFaceUpTriggers(G, who, pm) {
     playLog(G, item.label + ' went on the stack.');
   });
   return pushed;
+}
+
+/* ================= v84 (Play abilities batch 19): KICKER /
+   MULTIKICKER, CYCLING, FUSE =================
+   Three cast-time / hand mechanics that share one shape: an
+   OPTIONAL extra the caster chooses before anything is paid.
+   Kicker is an additional cost paid at cast time whose flag
+   (and count, for multikicker) rides the stack item into
+   resolution. Cycling is an activated ability FROM HAND: the
+   discard is part of its cost, the draw (or the typecycling
+   search) is an ability on the stack. Fuse casts both halves
+   of a split card as one spell for the combined cost. Entwine
+   rides along in playCast / playResolveSpellEffect: it is the
+   modal family's kicker (pay the extra, take every mode). */
+
+/* A printed kicker / multikicker line, read exactly like the
+   morph reader (playParseMorphCost): a line that is ONLY the
+   keyword and a plain mana cost. Returns
+   { cost, costText, multi } or null. Refused, by design:
+   - an X in the kicker cost (the count would need its own
+     chooser — no real kicker prints one);
+   - "and/or" DUAL kickers (Thornscape Battlemage: "Kicker {R}
+     and/or {W}", one enters trigger per kicker) — the line
+     does not match the anchored pattern, so the card simply
+     has no kicker here and its enters text stays manual;
+   - non-mana kickers ("Kicker—Sacrifice a creature") — same.
+   A kicker on ONE FACE of a split / adventure card is read
+   from that face, exactly like a morph cost on a face. */
+function playParseKicker(card) {
+  if (!card || !card.oracleText) return null;
+  const lines = String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n');
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li].replace(/\s+/g, ' ').trim();
+    const m = line.match(/^(multikicker|kicker) (\{[^}]*\}(?:\{[^}]*\})*)$/i);
+    if (!m) continue;
+    const costText = m[2].replace(/\s+/g, '');
+    const toks = costText.match(/\{[^}]*\}/g) || [];
+    const cost = playParseManaCost(costText);
+    /* symbol count: the generic NUMBER is one symbol, however
+       large — {4} is one symbol, not four. */
+    const syms = (cost.generic > 0 ? 1 : 0) + cost.pips.length + (cost.x > 0 ? 1 : 0);
+    if (!toks.length || cost.x > 0 || syms !== toks.length) return null;
+    return { cost: cost, costText: costText, multi: /^multikicker$/i.test(m[1]) };
+  }
+  return null;
+}
+
+/* The kicked clauses of a SPELL: sentences of the form "If
+   this spell was kicked, [effect]" (or "If it was kicked, …").
+   Returns { effects, replace, manual } or null when the card
+   prints no kicked sentence at all:
+   - effects: the kicked effects the shared vocabulary reads
+     whole (each parsed by playParseClauseEffect, the same
+     full-consumption standard modal modes are held to);
+   - replace: a clause ending in "instead" REPLACES the spell's
+     own effect when kicked (Burst Lightning deals 4 instead
+     of 2) rather than adding to it;
+   - manual: a kicked sentence exists but some part of it is
+     outside the vocabulary (a "for each time it was kicked"
+     scaling, a qualifier, a second clause) — the kick can
+     still be paid, the spell still casts, and the kicked part
+     is logged as a manual note at resolution, never silently
+     pretended. A kicked clause on a MODAL spell is manual as
+     a whole: modes and kicked riders do not compose here.
+   A damage clause that names no target ("it deals 4 damage
+   instead") inherits the spell's own target at resolution —
+   the stack item's target rides into the resolver. */
+function playParseKickedClauses(card) {
+  if (!card || !card.oracleText || card.isLand || card.isCreature) return null;
+  const out = { effects: [], replace: false, manual: false };
+  let found = false;
+  const sentences = [];
+  String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n').forEach(line => {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (clean) (clean.match(/[^.]+\./g) || [clean]).forEach(s2 => sentences.push(s2.trim()));
+  });
+  const isModal = !!playParseModal(card);
+  sentences.forEach(s => {
+    const m = s.match(/^if (?:this spell|it) was kicked,?\s+(.+?)\.?$/i);
+    if (!m) return;
+    found = true;
+    if (isModal) { out.manual = true; return; }
+    let clause = m[1].trim();
+    if (/for each time it was kicked/i.test(clause)) { out.manual = true; return; }
+    let replace = false;
+    if (/\binstead$/i.test(clause)) { replace = true; clause = clause.replace(/\s+instead$/i, '').trim(); }
+    /* the targetless damage form: "it deals 4 damage" /
+       "this spell deals 4 damage" with no target named — the
+       target is the spell's own, collected at cast time. */
+    const dm = clause.match(/^(?:it|this spell) deals (\d+) damage$/i);
+    if (dm) {
+      out.effects.push({ kind: 'damage', amount: parseInt(dm[1], 10), target: 'any', kickedInherit: true });
+      if (replace) out.replace = true;
+      return;
+    }
+    const eff = playParseClauseEffect(clause, card.name);
+    if (eff) {
+      out.effects.push(eff);
+      if (replace) out.replace = true;
+    } else out.manual = true;
+  });
+  return found ? out : null;
+}
+
+/* Does this card's kicked state VERIFIABLY do something in
+   this engine? The AI's kick heuristic and nothing else reads
+   this: a spell needs a parsed kicked clause; a permanent
+   needs a kicked enters form (the per-kick counters, an
+   if-kicked counters line, or an if-kicked enters trigger).
+   A kick that would change nothing the engine runs is never
+   paid for by the AI — paying for an effect that is only a
+   manual note would be pretending. */
+function playKickMatters(card) {
+  if (!card) return false;
+  const isPerm = !!(card.isCreature || card.isArtifact || card.isEnchantment || card.isPlaneswalker || card.isBattle);
+  if (!isPerm) {
+    const kc = playParseKickedClauses(card);
+    return !!(kc && kc.effects.length);
+  }
+  return playParseEtb(card).some(e => e.kickCond || e.kickEach);
+}
+
+/* The biggest kick count a player can pay for a card on top of
+   baseCost — playMaxX's downward search, shared by the human
+   stepper's ceiling and the AI's pick. Single kicker caps at
+   1 by the caller's min(). */
+function playMaxKick(G, who, card, baseCost) {
+  const kick = playParseKicker(card);
+  if (!kick || !baseCost) return 0;
+  const P = G.players[who];
+  let cap = 0;
+  playManaSources(P).forEach(s => { cap += Math.max.apply(null, s.options.map(o => o.mana.length).concat([1])); });
+  cap = Math.min(cap, 20);
+  for (let k = cap; k > 0; k--) {
+    const cost = { generic: (baseCost.generic || 0) + k * (kick.cost.generic || 0), pips: (baseCost.pips || []).slice(), x: 0 };
+    for (let ki = 0; ki < k; ki++) (kick.cost.pips || []).forEach(p => cost.pips.push(p));
+    if (playPlanPayment(P, playReducedCost(G, who, card, cost), { G: G, who: who, payFor: { kind: 'spell', card: card } })) return k;
+  }
+  return 0;
+}
+
+/* The AI's kick decision (stated heuristic): kick the maximum
+   affordable number of times ONLY when the kick verifiably
+   does something (playKickMatters) — otherwise never kick. */
+function playAiChooseKicks(G, who, card, baseCost) {
+  const kick = playParseKicker(card);
+  if (!kick) return 0;
+  if (!playKickMatters(card)) return 0;
+  const max = playMaxKick(G, who, card, baseCost);
+  return kick.multi ? max : Math.min(1, max);
+}
+
+/* A printed cycling line: "Cycling {cost}",
+   "Basic landcycling {cost}", "Landcycling {cost}",
+   "Plainscycling {cost}" (any basic-land type), or another
+   "[Subtype]cycling {cost}" (Wizardcycling, Slivercycling).
+   Plain cycling draws a card; the land forms search for a
+   land of the printed kind; a subtype form searches for a
+   card of that subtype (any card type — the v84 extension of
+   playSearchFilterMatches). Returns
+   { cost, costText, kind: 'draw' } or
+   { cost, costText, kind: 'search', filter } or null.
+   Mana costs only: "Cycling—Pay 2 life" (Street Wraith) and
+   other non-mana cycling costs stay unclaimed, named in "How
+   it plays". */
+function playParseCycling(card) {
+  if (!card || !card.oracleText) return null;
+  const lines = String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n');
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li].replace(/\s+/g, ' ').trim();
+    /* the word is "Cycling" itself, a prefixed form
+       ("Plainscycling", "Wizardcycling", "Landcycling"), or
+       the two-word "Basic landcycling" — the prefix may be
+       EMPTY (plain Cycling), which the starred group allows. */
+    const m = line.match(/^((?:basic\s+)?[a-z]*cycling) (\{[^}]*\}(?:\{[^}]*\})*)$/i);
+    if (!m) continue;
+    const costText = m[2].replace(/\s+/g, '');
+    const toks = costText.match(/\{[^}]*\}/g) || [];
+    const cost = playParseManaCost(costText);
+    const syms = (cost.generic > 0 ? 1 : 0) + cost.pips.length + (cost.x > 0 ? 1 : 0);
+    if (!toks.length || cost.x > 0 || syms !== toks.length) return null;
+    const word = m[1].toLowerCase().replace(/\s+/g, ' ');
+    if (word === 'cycling') return { cost: cost, costText: costText, kind: 'draw' };
+    if (word === 'basic landcycling') return { cost: cost, costText: costText, kind: 'search', filter: { basic: true } };
+    if (word === 'landcycling') return { cost: cost, costText: costText, kind: 'search', filter: { basic: false } };
+    const BASIC_TYPES = ['plains', 'island', 'swamp', 'mountain', 'forest'];
+    const prefix = word.slice(0, word.length - 'cycling'.length);
+    if (BASIC_TYPES.indexOf(prefix) >= 0) {
+      return { cost: cost, costText: costText, kind: 'search', filter: { basic: false, types: [prefix.charAt(0).toUpperCase() + prefix.slice(1)] } };
+    }
+    if (/^[a-z]+$/.test(prefix) && prefix.length >= 3) {
+      return { cost: cost, costText: costText, kind: 'search', filter: { subtype: prefix.charAt(0).toUpperCase() + prefix.slice(1) } };
+    }
+    return null;
+  }
+  return null;
+}
+
+/* Cycle a card from hand: pay the cycling cost, discard the
+   card (a COST — it happens at activation and is never
+   refunded), and put the cycling ability on the stack: draw a
+   card, or search for the printed kind. Cycling is an ABILITY,
+   not a spell: this game's counterspells target spells only,
+   so a cycling ability cannot be countered here — the one
+   simplification against the full rules, stated in "How it
+   plays" (in real Magic a cycling ability can be stifled, but
+   nothing in this game answers abilities). The discard routes
+   through playDiscard, so it is a real discard: discard
+   watchers (Doctor Doom's class) see it, exactly as the rules
+   have it, and the cycle watchers fire off the same event —
+   both sets of triggers land on the stack ON TOP of the
+   ability, as they should. Validated before anything is
+   paid: an unpayable cycle pays nothing and says why. */
+function playCycleCard(G, who, handIdx) {
+  const P = G.players[who];
+  const card = P.hand[handIdx];
+  if (!card) return { ok: false, reason: 'No card there.' };
+  const cy = playParseCycling(card);
+  if (!cy) return { ok: false, reason: card.name + ' has no cycling cost the game can pay.' };
+  const pay = playPayCost(G, who, cy.cost, { payFor: { kind: 'ability', card: card } });
+  if (!pay) return { ok: false, reason: 'Not enough mana to cycle ' + card.name + ' (' + cy.costText + ').' };
+  playLog(G, P.name + ' cycle' + (who === 'you' ? '' : 's') + ' ' + card.name + ' for ' + cy.costText + pay.desc + '.');
+  const watchers = playEventWatchers(G);
+  playDiscard(G, who, handIdx, ' to cycle it.');
+  /* v84: a cycle IS a discard — but it gets ONE event, not
+     two. The card is lifted back out of the pending discard
+     batch (so the batch flush never reports it a second
+     time), and the single CYCLE event below is routed to all
+     three watcher families: "whenever you cycle", "cycle or
+     discard" (exactly once — the real rule), and the plain
+     discard watchers (Doom's class), whose matching reads the
+     same count fields a discard event carries. */
+  if (G._discardAcc && G._discardAcc[who]) {
+    const ix = G._discardAcc[who].cards.indexOf(card);
+    if (ix >= 0) G._discardAcc[who].cards.splice(ix, 1);
+  }
+  const eff = cy.kind === 'search'
+    ? { kind: 'search', filter: cy.filter, count: 1, upTo: false, dests: [{ to: 'hand' }] }
+    : { kind: 'draw', n: 1 };
+  if (!G.stack) G.stack = [];
+  G.stack.push({ kind: 'ability', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null,
+    label: card.name + '’s cycling ability', effects: [eff], target: null, partial: false, needsTarget: false });
+  playLog(G, 'On the stack: ' + card.name + '’s cycling ability (' + (cy.kind === 'search'
+    ? 'search your library for a ' + playSearchFilterNoun(cy.filter) + ' card, put it into your hand, then shuffle'
+    : 'draw a card') + ').');
+  playFireEventItems(G, playCollectEventItems(G, {
+    type: 'cycle', who: who, card: card, cards: [card], total: 1,
+    land: card.isLand ? 1 : 0, nonland: card.isLand ? 0 : 1, creatureCards: card.isCreature ? 1 : 0
+  }, watchers));
+  playResolveStack(G);
+  return { ok: true };
+}
+
+/* Fuse: a split card whose faces print the Fuse line can be
+   cast as BOTH halves together for the combined cost. The
+   check is the printed line itself (the reminder text leaves
+   a bare "Fuse" line once parentheses are stripped), on
+   either face. */
+function playParseFuse(card) {
+  if (!card || !card.isSplit || !card.faces || card.faces.length !== 2) return false;
+  return card.faces.some(f => String(f.oracleText || '').replace(/\([^)]*\)/g, ' ').split('\n').some(l => /^fuse$/i.test(l.replace(/\s+/g, ' ').trim())));
+}
+
+/* The ETB target a cast must collect, honouring the kick flag:
+   a kicked-only enters trigger collects its target only when
+   the cast is actually kicked; unkicked, the next targeted
+   enters effect (if any) is the one that matters. Mirrors
+   playEtbTargetEffect's own kind list. */
+function playEtbTargetForKicks(card, kicks) {
+  const etbT = playEtbTargetEffect(card);
+  if (!etbT || !etbT.kickCond || (kicks || 0) > 0) return etbT;
+  const etb = playParseEtb(card);
+  for (let i = 0; i < etb.length; i++) {
+    const e = etb[i];
+    if (e.kickCond) continue;
+    if (e.kind === 'damage') return e;
+    if (e.kind === 'destroy' || e.kind === 'exile' || e.kind === 'bounce') return e;
+    if (e.kind === 'exile-linked') return e;
+    if (e.kind === 'counters' && e.target === 'creature') return e;
+    if (e.kind === 'rad' && e.who === 'targetPlayer') return e;
+    if (e.kind === 'fight' || e.kind === 'bite') return e;
+    if (e.kind === 'connive' && e.target === 'creature') return e;
+  }
+  return null;
+}
+
+/* Resolve a kicked spell's kicked clauses (the additional
+   form; the replace form is chosen by the caller in
+   playResolveStackItem). The clauses resolve through the
+   shared trigger resolver on a pseudo-item, exactly like a
+   spell's own trigger-vocabulary effects; a clause that
+   inherited the spell's target (the targetless damage form)
+   uses the stack item's target, and a clause naming its own
+   target uses it too — targets were collected at cast time
+   under the rule in playCast (a kicked clause that needs a
+   target the spell itself did not collect is manual, never
+   silently aimed). */
+function playResolveKickedEffects(G, who, card, item) {
+  if (!item.kickedEffects || !item.kickedEffects.length) return;
+  playLog(G, card.name + ' was kicked' + (item.kicks > 1 ? ' ' + item.kicks + ' times' : '') + ' — its kicked effect happens:');
+  playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null,
+    label: card.name + ' (kicked)', effects: item.kickedEffects, target: item.target || null, target2: item.target2 || null, partial: false });
+}
+
+/* Resolve a FUSED split cast: the left half, then the right
+   half, as one spell (the whole card goes to the graveyard
+   once, in playResolveStackItem, after both). Each half is
+   judged by the ordinary spell vocabulary; a half outside it
+   resolves as the standard manual note for that half — never
+   silently dropped. A half that pauses on a search defers the
+   burial: playFinishSearch files the whole card when the pick
+   is made (the fusePart guard keeps it from filing a phantom
+   face card — no real fuse half searches, the guard is for
+   safety). */
+function playResolveFusedSpell(G, who, card, item) {
+  let deferred = false;
+  (item.faceEffects || []).forEach((fe, fi) => {
+    const face = card.faces[fi];
+    if (!face || !fe) return;
+    const pseudo = { kind: 'spell', who: who, card: face, wholeCard: null, effect: fe,
+      target: fi === 0 ? (item.target || null) : (item.target2 || null), target2: null, fusePart: true };
+    if (playResolveSpellEffect(G, who, face, pseudo)) deferred = true;
+  });
+  if (deferred) G._fuseAfter = { who: who, card: item.wholeCard || card };
+  return deferred;
 }
 
 /* Cast a morph / disguise card FACE DOWN for {3}: it enters
@@ -19169,7 +19683,7 @@ function playPlayLand(G, who, handIdx, faceIdx) {
    it. A look/scry effect for the human pauses the game in
    G.pendingLook until he orders the cards; the AI just keeps the
    order. Returns the new permanent. */
-function playEnterPermanent(G, who, card, target, xValue) {
+function playEnterPermanent(G, who, card, target, xValue, kicks) {
   const P = G.players[who];
   const pm = playNewPerm(G, card);
   P.battlefield.push(pm);
@@ -19226,8 +19740,41 @@ function playEnterPermanent(G, who, card, target, xValue) {
      replacement effect, so it applies as the permanent enters,
      never touching the stack. */
   const triggerEffects = [];
+  /* v84: a kicked enters trigger the cast did NOT pay for does
+     not happen — noted once, in plain words, when the card
+     carries one (the "logged as not kicked" rule). */
+  const kickless84 = !(kicks > 0) && etb.some(e => e.kickCond && e.kind !== 'counters-self');
   etb.forEach(e => {
+    /* v84: a kicked enters TRIGGER on an unkicked cast never
+       reaches the stack (its counters forms are handled in
+       the counters-self branch below, which logs its own
+       not-kicked line). */
+    if (e.kickCond && e.kind !== 'counters-self' && !(kicks > 0)) return;
     if (e.kind === 'counters-self') {
+      /* v84: the multikicker count — N counters PER kick, the
+         kick count paid at cast time. Unkicked: no counters,
+         and the log says the kick is what was missing. */
+      if (e.kickEach) {
+        const kn = Math.max(0, kicks || 0) * e.n;
+        if (kn > 0) {
+          pm.counters += kn;
+          playLog(G, card.name + ' entered with ' + kn + ' +1/+1 counter' + (kn === 1 ? '' : 's') + ' on it — ' + e.n + ' for each of its ' + (kicks || 0) + ' kick' + ((kicks || 0) === 1 ? '' : 's') + '.');
+        } else {
+          playLog(G, card.name + ' was not kicked — it entered without the counters its multikicker would have given it.');
+        }
+        return;
+      }
+      /* v84: "enters with N counters if it was kicked" — the
+         flag is the whole condition, checked exactly. */
+      if (e.kickCond) {
+        if (kicks > 0) {
+          pm.counters += e.n;
+          playLog(G, card.name + ' entered with ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on it because it was kicked.');
+        } else {
+          playLog(G, card.name + ' was not kicked — it entered without its kicked +1/+1 counter' + (e.n > 1 ? 's' : '') + '.');
+        }
+        return;
+      }
       /* v73: the X form — the count is the X chosen when this
          permanent was cast (0 when it arrived any other way). */
       if (e.xCount) {
@@ -19261,6 +19808,7 @@ function playEnterPermanent(G, who, card, target, xValue) {
       triggerEffects.push(e);
     }
   });
+  if (kickless84) playLog(G, card.name + ' was not kicked — its kicked enters trigger does not happen.');
   /* v66: the rest of the ETB trigger goes ON THE STACK as one
      trigger item (its effects resolve in card order when the
      stack drains — the caller drains). The target the caster
@@ -19331,11 +19879,27 @@ function playMaxX(G, who, card, costOverride) {
 
 function playAiChooseX(G, who, card) { return playMaxX(G, who, card); }
 
-function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2) {
+function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2, castOpts) {
   const P = G.players[who];
   const card = P.hand[handIdx];
   if (!card) return { ok: false, reason: 'No card there.' };
   if (card.isLand && !card.isMdfc) return { ok: false, reason: 'Lands are played, not cast.' };
+  /* v84: FUSE — cast BOTH halves of a split card together for
+     the combined cost. Intercepted before the face selection
+     below: the whole card is the spell, both faces' effects
+     ride the stack item, and playResolveFusedSpell resolves
+     them left then right. A half with an X cost refuses the
+     fused cast (no real fuse half has one). */
+  const fuseMode = !!(castOpts && castOpts.fuse && card.isSplit && card.faces && card.faces.length === 2 && playParseFuse(card));
+  if (castOpts && castOpts.fuse && !fuseMode) {
+    return { ok: false, reason: card.name + ' cannot be cast fused — it has no fuse line the game can read, or it is not a two-half split card.' };
+  }
+  if (fuseMode && card.faces.some(f => f.cost && f.cost.x > 0)) {
+    return { ok: false, reason: 'A fused cast with an X half is not offered — cast the halves one at a time.' };
+  }
+  if (fuseMode && card.faces.some(f => f.isCreature || f.isArtifact || f.isEnchantment || f.isPlaneswalker || f.isBattle || f.isLand)) {
+    return { ok: false, reason: 'Fuse casts two spell halves — a permanent half cannot be fused.' };
+  }
   /* v70: a SPLIT card is cast as ONE of its halves, at that
      half's own cost — the other half simply does not happen.
      faceIdx is the caster's choice (the human picks in the UI
@@ -19346,7 +19910,12 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
      that is what the old combined-cost behaviour accidentally
      charged, and it stays out. */
   let castCard = card;
-  if ((card.isSplit || card.isMdfc || card.isAdventure) && card.faces && card.faces.length) {
+  if (fuseMode) {
+    /* the whole card stays the cast card — its faces' effects
+       are built below, and the combined cost is computed from
+       the faces explicitly (the whole card's own cost field is
+       never trusted for a split card). */
+  } else if ((card.isSplit || card.isMdfc || card.isAdventure) && card.faces && card.faces.length) {
     /* v74: a modal double-faced card casts exactly like a split
        card — ONE face at that face's own cost; the unchosen
        face does not exist for this casting. v75: an ADVENTURE
@@ -19379,6 +19948,44 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
      { kind: 'manual' } and resolves as a manual note. */
   let effect = modeEffect || playParseEffect(castCard);
   let modeText = null;
+  /* v84: a FUSED cast's "effect" is its two faces, judged one
+     by one. A modal face falls back to its first resolvable
+     mode (the headless rule — the human UI offers fuse only
+     as its own button, and a fused modal face is beyond
+     choosing twice over). */
+  let faceEffects = null;
+  if (fuseMode) {
+    faceEffects = card.faces.map(f => {
+      const fe = playParseEffect(f);
+      if (fe.kind === 'modal') {
+        const pick = fe.modes.find(m2 => m2.effect);
+        return pick ? pick.effect : { kind: 'manual', text: fe.modes[0] ? fe.modes[0].text : f.name };
+      }
+      return fe;
+    });
+    effect = { kind: 'fuse' };
+  }
+  /* v84: ENTWINE — the modal family's kicker. Offered only
+     under the claim rule: the entwine cost parses (it rides
+     playParseEffect's modal result), EVERY mode parses, and
+     at most one mode needs a target (that mode takes the
+     cast's target). Anything else refuses with the reason —
+     the single-mode cast remains available. */
+  let entwineInfo = null;
+  if (!fuseMode && castOpts && castOpts.entwine) {
+    if (effect.kind !== 'modal' || !effect.entwine) {
+      return { ok: false, reason: castCard.name + ' has no entwine cost the game can pay.' };
+    }
+    const targetedModes = effect.modes.filter(m2 => m2.effect && playEffectNeedsTarget(m2.effect));
+    if (effect.modes.some(m2 => !m2.effect) || targetedModes.length > 1) {
+      return { ok: false, reason: 'Entwine is not offered for ' + castCard.name + ' — ' +
+        (effect.modes.some(m2 => !m2.effect) ? 'one of its modes is beyond the game’s vocabulary' : 'two of its modes need targets') +
+        '; cast a single mode instead.' };
+    }
+    entwineInfo = effect.entwine;
+    effect = { kind: 'entwine', modes: effect.modes, entwine: entwineInfo };
+    modeText = 'all modes (entwine)';
+  }
   if (effect.kind === 'modal') {
     const pick = effect.modes.find(m2 => m2.effect);
     modeText = pick ? pick.text : effect.modes[0].text;
@@ -19388,6 +19995,37 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
     return { ok: false, reason: 'counter-window' };
   }
   const isPerm = castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker || castCard.isBattle; /* v78: battles are permanents */
+  /* v84: KICKER — the printed cost is parsed from the CAST
+     face (a split half can carry its own). The kick COUNT is
+     settled after the X value below (the AI decides there;
+     the human's count arrives in castOpts); here we only fix
+     the provisional count the target collection needs: the
+     human UI always supplies it, and for the AI an unfiltered
+     ETB target is harmless (it is simply unused if the AI ends
+     up not kicking). */
+  const kickInfo = fuseMode ? null : playParseKicker(castCard);
+  const kicksProv = kickInfo
+    ? ((castOpts && typeof castOpts.kicks === 'number') ? Math.max(0, Math.floor(castOpts.kicks)) : (who === 'ai' ? 1 : 0))
+    : 0;
+  /* v84: the kicked clauses of a spell, filtered by the target
+     rule: a kicked clause that needs a target is honoured
+     only when the spell's own effect already collected one
+     (the common shape — kicked burn reuses the burn target);
+     a clause needing a target of its own is NOT silently
+     aimed — it drops to the manual note at resolution. */
+  let kickedEffects = null, kickedReplace = false, kickedManual = false, hadKickedClauses = false;
+  if (!isPerm && !fuseMode && kickInfo) {
+    const kc = playParseKickedClauses(castCard);
+    if (kc) {
+      hadKickedClauses = true;
+      kickedReplace = kc.replace;
+      kickedManual = kc.manual;
+      const baseNeedsTarget = playSpellNeedsTarget(effect);
+      kickedEffects = kc.effects.filter(e => !playEffectNeedsTarget(e) || baseNeedsTarget);
+      if (kickedEffects.length < kc.effects.length) kickedManual = true;
+      if (!kickedEffects.length) kickedEffects = null;
+    }
+  }
   /* v74: an AURA with a parsed enchant spec is cast ONTO its
      host — the target is chosen at cast time, like any targeted
      spell, and validated now (type / control) and again at
@@ -19396,14 +20034,21 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
      aura whose enchant line the parser does not claim casts
      the old way — face value, unattached, manual note. */
   const auraSpec = castCard.isAura ? castCard.auraTarget : null;
-  const needsTarget = playSpellNeedsTarget(effect) ||
-    (isPerm && !!playEtbTargetEffect(castCard)) || !!auraSpec;
-  if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
+  const needsTarget = fuseMode
+    ? (playSpellNeedsTarget(faceEffects[0]) || playSpellNeedsTarget(faceEffects[1]))
+    : effect.kind === 'entwine'
+      ? (effect.modes || []).some(m2 => m2.effect && playEffectNeedsTarget(m2.effect))
+      : playSpellNeedsTarget(effect) ||
+        (isPerm && !!playEtbTargetForKicks(castCard, kicksProv)) || !!auraSpec;
+  if (fuseMode) {
+    if (playSpellNeedsTarget(faceEffects[0]) && !target) return { ok: false, reason: 'needs-target' };
+    if (playSpellNeedsTarget(faceEffects[1]) && !target2) return { ok: false, reason: 'needs-target' };
+  } else if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
   /* v77: a two-target fight / bite (or a linked multi carrying
      one) also needs its SECOND target before it can be cast —
      both are chosen as the spell is cast, as the rules have
      it. */
-  if (playTwoTargetEffect(effect) && !target2) return { ok: false, reason: 'needs-target' };
+  if (!fuseMode && playTwoTargetEffect(effect) && !target2) return { ok: false, reason: 'needs-target' };
   if (auraSpec && target) {
     const host = playAuraHost(G, auraSpec, who, target);
     if (!host) return { ok: false, reason: castCard.name + ' needs ' + auraSpec.text.toLowerCase() + ' as its target.' };
@@ -19418,23 +20063,58 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
      X is added to the GENERIC part BEFORE reducers apply — the
      real order of operations: choose X, work out the total
      cost, then apply reductions to that total. */
+  /* v84: a fused cast's base cost is the two faces' costs
+     combined, computed explicitly. */
+  const baseCost = fuseMode
+    ? { generic: (card.faces[0].cost.generic || 0) + (card.faces[1].cost.generic || 0),
+        pips: (card.faces[0].cost.pips || []).concat(card.faces[1].cost.pips || []), x: 0 }
+    : castCard.cost;
   let xv = 0;
-  const hasX = !!(castCard.cost && castCard.cost.x > 0);
+  const hasX = !!(baseCost && baseCost.x > 0);
   if (hasX) {
     xv = (typeof xValue === 'number') ? Math.max(0, Math.floor(xValue))
       : (who === 'ai' ? playAiChooseX(G, who, castCard) : 0);
   }
   const costWithX = hasX
-    ? { generic: (castCard.cost.generic || 0) + xv * castCard.cost.x, pips: (castCard.cost.pips || []).slice(), x: 0 }
-    : castCard.cost;
+    ? { generic: (baseCost.generic || 0) + xv * baseCost.x, pips: (baseCost.pips || []).slice(), x: 0 }
+    : baseCost;
+  /* v84: the kick count is settled HERE, once the X-inclusive
+     base is known: the human's count arrives in castOpts (the
+     stepper capped it at what the planner could pay for the
+     base cost — the final payment below still validates the
+     true total and refuses with a reason); the AI kicks the
+     maximum affordable ONLY when the kick verifiably does
+     something (playAiChooseKicks). A single kicker caps at 1;
+     multikicker takes any number the planner can pay. The
+     entwine cost is added the same way, once. Kicker and
+     entwine join the total BEFORE reducers apply — the real
+     order: choose the extras, work out the total, then reduce. */
+  let kicks = 0;
+  if (kickInfo) {
+    if (castOpts && typeof castOpts.kicks === 'number') kicks = Math.max(0, Math.floor(castOpts.kicks));
+    else if (who === 'ai') kicks = playAiChooseKicks(G, who, castCard, costWithX);
+    if (!kickInfo.multi) kicks = Math.min(kicks, 1);
+  }
+  let costWithExtras = costWithX;
+  if (kicks > 0 || entwineInfo) {
+    costWithExtras = { generic: (costWithX.generic || 0) + kicks * (kickInfo ? (kickInfo.cost.generic || 0) : 0) + (entwineInfo ? (entwineInfo.cost.generic || 0) : 0),
+      pips: (costWithX.pips || []).slice(), x: 0 };
+    if (kickInfo) for (let ki = 0; ki < kicks; ki++) (kickInfo.cost.pips || []).forEach(p => costWithExtras.pips.push(p));
+    if (entwineInfo) (entwineInfo.cost.pips || []).forEach(p => costWithExtras.pips.push(p));
+  }
   /* v72: a cost reducer on the caster's battlefield lowers the
      GENERIC part of the cost (never a coloured pip); the
      reduction and its sources are logged, never silent. */
-  const effCost = playReducedCost(G, who, castCard, costWithX);
+  const effCost = playReducedCost(G, who, castCard, costWithExtras);
   const pay = playPayCost(G, who, effCost, { payFor: { kind: 'spell', card: castCard } });
-  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (castCard.manaCost || 'its cost') + '.' };
+  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (castCard.manaCost || 'its cost') +
+    (kicks > 0 ? ' kicked ' + (kicks === 1 ? 'once' : kicks + ' times') + ' (' + kickInfo.costText + ' each)' : '') +
+    (entwineInfo ? ' with entwine (' + entwineInfo.costText + ')' : '') + '.' };
   P.hand.splice(handIdx, 1);
-  playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one face of ' + card.name + ' — the other face does not happen)' : '') + (hasX ? ' with X = ' + xv : '') + pay.desc + '.');
+  playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one face of ' + card.name + ' — the other face does not happen)' : '') + (hasX ? ' with X = ' + xv : '') +
+    (fuseMode ? ' — BOTH halves together (fuse)' : '') +
+    (kicks === 1 ? ' — kicked (' + kickInfo.costText + ')' : kicks > 1 ? ' — kicked ' + kicks + ' times (' + kickInfo.costText + ' each)' : '') +
+    (entwineInfo ? ' — entwined (' + entwineInfo.costText + '): all modes' : '') + pay.desc + '.');
   if (effCost.reducedBy) playLog(G, 'Its cost was reduced by {' + effCost.reducedBy + '} (' + effCost.reducedNames.join(', ') + ').');
   if (modeText) playLog(G, P.name + ' chose the mode: "' + modeText + '".');
   /* v66: the spell goes on the stack and resolves from there
@@ -19457,6 +20137,17 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
        an Omen half shuffles home instead. */
     adventure: !!(card.isAdventure && card.faces && castCard === card.faces[1] && !isPerm),
     omen: !!(card.isAdventure && card.isOmen),
+    /* v84: the kick state rides the stack item — the count for
+       multikicker counters, the flag for every if-kicked form,
+       and the parsed kicked clauses (already target-filtered
+       above) for spells. Fuse rides its two face effects. */
+    kicks: kicks,
+    kickedEffects: kickedEffects,
+    kickedReplace: kickedReplace,
+    kickedManual: kickedManual,
+    hadKickedClauses: hadKickedClauses,
+    fuse: fuseMode,
+    faceEffects: faceEffects,
     /* v79: a Room door being cast — casting a door unlocks it,
        so its unlock trigger fires as the Room enters (see
        playResolveStackItem). */
@@ -20697,6 +21388,38 @@ function playAiMain(G, who) {
     }
   }
   if (paused()) return;
+  /* v84: the AI cycles — a stated, deliberately simple
+     heuristic: cycle a card when its cycling cost is payable
+     AND (the AI is holding six or more cards — dig for
+     action; OR the card is a land and the AI already controls
+     five or more lands — the land is surplus; OR it is a
+     landcycling / typecycling card whose search can still
+     find a land while the AI controls fewer than three —
+     fix the mana first). At most two cycles per main phase,
+     and the discard/draw resolve through the stack like any
+     activation (watchers included). */
+  {
+    let cycleGuard = 0;
+    while (cycleGuard++ < 2 && !G.winner && !paused()) {
+      let actedCycle = false;
+      for (let ci = 0; ci < P.hand.length && !actedCycle; ci++) {
+        const cc2 = P.hand[ci];
+        const cy = playParseCycling(cc2);
+        if (!cy) continue;
+        if (!playPlanPayment(P, cy.cost, { G: G, who: who, payFor: { kind: 'ability', card: cc2 } })) continue;
+        const landsOut = P.battlefield.filter(pm => pm.card.isLand).length;
+        let wants = P.hand.length >= 6 || (cc2.isLand && landsOut >= 5);
+        if (!wants && cy.kind === 'search') {
+          wants = landsOut < 3 && P.library.some(c => c.isLand && playSearchFilterMatches(c, cy.filter));
+        }
+        if (!wants) continue;
+        const res = playCycleCard(G, who, ci);
+        if (res.ok) actedCycle = true;
+      }
+      if (!actedCycle) break;
+    }
+  }
+  if (paused()) return;
   let guard = 0;
   while (guard++ < 24 && !G.winner && !paused()) {
     const creatures = P.hand.map((c, i) => ({ c: c, i: i }))
@@ -20815,7 +21538,20 @@ function playAiMain(G, who) {
           !playHasKw(pm, 'indestructible') && playTargetLegal(G, who, sp.c, foeKey, pm).ok)
           .sort((a, b) => playEffPower(b) - playEffPower(a));
         const v = victims[0];
-        if (v && (eff.kind === 'destroy' || playEffToughness(v) <= eff.amount)) {
+        /* v84: a kicked damage spell is judged by its KICKED
+           amount when the AI would actually kick it (the cast
+           below pays the kick through playAiChooseKicks) —
+           Burst Lightning with five mana open reads as a
+           4-damage spell, not a 2-damage one. */
+        let judgeAmt = eff.amount;
+        if (eff.kind === 'damage') {
+          const kc84 = playParseKickedClauses(sp.c);
+          if (kc84 && !kc84.manual && playAiChooseKicks(G, who, sp.c, sp.c.cost) > 0) {
+            const kd84 = kc84.effects.find(e2 => e2.kind === 'damage');
+            if (kd84) judgeAmt = kd84.amount;
+          }
+        }
+        if (v && (eff.kind === 'destroy' || playEffToughness(v) <= judgeAmt)) {
           playCast(G, who, sp.i, { kind: 'perm', player: foeKey, permId: v.id });
           acted = true;
         }
@@ -21128,6 +21864,11 @@ const playUI = {
      mode flows, and the pick rides playUI.pendingCast /
      modeCast into playCast. */
   xCast: null,
+  /* v84: kickCast = the kicker chooser open for a cast
+     ({ idx, card, kick, kicks, max, faceIdx }) — the kick
+     count is chosen before X / modes / targets and rides
+     playUI.xCast / modeCast / pendingCast into playCast. */
+  kickCast: null,
   selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {},
   /* v66: what to do once a paused stack fully settles
      ('attackers' after begin-combat triggers, 'end-turn' after
@@ -21440,7 +22181,7 @@ async function playStartGame() {
       '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).' + modeNote;
     playUI.game.log.push(playUI.deckSizeNote);
     playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null; playUI.modeCast = null;
-    playUI.splitCast = null; playUI.pendingAbility = null;
+    playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null;
     playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
     $('#play-game').hidden = false;
@@ -21491,7 +22232,7 @@ function playLockScroll(on) {
 function playQuitGame() {
   playUI.game = null;
   playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null;
   playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
   const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
   const look = $('#play-look'); if (look) look.hidden = true;
@@ -22371,6 +23112,15 @@ function renderPlayActions() {
          whose effect the game cannot run is marked manual (it
          still casts, at face value, like any manual spell). */
       const sc = playUI.splitCast;
+      /* v84: the fuse option — both halves together for the
+         combined cost — is computed here and shown ONLY when
+         the card actually has fuse and the combined cost is
+         payable right now. */
+      const scFuse = (!sc.card.isMdfc && !sc.card.isAdventure && playParseFuse(sc.card)) ? (function () {
+        const f0 = sc.card.faces[0], f1 = sc.card.faces[1];
+        const comb = { generic: (f0.cost.generic || 0) + (f1.cost.generic || 0), pips: (f0.cost.pips || []).concat(f1.cost.pips || []), x: 0 };
+        return playTryPayCard(G, 'you', sc.card, comb, { kind: 'spell', card: sc.card }) ? { f0: f0, f1: f1 } : null;
+      })() : null;
       html = '<p><strong>' + esc(sc.card.name) + '</strong> ' +
         (sc.card.isAdventure
           ? (sc.card.isOmen
@@ -22399,6 +23149,24 @@ function renderPlayActions() {
             (fEff.kind === 'none' ? ' <span class="muted">(manual effect)</span>' : '') +
             '<br><span class="small">' + esc(firstLine) + '</span></button>';
         }).join('') +
+        (scFuse ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-fuse">Both halves — fuse (' + esc(scFuse.f0.manaCost || '') + ' + ' + esc(scFuse.f1.manaCost || '') + ')</button>' : '') +
+        '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
+    } else if (playUI.kickCast) {
+      /* v84: the kicker chooser — a stepper for multikicker
+         (capped at what the planner can actually pay), a plain
+         kicked / unkicked pair for a single kicker. The kick
+         count is chosen BEFORE modes and targets, like X. */
+      const kc = playUI.kickCast;
+      html = '<p>Casting <strong>' + esc(kc.card.name) + '</strong> — its ' + (kc.kick.multi ? 'multikicker' : 'kicker') + ' cost is ' + esc(kc.kick.costText) + '.' +
+        (kc.kick.multi ? ' Pay it as many times as you like — each time counts (for example, counters or damage "for each time it was kicked"). Biggest you can pay right now: <strong>' + kc.max + '</strong>.' : ' Kicking is optional: the kicked effect on the card only happens if you pay it.') + '</p><div class="row wrap gap">' +
+        (kc.kick.multi ?
+          '<button type="button" class="btn" data-pact="btn" data-act="kick-minus"' + (kc.kicks <= 0 ? ' disabled' : '') + '>−</button>' +
+          '<span><strong>Kicked ' + kc.kicks + '×</strong></span>' +
+          '<button type="button" class="btn" data-pact="btn" data-act="kick-plus"' + (kc.kicks >= kc.max ? ' disabled' : '') + '>+</button>' +
+          '<button type="button" class="btn btn-accent" data-pact="btn" data-act="kick-confirm">Cast — kicked ' + kc.kicks + '×</button>' :
+          '<button type="button" class="btn btn-accent" data-pact="btn" data-act="kick-confirm">Cast it unkicked</button>' +
+          '<button type="button" class="btn btn-accent" data-pact="btn" data-act="kick-one"' + (kc.max < 1 ? ' disabled' : '') + '>Cast it kicked (' + esc(kc.kick.costText) + ' extra)</button>' +
+          (kc.max < 1 ? '<span class="muted small">You can’t pay the kicker cost right now.</span>' : '')) +
         '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.modeCast) {
       /* v69: the cast-time mode chooser for a "choose one —"
@@ -22406,10 +23174,21 @@ function renderPlayActions() {
          ghosted and marked, and casting one logs the manual note
          — a mode is never picked for you in secret. */
       const mc = playUI.modeCast;
+      /* v84: entwine — when the entwine cost parses, EVERY mode
+         parses, and at most one mode needs a target, the
+         choose-both option is offered (greyed with its reason
+         when the combined cost is not payable right now). */
+      const mcEnt = mc.modal.entwine;
+      const mcEntClaim = mcEnt && mc.modal.modes.every(m2 => m2.effect) &&
+        mc.modal.modes.filter(m2 => m2.effect && playEffectNeedsTarget(m2.effect)).length <= 1;
+      const mcEntAfford = mcEntClaim ? !!playTryPayCard(G, 'you', mc.card,
+        { generic: (mc.card.cost.generic || 0) + (mcEnt.cost.generic || 0), pips: (mc.card.cost.pips || []).concat(mcEnt.cost.pips || []), x: 0 },
+        { kind: 'spell', card: mc.card }) : false;
       html = '<p>Casting <strong>' + esc(mc.card.name) + '</strong> — choose one:</p><div class="row wrap gap">' +
         mc.modal.modes.map((mm, mi) => mm.effect
           ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-mode" data-midx="' + mi + '">' + esc(mm.text) + '</button>'
           : '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="cast-mode" data-midx="' + mi + '">' + esc(mm.text) + ' <span class="muted">(manual)</span></button>').join('') +
+        (mcEntClaim ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-entwine"' + (mcEntAfford ? '' : ' disabled') + '>Entwine — ALL modes (' + esc(mcEnt.costText) + ' extra)</button>' + (mcEntAfford ? '' : '<span class="muted small">Not enough mana to entwine right now.</span>') : '') +
         '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.xCast) {
       /* v73: the X picker — X is chosen before modes and
@@ -22428,6 +23207,8 @@ function renderPlayActions() {
       const c = playUI.pendingCast.card;
       html = '<p>' + (playUI.pendingCast.etb ? '<strong>' + esc(c.name) + '</strong> enters and its trigger needs a target — tap it: ' :
         playUI.pendingCast.commander ? 'Casting your commander <strong>' + esc(c.name) + '</strong> — its enter trigger needs a target, tap it: ' :
+        /* v84: a fused cast names its two target stages. */
+        playUI.pendingCast.fuse ? (playUI.pendingCast.target1 ? '<strong>' + esc(playUI.pendingCast.target1Name) + '</strong> is the target for the left half of <strong>' + esc(c.name) + '</strong> — now tap the right half’s target: ' : 'Casting <strong>' + esc(c.name) + '</strong> fused — tap the left half’s target first: ') :
         /* v77: a two-target fight / bite names its stages. */
         playUI.pendingCast.target1 ? '<strong>' + esc(playUI.pendingCast.target1Name) + '</strong> will do it for <strong>' + esc(c.name) + '</strong> — now tap the creature it fights or bites: ' :
         'Casting <strong>' + esc(c.name) + '</strong> — tap its target: ') +
@@ -22465,6 +23246,17 @@ function renderPlayActions() {
                line — the v71 no-silent-dead-button rule. */
             const whyNot = (sel.isSplit || sel.isMdfc || sel.isAdventure) ? null : playUnpayableReason(G, 'you', sel, sel.cost, { kind: 'spell', card: sel });
             html += '<span class="muted small">' + esc(whyNot || 'Not enough mana yet.') + '</span>';
+          }
+          /* v84: cycling — an ability FROM HAND: pay the cost,
+             discard the card, draw a card (or search, for the
+             landcycling / typecycling forms). The button is
+             disabled with its reason when the cost can't be
+             paid (the v71 rule). */
+          const cyc84 = playParseCycling(sel);
+          if (cyc84) {
+            const cycOk = !!playPlanPayment(you, cyc84.cost, { G: G, who: 'you', payFor: { kind: 'ability', card: sel } });
+            html += '<button type="button" class="btn" data-pact="btn" data-act="cycle"' + (cycOk ? '' : ' disabled') + '>Cycle (' + esc(cyc84.costText) + ')</button>';
+            html += '<span class="muted small">' + (cyc84.kind === 'draw' ? 'Discard this card and draw a card. Cycling is an ability, not a spell.' : 'Discard this card and search your library for ' + esc(playSearchFilterNoun(cyc84.filter)) + ' to put into your hand.') + (cycOk ? '' : ' Not enough mana to pay the cycling cost right now.') + '</span>';
           }
           /* v82: a morph / disguise card can be cast FACE DOWN
              for {3} instead — the note names the flip cost it
@@ -22632,7 +23424,7 @@ function playFinishHumanTurn() {
   if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
   playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
@@ -22747,6 +23539,54 @@ function playZoom(card, pm) {
 
 /* Finish a pending targeted cast (a spell, a permanent's ETB
    trigger, or the commander) with the target that was just tapped. */
+/* v84: the cast flow AFTER the kicker chooser — mirrors the
+   'cast' / 'cast-face' continuations (X picker, aura host,
+   mode chooser, target collection) with the chosen kick count
+   riding every branch. kc.card is the whole card or the chosen
+   face; kc.idx is always the whole card's hand index. */
+function playContinueCastWithKicks(kc) {
+  const G = playUI.game;
+  const card = kc.card, idx = kc.idx, kicks = kc.kicks || 0;
+  playUI.kickCast = null;
+  if (card.cost && card.cost.x > 0) {
+    playUI.xCast = { idx: idx, card: card, x: 0, max: playMaxX(G, 'you', card), faceIdx: kc.faceIdx, kicks: kicks };
+    renderPlay();
+    return;
+  }
+  const eff = playParseEffect(card);
+  if (card.isAura && card.auraTarget) {
+    playUI.pendingCast = { idx: idx, card: card, effect: { kind: 'aura', auraSpec: card.auraTarget }, aura: true, kicks: kicks, faceIdx: kc.faceIdx };
+    renderPlay();
+    return;
+  }
+  if (eff.kind === 'modal') {
+    playUI.modeCast = { idx: idx, card: card, modal: eff, faceIdx: kc.faceIdx, kicks: kicks };
+    renderPlay();
+    return;
+  }
+  if (eff.kind === 'counter') {
+    showNotice('That counters a spell — cast it while a spell is on the stack (use the Resolve / Cast buttons there).', 4500);
+    renderPlay();
+    return;
+  }
+  if (playSpellNeedsTarget(eff)) {
+    playUI.pendingCast = { idx: idx, card: card, effect: eff, kicks: kicks, faceIdx: kc.faceIdx };
+    renderPlay();
+    return;
+  }
+  const etbT = playEtbTargetForKicks(card, kicks);
+  if (etbT) {
+    playUI.pendingCast = { idx: idx, card: card, effect: etbT, etb: true, kicks: kicks, faceIdx: kc.faceIdx };
+    renderPlay();
+    return;
+  }
+  const res = playCast(G, 'you', idx, null, null, kc.faceIdx, undefined, null, { kicks: kicks });
+  if (!res.ok) showNotice(res.reason, 4000);
+  playUI.selHand = -1;
+  if (G.pendingLook) playUI.lookBottom = new Set();
+  renderPlay();
+}
+
 function playResolvePendingCast(target) {
   const G = playUI.game;
   const pc = playUI.pendingCast;
@@ -22754,12 +23594,18 @@ function playResolvePendingCast(target) {
   playUI.pendingCast = null;
   let res;
   /* v77: a two-target fight / bite collected its first target
-     into pc.target1 — the tap arriving here is the second. */
-  const t1 = pc.target1 || target;
-  const t2 = pc.target1 ? target : null;
+     into pc.target1 — the tap arriving here is the second.
+     v84: a FUSED cast reads its explicit pair instead — the
+     left half's target was stored in pc.fuseT1 when its stage
+     was picked, and the tap arriving now (fuseStage 1) is the
+     right half's. Entwine and kicked casts pass their cast
+     options through as playCast's 9th argument. */
+  const t1 = pc.fuse ? (pc.fuseT1 || null) : (pc.target1 || target);
+  const t2 = pc.fuse ? (pc.fuseStage === 1 ? target : null) : (pc.target1 ? target : null);
+  const castOpts84 = pc.fuse ? { fuse: true } : (pc.entwine ? { entwine: true } : (typeof pc.kicks === 'number' ? { kicks: pc.kicks } : undefined));
   if (pc.commander) res = playCastCommander(G, 'you', target, pc.xValue);
   else if (pc.adventureCard) res = playCastFromExile(G, 'you', pc.adventureCard, target); /* v75: a creature cast from exile, off an adventure */
-  else res = playCast(G, 'you', pc.idx, t1, pc.modeEffect || null, pc.faceIdx, pc.xValue, t2); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too; v77: a second target rides along */
+  else res = playCast(G, 'you', pc.idx, t1, pc.modeEffect || null, pc.faceIdx, pc.xValue, t2, castOpts84); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too; v77: a second target rides along; v84: fuse / entwine / kicks ride along */
   if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4000);
   playUI.selHand = -1;
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -22975,6 +23821,29 @@ function playHandlePermTap(side, pid) {
       const legalA = playTargetLegal(G, 'you', playUI.pendingCast.card, side, pm);
       if (!legalA.ok) { showNotice(legalA.reason, 4000); return; }
       playResolvePendingCast({ kind: 'perm', player: side, permId: pid });
+      return;
+    }
+    /* v84: a FUSED cast collects one target per half, left
+       first — the tap is validated against the CURRENT half's
+       effect, stored, and the chooser advances to the right
+       half (or resolves when it needs no target). */
+    if (playUI.pendingCast.fuse) {
+      const fpc = playUI.pendingCast;
+      const cur = fpc.effect;
+      if (!pm) { showNotice('That half needs a target on the battlefield.'); return; }
+      if (cur.spec && !playSpecMatchesPm(cur.spec, pm)) { showNotice('That half needs ' + playSpecNoun(cur.spec) + '.', 3500); return; }
+      if (!cur.spec && !(pm.card.isCreature || (cur.kind === 'damage' && cur.target === 'any' && (pm.card.isPlaneswalker || pm.card.isBattle)))) { showNotice('That half needs a creature target.', 3500); return; }
+      const legalF = playTargetLegal(G, 'you', fpc.card, side, pm);
+      if (!legalF.ok) { showNotice(legalF.reason, 4000); return; }
+      const tapF = { kind: 'perm', player: side, permId: pid };
+      if ((fpc.fuseStage || 0) === 0) {
+        fpc.fuseT1 = tapF;
+        fpc.target1 = tapF;
+        fpc.target1Name = pm.card.name;
+        const e1 = playParseEffect(fpc.card.faces[1]);
+        if (playSpellNeedsTarget(e1)) { fpc.effect = e1; fpc.fuseStage = 1; renderPlay(); return; }
+      }
+      playResolvePendingCast(tapF);
       return;
     }
     /* v73: a player-targeted spell (rad) wants a name bar. */
@@ -23253,6 +24122,24 @@ function playHandlePlayerTap(side) {
     return;
   }
   if (!playUI.pendingCast) return;
+  /* v84: a fused cast's player-shaped half collects its stage
+     the same way the permanent taps do. */
+  if (playUI.pendingCast.fuse) {
+    const fpc = playUI.pendingCast;
+    const cur = fpc.effect;
+    const fPlayerOk = cur && cur.kind === 'damage' && (cur.target === 'any' || cur.target === 'player');
+    if (!fPlayerOk) { showNotice('That half can’t target a player — tap a permanent instead.', 3500); return; }
+    const tapP = { kind: 'player', player: side };
+    if ((fpc.fuseStage || 0) === 0) {
+      fpc.fuseT1 = tapP;
+      fpc.target1 = tapP;
+      fpc.target1Name = side === 'you' ? 'you' : 'the Practice AI';
+      const e1 = playParseEffect(fpc.card.faces[1]);
+      if (playSpellNeedsTarget(e1)) { fpc.effect = e1; fpc.fuseStage = 1; renderPlay(); return; }
+    }
+    playResolvePendingCast(tapP);
+    return;
+  }
   const eff = playUI.pendingCast.effect;
   /* v73: rad spells and X spells with a player/any-target
      clause take a player tap too. */
@@ -23373,25 +24260,105 @@ function playHandleButton(act, midx, pid, aidx) {
   if (act === 'counter-pass') { playApplyCounter(G, null); playAfterStack(); return; }
   if (act === 'stack-mode') { playApplyModeChoice(G, Number(midx)); playAfterStack(); return; }
   if (act === 'search-done') { playApplySearch(G); playAfterStack(); return; }
+  /* v84: the kicker chooser's buttons — the stepper for
+     multikicker, kick-one for a single kicker, and the shared
+     confirm, which hands the chosen count to the normal cast
+     flow (playContinueCastWithKicks). */
+  if (act === 'kick-minus' || act === 'kick-plus') {
+    const kc = playUI.kickCast;
+    if (kc) {
+      kc.kicks = Math.max(0, Math.min(kc.max, kc.kicks + (act === 'kick-plus' ? 1 : -1)));
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'kick-one') {
+    const kc = playUI.kickCast;
+    if (!kc) return;
+    kc.kicks = 1;
+    playContinueCastWithKicks(kc);
+    return;
+  }
+  if (act === 'kick-confirm') {
+    const kc = playUI.kickCast;
+    if (!kc) return;
+    playContinueCastWithKicks(kc);
+    return;
+  }
+  /* v84: entwine — cast the modal spell choosing ALL its
+     modes. The one targeted mode (the claim allows at most
+     one) collects its target first. */
+  if (act === 'cast-entwine') {
+    const mc = playUI.modeCast;
+    if (!mc) return;
+    playUI.modeCast = null;
+    const targeted = mc.modal.modes.find(m2 => m2.effect && playEffectNeedsTarget(m2.effect));
+    if (targeted) {
+      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: targeted.effect, entwine: true, faceIdx: mc.faceIdx, xValue: mc.xValue };
+      renderPlay();
+      return;
+    }
+    const res = playCast(G, 'you', mc.idx, null, null, mc.faceIdx, mc.xValue, null, { entwine: true });
+    if (!res.ok) showNotice(res.reason, 4000);
+    playUI.selHand = -1;
+    if (G.pendingLook) playUI.lookBottom = new Set();
+    renderPlay();
+    return;
+  }
+  /* v84: fuse — cast BOTH halves of a split card together.
+     Targets are collected per half (left first) through the
+     pendingCast stages; a half needing no target is skipped. */
+  if (act === 'cast-fuse') {
+    const sc = playUI.splitCast;
+    if (!sc) return;
+    playUI.splitCast = null;
+    const e0 = playParseEffect(sc.card.faces[0]);
+    const e1 = playParseEffect(sc.card.faces[1]);
+    const n0 = playSpellNeedsTarget(e0), n1 = playSpellNeedsTarget(e1);
+    if (n0 || n1) {
+      playUI.pendingCast = { idx: sc.idx, card: sc.card, effect: n0 ? e0 : e1, fuse: true, fuseStage: n0 ? 0 : 1, fuseT1: null };
+      renderPlay();
+      return;
+    }
+    const res = playCast(G, 'you', sc.idx, null, null, undefined, undefined, null, { fuse: true });
+    if (!res.ok) showNotice(res.reason, 4000);
+    playUI.selHand = -1;
+    if (G.pendingLook) playUI.lookBottom = new Set();
+    renderPlay();
+    return;
+  }
+  /* v84: cycling from hand — pay, discard, and the ability
+     goes on the stack (draw, or the search for the typed
+     forms). A refusal says why on screen. */
+  if (act === 'cycle') {
+    const res = playCycleCard(G, 'you', playUI.selHand);
+    if (!res.ok) { showNotice(res.reason, 4000); return; }
+    playUI.selHand = -1;
+    if (G.pendingLook) playUI.lookBottom = new Set();
+    renderPlay();
+    return;
+  }
   if (act === 'cast-mode') {
     const mc = playUI.modeCast;
     if (!mc) return;
     const mode = mc.modal.modes[Number(midx)];
     playUI.modeCast = null;
     if (!mode) { renderPlay(); return; }
+    /* v84: a kick count chosen earlier rides the mode cast. */
+    const mcOpts = typeof mc.kicks === 'number' ? { kicks: mc.kicks } : undefined;
     if (!mode.effect) {
       /* a manual mode: cast it as-is — resolution logs the note */
-      const res = playCast(G, 'you', mc.idx, null, { kind: 'manual', text: mode.text }, mc.faceIdx, mc.xValue);
+      const res = playCast(G, 'you', mc.idx, null, { kind: 'manual', text: mode.text }, mc.faceIdx, mc.xValue, null, mcOpts);
       if (!res.ok) showNotice(res.reason, 4000);
       playUI.selHand = -1;
       renderPlay();
       return;
     }
     if (playSpellNeedsTarget(mode.effect)) {
-      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text, faceIdx: mc.faceIdx, xValue: mc.xValue };
+      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text, faceIdx: mc.faceIdx, xValue: mc.xValue, kicks: mc.kicks };
       renderPlay();
     } else {
-      const res = playCast(G, 'you', mc.idx, null, mode.effect, mc.faceIdx, mc.xValue);
+      const res = playCast(G, 'you', mc.idx, null, mode.effect, mc.faceIdx, mc.xValue, null, mcOpts);
       if (!res.ok) showNotice(res.reason, 4000);
       playUI.selHand = -1;
       if (G.pendingLook) playUI.lookBottom = new Set();
@@ -23415,6 +24382,14 @@ function playHandleButton(act, midx, pid, aidx) {
       const res = playPlayLand(G, 'you', sc.idx, fi);
       if (!res.ok) showNotice(res.reason, 4000);
       playUI.selHand = -1;
+      renderPlay();
+      return;
+    }
+    /* v84: a kicked half picks its kick count first (before X,
+       modes and targets), like a whole card. */
+    const fKick = playParseKicker(face);
+    if (fKick) {
+      playUI.kickCast = { idx: sc.idx, card: face, kick: fKick, kicks: 0, max: playMaxKick(G, 'you', face, face.cost), faceIdx: fi };
       renderPlay();
       return;
     }
@@ -23505,6 +24480,15 @@ function playHandleButton(act, midx, pid, aidx) {
          land from there). v75: an Adventure card opens it too —
          creature face, or the Adventure/Omen spell face. */
       playUI.splitCast = { idx: idx, card: card };
+      renderPlay();
+      return;
+    }
+    /* v84: a spell with kicker / multikicker opens the kicker
+       chooser first — the kick count is chosen before X, modes
+       and targets, and rides every later step. */
+    const kick84 = playParseKicker(card);
+    if (kick84) {
+      playUI.kickCast = { idx: idx, card: card, kick: kick84, kicks: 0, max: playMaxKick(G, 'you', card, card.cost), faceIdx: undefined };
       renderPlay();
       return;
     }
@@ -23825,24 +24809,26 @@ function playHandleButton(act, midx, pid, aidx) {
       return;
     }
     const eff = playParseEffect(xc.card);
+    /* v84: a kick count chosen before the X picker rides on. */
+    const xcOpts = typeof xc.kicks === 'number' ? { kicks: xc.kicks } : undefined;
     if (eff.kind === 'modal') {
-      playUI.modeCast = { idx: xc.idx, card: xc.card, modal: eff, faceIdx: xc.faceIdx, xValue: xc.x };
+      playUI.modeCast = { idx: xc.idx, card: xc.card, modal: eff, faceIdx: xc.faceIdx, xValue: xc.x, kicks: xc.kicks };
       renderPlay();
       return;
     }
-    const etbT = playEtbTargetEffect(xc.card);
+    const etbT = playEtbTargetForKicks(xc.card, xc.kicks || 0);
     if (playSpellNeedsTarget(eff) || etbT) {
-      playUI.pendingCast = { idx: xc.idx, card: xc.card, effect: playSpellNeedsTarget(eff) ? eff : etbT, faceIdx: xc.faceIdx, xValue: xc.x };
+      playUI.pendingCast = { idx: xc.idx, card: xc.card, effect: playSpellNeedsTarget(eff) ? eff : etbT, faceIdx: xc.faceIdx, xValue: xc.x, kicks: xc.kicks };
       renderPlay();
       return;
     }
-    const res = playCast(G, 'you', xc.idx, null, null, xc.faceIdx, xc.x);
+    const res = playCast(G, 'you', xc.idx, null, null, xc.faceIdx, xc.x, null, xcOpts);
     if (!res.ok && res.reason !== 'needs-target') showNotice(res.reason, 4000);
     playUI.selHand = -1;
     renderPlay();
     return;
   }
-  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; playUI.xCast = null; renderPlay(); return; }
+  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; playUI.xCast = null; playUI.kickCast = null; renderPlay(); return; }
   if (act === 'cancel-ability') { playUI.pendingAbility = null; renderPlay(); return; }
   if (act === 'deselect') { playUI.selHand = -1; renderPlay(); return; }
   if (act === 'view-sel') { const c = playSelectedCard(); if (c) playZoom(c); return; }
