@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v73'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v74'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9814,6 +9814,119 @@ function playParseEquipGrants(card) {
   return out;
 }
 
+/* ================= v74 (Play abilities batch 9): PLANESWALKERS,
+   AURAS, MODAL DOUBLE-FACED CARDS =================
+   The three card-type structures the audit left for last.
+   Planeswalkers: loyalty counters, loyalty abilities through
+   the v70 activated-ability machinery (the cost is new, the
+   machinery isn't), combat that can be aimed at a walker, and
+   damage that burns loyalty instead of life. Auras: cast onto
+   a host through the cast target flow, grants through the v61/
+   v67 attachment plumbing + the v72 static layer's rules,
+   falling off when the host goes. MDFCs: the v70 split-face
+   model, one face per play. Transform DFCs stay front-face
+   only (see playNormalizeCard). */
+
+/* An aura's "Enchant …" line as a target spec:
+   { kind: 'creature'|'land'|'permanent'|'player'|'artifact'|
+     'enchantment'|'planeswalker', youControl, text }.
+   Anything fancier ("Enchant creature or land", "Enchant
+   nonland permanent", "Enchant creature with flying") returns
+   null — that aura casts the old way (face value, unattached,
+   manual note), never attached to a guessed host. */
+function playParseAuraTarget(card) {
+  if (!card || !card.isAura) return null;
+  const lines = String(card.oracleText || '').split('\n')
+    .map(s => s.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const line = lines.find(s => /^enchant\b/i.test(s));
+  if (!line) return null;
+  const m = line.match(/^enchant\s+(.+?)\.?$/i);
+  if (!m) return null;
+  let phrase = m[1].toLowerCase().trim();
+  const youControl = /\byou control$/.test(phrase);
+  if (youControl) phrase = phrase.replace(/\s+you control$/, '').trim();
+  const kinds = { creature: 'creature', land: 'land', permanent: 'permanent', player: 'player', artifact: 'artifact', enchantment: 'enchantment', planeswalker: 'planeswalker' };
+  if (!(phrase in kinds)) return null;
+  return { kind: kinds[phrase], youControl: youControl, text: line };
+}
+
+/* Does `target` (the shared target shape: {kind:'player',
+   player} or {kind:'perm', player, permId}) name a legal host
+   for this aura spec, cast by casterWho? Returns { pm, owner }
+   for a permanent host, { playerTarget } for a player host,
+   or null. Type / control checks only — targeting legality
+   (protection / hexproof / shroud) is playTargetLegal's job,
+   checked by the callers exactly as for any targeted spell. */
+function playAuraHost(G, spec, casterWho, target) {
+  if (!spec || !target || !G || !G.players) return null;
+  if (spec.kind === 'player') return target.kind === 'player' ? { playerTarget: target.player } : null;
+  if (target.kind !== 'perm') return null;
+  if (spec.youControl && target.player !== casterWho) return null;
+  const P = G.players[target.player];
+  const pm = P ? P.battlefield.find(x => x.id === target.permId) : null;
+  if (!pm) return null;
+  const c = pm.card;
+  const okType = spec.kind === 'permanent' ? true :
+    spec.kind === 'creature' ? !!c.isCreature :
+    spec.kind === 'land' ? !!c.isLand :
+    spec.kind === 'artifact' ? !!c.isArtifact :
+    spec.kind === 'enchantment' ? !!c.isEnchantment :
+    spec.kind === 'planeswalker' ? !!c.isPlaneswalker : false;
+  return okType ? { pm: pm, owner: target.player } : null;
+}
+
+/* What an aura gives the creature it enchants, in the exact
+   shapes the equipment grant parser claims for "Equipped
+   creature…": "Enchanted creature gets +N/+M [and has …]" and
+   "Enchanted creature has …". Returns { p, t, keywords,
+   protection } — zeroes and empty lists when nothing is in a
+   claimed shape (a conditional or scaling grant is never
+   guessed). Applied by playRefreshEquip while attached. */
+function playParseAuraGrants(card) {
+  const out = { p: 0, t: 0, keywords: [], protection: [] };
+  if (!card || !card.isAura) return out;
+  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
+  const sentences = text.replace(/\s+/g, ' ').match(/[^.]+\./g) || [];
+  const absorb = kw => {
+    if (!kw) return;
+    (kw.keywords || []).forEach(k => { if (out.keywords.indexOf(k) < 0) out.keywords.push(k); });
+    (kw.protection || []).forEach(q => { if (out.protection.indexOf(q) < 0) out.protection.push(q); });
+  };
+  sentences.forEach(rawS => {
+    const s = rawS.trim().replace(/\.$/, '');
+    /* "Enchant creature" has no full stop, so it glues onto
+       the grants sentence when the text is split on periods —
+       the grants shapes are matched mid-sentence too. */
+    let m = s.match(/enchanted creature gets ([+-]?\d+)\/([+-]?\d+)(?:\s+and has (.+))?$/i);
+    if (m) {
+      out.p += parseInt(m[1], 10);
+      out.t += parseInt(m[2], 10);
+      if (m[3] != null) absorb(playParseKwList(m[3]));
+      return;
+    }
+    m = s.match(/enchanted creature has (.+)$/i);
+    if (m) absorb(playParseKwList(m[1]));
+  });
+  return out;
+}
+
+/* Totem armor: if the enchanted creature would be destroyed,
+   destroy this aura instead and remove all damage from the
+   creature. Consulted by the two destruction paths (the death
+   sweep's damage deaths and the destroy effect). Returns true
+   when a totem aura saved the creature. 0-toughness death is
+   NOT destruction and never reaches here. */
+function playTotemSave(G, who, pm) {
+  const P = G.players[who];
+  if (!P) return false;
+  const aura = P.battlefield.find(x => x.attachedTo === pm.id && x.card.isAura && x.card.totemArmor);
+  if (!aura) return false;
+  playLog(G, 'Totem armor — ' + aura.card.name + ' is destroyed instead of ' + pm.card.name + ', and all damage is removed from ' + pm.card.name + '.');
+  pm.damage = 0; pm.dtDamage = 0;
+  playRemovePerm(G, who, aura, 'graveyard');
+  return true;
+}
+
 /* ================= v72 (Play abilities batch 7): STATIC /
    CONTINUOUS EFFECTS + ETB round 2 =================
    Audit pattern ② (the biggest remaining family — 151 of
@@ -10455,6 +10568,33 @@ function playNormalizeCard(raw) {
     norm.faces = raw.card_faces.map(f => playNormalizeCard(f));
     norm.oracleText = norm.faces.map(f2 => f2.name + ' (' + (f2.manaCost || 'no mana cost') + ') — ' + f2.oracleText).join('\n');
   }
+  /* v74: MODAL double-faced cards (layout 'modal_dfc' — a spell
+     on one face, a land on the other, in either order) get the
+     same face model as split cards: norm.faces carries each
+     face normalised on its own, and play / cast picks ONE face
+     at its own cost — the unchosen face simply does not exist
+     for that card (playCast / playPlayLand). The whole-card
+     fields stay the FRONT face's (the merge at the top of this
+     function), which is also what the classifier reads.
+     TRANSFORM cards (layout 'transform' — werewolves and kin)
+     are deliberately NOT given faces: only the front face ever
+     plays. Their triggers are mostly the day/night machinery
+     or "if no spells were cast last turn" conditions this
+     engine does not track, so transforming is deferred (named
+     in "How it plays"); the front face's own text is read
+     exactly, and the back face's text never leaks into it —
+     the merge above takes card_faces[0] only. */
+  norm.isMdfc = false;
+  norm.isTransform = !!(raw && raw.layout === 'transform');
+  norm.layout = (raw && raw.layout) || 'normal';
+  if (raw && raw.layout === 'modal_dfc' && Array.isArray(raw.card_faces) && raw.card_faces.length >= 2) {
+    norm.isMdfc = true;
+    norm.faces = raw.card_faces.map(f => playNormalizeCard(f));
+  }
+  /* v74: the printed starting loyalty of a planeswalker face
+     (Scryfall carries it as a string; '*'-style loyalties stay
+     null and the walker enters with no counter claim). */
+  norm.loyalty = (face.loyalty != null && !isNaN(parseInt(face.loyalty, 10))) ? parseInt(face.loyalty, 10) : null;
   /* v65: the two batch-1 ability parses ride on the normalized
      card so every payment / land-play path sees them. */
   norm.entersTapped = norm.isSplit ? null : playParseEntersTapped(norm);
@@ -10476,6 +10616,20 @@ function playNormalizeCard(raw) {
      grants, conditional self buffs and grants, cost reducers),
      parsed once here and applied by playRefreshStatics. */
   norm.statics = norm.isSplit ? [] : playParseStatics(norm);
+  /* v74: AURAS. The "Enchant …" line becomes a target spec
+     (playParseAuraTarget), and the "Enchanted creature gets /
+     has …" sentences become a grant bundle (playParseAuraGrants)
+     that playRefreshEquip applies to the host while the aura is
+     attached — the same plumbing Equipment uses. Totem armor is
+     a flag the destruction paths consult. A split whole card is
+     never an aura itself (a face could be, and faces carry
+     their own parses from their own normalise). */
+  norm.isAura = /\bAura\b/.test(typeLine);
+  norm.auraTarget = (norm.isSplit || !norm.isAura) ? null : playParseAuraTarget(norm);
+  const auraGr = (norm.isSplit || !norm.isAura) ? { p: 0, t: 0, keywords: [], protection: [] } : playParseAuraGrants(norm);
+  norm.auraBonus = { p: auraGr.p, t: auraGr.t };
+  norm.auraGrants = { keywords: auraGr.keywords, protection: auraGr.protection };
+  norm.totemArmor = !!norm.isAura && /\btotem armor\b/i.test(oracle);
   norm.doubleStrike = kwInfo.keywords.indexOf('double strike') >= 0;
   norm.firstStrike = kwInfo.keywords.indexOf('first strike') >= 0;
   return norm;
@@ -10877,6 +11031,13 @@ function playParseXSpell(card) {
    new removal family, damage sweeps, and library search. */
 function playParseEffect(card) {
   if (!card || card.isLand || card.isCreature || card.isSplit) return { kind: 'none' }; // v70: a split card is parsed per face
+  /* v74: a planeswalker's printed text is its LOYALTY lines
+     (a "+1: … deals 2 damage" line is NOT the walker dealing
+     damage as it is cast) and an aura's job is attaching —
+     both are read by their own parsers; neither is a spell
+     effect. (Before v74 a damage-dealing walker was misread
+     as a damage spell and demanded a target on cast.) */
+  if (card.isPlaneswalker || card.isAura) return { kind: 'none' };
   /* v73: parenthesised reminder text is never rules text —
      strip it before parsing (a proliferate rider followed by
      its own reminder, "Proliferate. (To proliferate, …)", was
@@ -12623,7 +12784,35 @@ function playResolveStackItem(G, item) {
        which is what later leaves to the graveyard / exile /
        hand (playRemovePerm honours pm.wholeCard). */
     if (item.wholeCard) enteredPm.wholeCard = item.wholeCard;
-    if (card.isPlaneswalker) playLog(G, 'Phase 1 note: planeswalkers just sit there for now — loyalty abilities are not in yet.');
+    /* v74: an AURA enters attached to the host chosen at cast
+       time. The host is re-validated NOW: if it left, stopped
+       matching the enchant spec, or gained protection from the
+       aura while the spell was on the stack, the aura has no
+       legal host and goes to the graveyard instead (the real
+       rule for an aura spell whose target became illegal). An
+       "Enchant player" aura attaches to the player. Its own
+       enters-the-battlefield trigger, if any, already went on
+       the stack inside playEnterPermanent. */
+    if (card.isAura) {
+      const spec = card.auraTarget;
+      if (!spec) {
+        playLog(G, card.name + '’s enchant line is not one the game attaches automatically — it entered unattached; attach it by hand from the card text.');
+      } else if (item.target && item.target.kind === 'player' && spec.kind === 'player') {
+        enteredPm.attachedToPlayer = item.target.player;
+        playLog(G, card.name + ' entered attached to ' + G.players[item.target.player].name + '.');
+      } else {
+        const host = playAuraHost(G, spec, who, item.target);
+        const legal = host && host.pm ? playTargetLegal(G, who, card, item.target.player, host.pm) : { ok: false };
+        if (host && host.pm && legal.ok) {
+          enteredPm.attachedTo = host.pm.id;
+          playRefreshEquip(G);
+          playLog(G, card.name + ' entered attached to ' + host.pm.card.name + '.');
+        } else {
+          playLog(G, card.name + '’s target was no longer legal when it resolved — the aura goes to the graveyard.');
+          playRemovePerm(G, who, enteredPm, 'graveyard');
+        }
+      }
+    }
     /* v69: a modal permanent spell applies its CHOSEN mode after
        entering (never an unchosen one). */
     if (item.modeText) playResolveSpellEffect(G, who, card, item);
@@ -13336,6 +13525,45 @@ function playParseActivatedEffects(rawClause, card) {
   return { effects: effects, partial: filler.length > 3 };
 }
 
+/* v74: one loyalty ability of a planeswalker — "[+N]: …",
+   "[−N]: …", "[0]: …". The cost is loyalty, not mana: +N ADDS
+   that many loyalty counters, −N removes them, 0 is free. The
+   effect goes through the same shared vocabulary as every
+   activated ability (playParseActivatedEffects — which is why
+   an optional "you may" effect, an emblem, or anything outside
+   the vocabulary simply isn't claimed and stays manual).
+   Loyalty abilities are inherently sorcery-speed and once per
+   turn, so the descriptor carries the v70 flags for both — the
+   options / activation machinery then enforces the timing and
+   the once-per-turn stamp for free. */
+function playParseLoyaltyAbility(card, costStr, effectText, cleanLine) {
+  const delta = parseInt(String(costStr).replace(/−/g, '-'), 10);
+  if (isNaN(delta)) return null;
+  /* v74: an emblem ultimate stays MANUAL. The effect reader
+     would otherwise dig inside the emblem's quoted text ("…
+     this emblem deals 3 damage…") and claim an immediate
+     damage effect the activation does not have — the emblem
+     itself is not modelled, so the whole ability is honest
+     manual, like every other unclaimed loyalty line. */
+  if (/\byou get an emblem\b/i.test(String(effectText || ''))) return null;
+  const parsed = playParseActivatedEffects(String(effectText || '').trim(), card);
+  if (!parsed) return null;
+  return {
+    loyaltyAbility: true, loyalty: delta,
+    manaCost: null, manaText: '', tapCost: false, sacrifice: null, discard: 0, payLife: 0, removeCounters: null,
+    effects: parsed.effects, partial: parsed.partial,
+    sorceryOnly: true, oncePerTurn: true, text: cleanLine,
+    label: (delta > 0 ? '+' + delta : delta < 0 ? '−' + (-delta) : '0') + ' loyalty: ' + parsed.effects.map(playDescribeEffect).join(', then ')
+  };
+}
+
+/* The loyalty abilities of a planeswalker card (a subset of
+   playParseActivatedAbilities' output, idx values preserved). */
+function playParseLoyaltyAbilities(card) {
+  if (!card || !card.isPlaneswalker) return [];
+  return playParseActivatedAbilities(card).filter(a => a.loyaltyAbility);
+}
+
 /* Read every activated ability on a permanent's card. Returns
    [{ idx, text, label, manaCost, manaText, tapCost, sacrifice,
    discard, payLife, removeCounters, effects, partial,
@@ -13352,6 +13580,16 @@ function playParseActivatedAbilities(card) {
     if (/^equip\b/i.test(clean)) return;       // equip is its own flow (v61)
     if (/^\{T\}:\s*add\b/i.test(clean)) return; // a mana ability — v65 pays with it; it is not "used" here
     if (/^add\b/i.test(clean)) return;
+    /* v74: a planeswalker's "[±N]: …" line is a loyalty ability
+       — its cost never reaches the mana-cost parser below. */
+    if (card.isPlaneswalker) {
+      const lm = clean.match(/^\[?([+−-]?\d+)\]?:\s*(.+)$/);
+      if (lm) {
+        const d = playParseLoyaltyAbility(card, lm[1], lm[2], clean);
+        if (d) out.push(d);
+        return;
+      }
+    }
     const cm = clean.match(/^(.+?):\s*(.+)$/);
     if (!cm) return;
     const cost = playParseActivatedCost(cm[1]);
@@ -13399,6 +13637,9 @@ function playActivatedOptions(G, who, pm, ctx) {
       if (ab.discard && P.hand.length < ab.discard) return false;
       if (ab.payLife && P.life < ab.payLife) return false;
       if (ab.removeCounters && (pm.counters || 0) < ab.removeCounters.n) return false;
+      /* v74: a −N loyalty ability needs N loyalty on the walker
+         to pay (a +N or 0 ability is always payable). */
+      if (ab.loyaltyAbility && ab.loyalty < 0 && (pm.loyalty || 0) < -ab.loyalty) return false;
       if (ab.manaCost) {
         /* plan with the source pre-tapped when the ability also
            has a {T} cost, so the source cannot pay for itself */
@@ -13454,6 +13695,11 @@ function playActivateAbility(G, who, permId, idx, opts) {
   if (ab.payLife && P.life < ab.payLife) return { ok: false, reason: 'Not enough life to pay ' + ab.payLife + ' life.' };
   if (ab.removeCounters && (pm.counters || 0) < ab.removeCounters.n)
     return { ok: false, reason: pm.card.name + ' does not have ' + ab.removeCounters.n + ' +1/+1 counter' + (ab.removeCounters.n > 1 ? 's' : '') + ' to remove.' };
+  /* v74: a −N loyalty cost needs the loyalty on the walker
+     before anything is paid (validated again here, like every
+     other cost part). */
+  if (ab.loyaltyAbility && ab.loyalty < 0 && (pm.loyalty || 0) < -ab.loyalty)
+    return { ok: false, reason: pm.card.name + ' has only ' + (pm.loyalty || 0) + ' loyalty — it cannot pay −' + (-ab.loyalty) + '.' };
   /* pay: the tap cost first (so the source cannot also be
      tapped for this ability's mana), then the mana through the
      planner; if the mana cannot be paid, the tap is rolled
@@ -13467,6 +13713,16 @@ function playActivateAbility(G, who, permId, idx, opts) {
     payDesc = pay.desc;
   }
   if (ab.payLife) playLoseLife(G, who, ab.payLife);
+  /* v74: the loyalty cost is paid on activation — +N adds
+     counters, −N removes them. A walker that pays itself to 0
+     loyalty is swept to the graveyard when the ability's
+     resolution finishes (playResolveTriggerEffects closes with
+     the sweep), exactly as a real −ultimate leaves the walker
+     spent; the ability itself still resolves. */
+  if (ab.loyaltyAbility && ab.loyalty) {
+    pm.loyalty = (pm.loyalty || 0) + ab.loyalty;
+    playLog(G, pm.card.name + (ab.loyalty > 0 ? ' gained ' + ab.loyalty : ' lost ' + (-ab.loyalty)) + ' loyalty (' + pm.loyalty + ' left).');
+  }
   if (ab.removeCounters) pm.counters -= ab.removeCounters.n;
   if (discardIdxs) {
     discardIdxs.sort((a, b) => b - a).forEach(i => {
@@ -13829,7 +14085,15 @@ function playNewPerm(G, card) {
        permanent currently receives from continuous effects
        (playRefreshStatics recomputes them from the live board;
        they are never stored anywhere else). */
-    staticP: 0, staticT: 0, staticKw: [], staticProt: []
+    staticP: 0, staticT: 0, staticKw: [], staticProt: [],
+    /* v74: a planeswalker's loyalty counters (playEnterPermanent
+       sets them from the printed loyalty; damage and −N costs
+       remove them, +N abilities add them; the death sweep sends
+       a walker at 0 to the graveyard). Null on anything that is
+       not a walker. attachedToPlayer is the aura host for an
+       "Enchant player" aura (its attachedTo stays null — there
+       is no host permanent). */
+    loyalty: null, attachedToPlayer: null
   };
 }
 
@@ -13852,6 +14116,21 @@ function playRefreshEquip(G) {
       const gk = [], gp = [];
       P.battlefield.forEach(eq => {
         if (eq.attachedTo === pm.id) {
+          if (eq.card.isAura) {
+            /* v74: an attached AURA's grants ride this same
+               recompute — its "Enchanted creature gets +N/+M"
+               bonus and "Enchanted creature has …" keywords
+               (parsed at normalise into auraBonus / auraGrants)
+               apply exactly while it stays attached. */
+            const ab = eq.card.auraBonus;
+            if (ab) { p += ab.p || 0; t += ab.t || 0; }
+            const agr = eq.card.auraGrants;
+            if (agr) {
+              (agr.keywords || []).forEach(k => { if (gk.indexOf(k) < 0) gk.push(k); });
+              (agr.protection || []).forEach(q => { if (gp.indexOf(q) < 0) gp.push(q); });
+            }
+            return;
+          }
           const b = playParseEquipBonus(eq.card);
           if (b) { p += b.p; t += b.t; }
           /* v67: keyword grants from attached Equipment ride the
@@ -13902,6 +14181,12 @@ function playRemovePerm(G, who, pm, dest) {
       playQueueEventItems(G, playCollectEventItems(G, { type: 'dies', who: who, pm: pm, card: pm.card, power: lastPower }, watchers));
     }
   }
+  /* v74: AURAS attached to the departing permanent fall off to
+     the graveyard (an aura with nothing to enchant cannot stay
+     on the battlefield) — Equipment, by contrast, just detaches
+     and stays. The fallen auras are collected BEFORE the detach
+     sweep below erases the attachment information. */
+  const fallenAuras = P.battlefield.filter(x => x.attachedTo === pm.id && x.card.isAura);
   P.battlefield.forEach(x => { if (x.attachedTo === pm.id) x.attachedTo = null; });
   pm.attachedTo = null;
   P.battlefield = P.battlefield.filter(x => x !== pm);
@@ -13925,6 +14210,16 @@ function playRemovePerm(G, who, pm, dest) {
   } else {
     P.graveyard.push(pm.wholeCard || pm.card); /* v70: whole split card, as above */
   }
+  /* v74: the fallen auras go to the graveyard now that their
+     host has fully left (each removal is its own departure —
+     leaves triggers on the aura itself still fire inside
+     playRemovePerm if it is a creature, which an aura normally
+     is not). */
+  fallenAuras.forEach(aura => {
+    if (P.battlefield.indexOf(aura) < 0) return;
+    playLog(G, aura.card.name + ' fell off ' + pm.card.name + ' — an aura with nothing to enchant goes to the graveyard.');
+    playRemovePerm(G, who, aura, 'graveyard');
+  });
   playRefreshEquip(G);
   /* v72: a permanent holding cards in exile under an "exile …
      until this leaves" link (the Banisher Priest class)
@@ -14122,25 +14417,41 @@ function playPayCost(G, who, cost) {
   return { taps: plan.taps.map(t => t.pm), desc: desc, damage: plan.damage };
 }
 
-function playPlayLand(G, who, handIdx) {
+function playPlayLand(G, who, handIdx, faceIdx) {
   const P = G.players[who];
   const card = P.hand[handIdx];
-  if (!card || !card.isLand) return { ok: false, reason: 'That is not a land.' };
+  if (!card) return { ok: false, reason: 'No card there.' };
+  /* v74: a modal double-faced card may be played as its LAND
+     face (faceIdx — the caller's choice; the human picks in the
+     face chooser). The permanent IS the land face; the physical
+     card rides along as pm.wholeCard, as with split cards. With
+     no face chosen, a front-face land plays as itself (the only
+     case the AI / headless path can reach). */
+  let landCard = card, whole = null;
+  if (card.isMdfc && card.faces && card.faces.length) {
+    if (typeof faceIdx === 'number' && card.faces[faceIdx]) { landCard = card.faces[faceIdx]; whole = card; }
+    else if (!card.isLand) {
+      const lf = card.faces.findIndex(f => f.isLand);
+      if (lf >= 0) { landCard = card.faces[lf]; whole = card; }
+    }
+  }
+  if (!landCard.isLand) return { ok: false, reason: 'That is not a land.' };
   if (P.landsPlayed >= 1) return { ok: false, reason: 'Already played a land this turn.' };
   /* v65: enters-tapped is evaluated BEFORE the land joins the
      battlefield, so "other lands" conditions count exactly. */
-  const et = playEvalEntersTapped(G, who, card);
+  const et = playEvalEntersTapped(G, who, landCard);
   P.hand.splice(handIdx, 1);
-  const pm = playNewPerm(G, card);
+  const pm = playNewPerm(G, landCard);
+  if (whole) pm.wholeCard = whole;
   if (et.tapped) pm.tapped = true;
   P.battlefield.push(pm);
   P.landsPlayed++;
-  playLog(G, P.name + ' played ' + card.name + (et.tapped ? ' (it entered tapped, as printed)' : '') + '.');
+  playLog(G, P.name + ' played ' + landCard.name + (whole ? ' (the land face of ' + card.name + ' — the other face does not happen)' : '') + (et.tapped ? ' (it entered tapped, as printed)' : '') + '.');
   if (et.note) playLog(G, et.note);
   /* v68: landfall — a land entering fires the enters watchers
      (landfall is the same event family with a land subject);
      they go on the stack and resolve before play continues. */
-  playFireEventItems(G, playCollectEventItems(G, { type: 'enters', who: who, pm: pm, card: card }, playEventWatchers(G)));
+  playFireEventItems(G, playCollectEventItems(G, { type: 'enters', who: who, pm: pm, card: landCard }, playEventWatchers(G)));
   playResolveStack(G);
   return { ok: true };
 }
@@ -14155,6 +14466,14 @@ function playEnterPermanent(G, who, card, target, xValue) {
   const P = G.players[who];
   const pm = playNewPerm(G, card);
   P.battlefield.push(pm);
+  /* v74: a planeswalker enters with loyalty counters equal to
+     its printed loyalty — that number IS its health: combat
+     and spell damage remove them, and at 0 the walker dies
+     (playSweepDeaths). */
+  if (card.isPlaneswalker) {
+    pm.loyalty = card.loyalty != null ? card.loyalty : 0;
+    playLog(G, card.name + ' entered with ' + pm.loyalty + ' loyalty counters.');
+  }
   /* v68: other permanents' enters watchers see this entry. The
      records queue only (matched against the battlefield as it now
      stands, the new permanent included — it still never matches
@@ -14269,7 +14588,7 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
   const P = G.players[who];
   const card = P.hand[handIdx];
   if (!card) return { ok: false, reason: 'No card there.' };
-  if (card.isLand) return { ok: false, reason: 'Lands are played, not cast.' };
+  if (card.isLand && !card.isMdfc) return { ok: false, reason: 'Lands are played, not cast.' };
   /* v70: a SPLIT card is cast as ONE of its halves, at that
      half's own cost — the other half simply does not happen.
      faceIdx is the caster's choice (the human picks in the UI
@@ -14280,7 +14599,10 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
      that is what the old combined-cost behaviour accidentally
      charged, and it stays out. */
   let castCard = card;
-  if (card.isSplit && card.faces && card.faces.length) {
+  if ((card.isSplit || card.isMdfc) && card.faces && card.faces.length) {
+    /* v74: a modal double-faced card casts exactly like a split
+       card — ONE face at that face's own cost; the unchosen
+       face does not exist for this casting. */
     let fi = (typeof faceIdx === 'number' && card.faces[faceIdx]) ? faceIdx : -1;
     if (fi < 0) {
       fi = card.faces.findIndex(f => !!playPlanPayment(P, f.cost));
@@ -14288,6 +14610,10 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
     }
     castCard = card.faces[fi];
   }
+  /* v74: the land refusal judges the CHOSEN face — a land-front
+     MDFC can still cast its spell back face, and a land face
+     itself is never cast (it is played, via playPlayLand). */
+  if (castCard.isLand) return { ok: false, reason: 'Lands are played, not cast.' };
   /* v69: a modal spell resolves the mode its caster CHOSE
      (modeEffect, from the UI chooser or the AI's first-resolvable
      rule). With no choice supplied — the headless/AI path — the
@@ -14306,9 +14632,25 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
     return { ok: false, reason: 'counter-window' };
   }
   const isPerm = castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker;
+  /* v74: an AURA with a parsed enchant spec is cast ONTO its
+     host — the target is chosen at cast time, like any targeted
+     spell, and validated now (type / control) and again at
+     resolution (the host may be gone by then, in which case
+     the aura goes to the graveyard, as the rules have it). An
+     aura whose enchant line the parser does not claim casts
+     the old way — face value, unattached, manual note. */
+  const auraSpec = castCard.isAura ? castCard.auraTarget : null;
   const needsTarget = playSpellNeedsTarget(effect) ||
-    (isPerm && !!playEtbTargetEffect(castCard));
+    (isPerm && !!playEtbTargetEffect(castCard)) || !!auraSpec;
   if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
+  if (auraSpec && target) {
+    const host = playAuraHost(G, auraSpec, who, target);
+    if (!host) return { ok: false, reason: castCard.name + ' needs ' + auraSpec.text.toLowerCase() + ' as its target.' };
+    if (host.pm) {
+      const legal = playTargetLegal(G, who, castCard, target.player, host.pm);
+      if (!legal.ok) return { ok: false, reason: legal.reason };
+    }
+  }
   /* v73: an {X} cost — the caster picks X. The human's pick
      arrives as xValue (the UI stepper); the AI picks the
      biggest X it can pay; a headless call with no pick uses 0.
@@ -14331,7 +14673,7 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
   const pay = playPayCost(G, who, effCost);
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (castCard.manaCost || 'its cost') + '.' };
   P.hand.splice(handIdx, 1);
-  playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one half of ' + card.name + ' — the other half does not happen)' : '') + (hasX ? ' with X = ' + xv : '') + pay.desc + '.');
+  playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one face of ' + card.name + ' — the other face does not happen)' : '') + (hasX ? ' with X = ' + xv : '') + pay.desc + '.');
   if (effCost.reducedBy) playLog(G, 'Its cost was reduced by {' + effCost.reducedBy + '} (' + effCost.reducedNames.join(', ') + ').');
   if (modeText) playLog(G, P.name + ' chose the mode: "' + modeText + '".');
   /* v66: the spell goes on the stack and resolves from there
@@ -14453,6 +14795,20 @@ function playApplyEffect(G, who, card, effect, target) {
     }
   }
   if (effect.kind === 'damage') {
+    /* v74: damage to a PLANESWALKER removes loyalty counters —
+       it never marks damage and never touches life. Lifelink on
+       the source still gains its controller life equal to the
+       damage dealt, as with any damage. The death sweep sends
+       a walker reduced to 0 loyalty to the graveyard. */
+    if (pm.card.isPlaneswalker) {
+      pm.loyalty = Math.max(0, (pm.loyalty || 0) - effect.amount);
+      playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + ' — it loses that much loyalty (' + pm.loyalty + ' left).');
+      if (playCardHasKw(card, 'lifelink')) {
+        playGainLife(G, who, effect.amount);
+        playLog(G, card.name + ' has lifelink — ' + P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
+      }
+      return;
+    }
     pm.damage = (pm.damage || 0) + effect.amount;
     const dt = playCardHasKw(card, 'deathtouch');
     if (dt) pm.dtDamage = (pm.dtDamage || 0) + effect.amount;
@@ -14467,6 +14823,8 @@ function playApplyEffect(G, who, card, effect, target) {
       playLog(G, pm.card.name + ' is indestructible — the destroy effect doesn’t kill it.');
       return;
     }
+    /* v74: totem armor — the aura is destroyed instead. */
+    if (pm.card.isCreature && playTotemSave(G, target.player, pm)) return;
     playRemovePerm(G, target.player, pm, 'graveyard');
     playLog(G, pm.card.name + ' was destroyed.');
   } else if (effect.kind === 'exile') {
@@ -14507,6 +14865,54 @@ function playSweepDeaths(G) {
   while (removedAny) {
     removedAny = false;
     playRefreshStatics(G);
+    /* v74: the non-creature state-based actions, re-checked on
+       every pass like the creature deaths below: a planeswalker
+       at 0 loyalty dies; the legend rule trims duplicate
+       legendary PLANESWALKERS (keep the one with more loyalty,
+       ties keep the one that entered first — the choice is the
+       game's, and it is stated in "How it plays"; other
+       legendary types are not trimmed); an aura whose host is
+       gone, no longer matches its enchant type, or has gained
+       protection from the aura falls off to the graveyard. */
+    ['you', 'ai'].forEach(who => {
+      const P = G.players[who];
+      P.battlefield.filter(pm => pm.card.isPlaneswalker && pm.loyalty != null && pm.loyalty <= 0)
+        .forEach(pm => {
+          if (P.battlefield.indexOf(pm) < 0) return;
+          playLog(G, pm.card.name + ' ran out of loyalty and died.');
+          playRemovePerm(G, who, pm, 'graveyard');
+          removedAny = true;
+        });
+      const byName = {};
+      P.battlefield.filter(pm => pm.card.isPlaneswalker && pm.card.isLegendary).forEach(pm => {
+        (byName[pm.card.name] = byName[pm.card.name] || []).push(pm);
+      });
+      Object.keys(byName).forEach(nm => {
+        const dups = byName[nm];
+        if (dups.length < 2) return;
+        const keep = dups.slice().sort((a, b) => ((b.loyalty || 0) - (a.loyalty || 0)) || (a.id - b.id))[0];
+        dups.forEach(pm => {
+          if (pm === keep || P.battlefield.indexOf(pm) < 0) return;
+          playLog(G, 'Legend rule: two legendary planeswalkers named ' + nm + ' — the game keeps the one with more loyalty (' + (keep.loyalty || 0) + ') and ' + pm.card.name + ' goes to the graveyard.');
+          playRemovePerm(G, who, pm, 'graveyard');
+          removedAny = true;
+        });
+      });
+      P.battlefield.filter(pm => pm.card.isAura && pm.attachedTo != null)
+        .forEach(pm => {
+          if (P.battlefield.indexOf(pm) < 0) return;
+          const host = P.battlefield.find(x => x.id === pm.attachedTo);
+          let why = null;
+          if (!host) why = 'its host is gone';
+          else if (pm.card.auraTarget && pm.card.auraTarget.kind === 'creature' && !host.card.isCreature) why = 'its host is no longer a creature';
+          else if (host && playHasProtFrom(host, pm.card)) why = 'its host has protection from it';
+          if (why) {
+            playLog(G, pm.card.name + ' fell off — ' + why + '.');
+            playRemovePerm(G, who, pm, 'graveyard');
+            removedAny = true;
+          }
+        });
+    });
     ['you', 'ai'].forEach(who => {
       const P = G.players[who];
       P.battlefield.filter(pm => pm.card.isCreature)
@@ -14527,6 +14933,11 @@ function playSweepDeaths(G) {
             }
             return;
           }
+          /* v74: totem armor — destruction by DAMAGE destroys an
+             attached totem aura instead and clears the damage
+             (a 0-toughness death is not destruction and never
+             reaches this check). */
+          if (tough > 0 && playTotemSave(G, who, pm)) { removedAny = true; return; }
           playLog(G, pm.card.name + ' died (' + dmg + ' damage marked' + (dt >= 1 && dmg < tough ? ' — deathtouch makes any amount lethal' : '') + ').');
           playRemovePerm(G, who, pm, 'graveyard');
           removedAny = true;
@@ -14667,7 +15078,7 @@ function playCanAttack(pm) {
   return true;
 }
 
-function playDeclareAttackers(G, who, permIds) {
+function playDeclareAttackers(G, who, permIds, targets) {
   const P = G.players[who];
   const chosen = [];
   for (let i = 0; i < permIds.length; i++) {
@@ -14681,8 +15092,29 @@ function playDeclareAttackers(G, who, permIds) {
      "as long as this creature is attacking" buffs switch on
      with the declaration — refresh before blockers are chosen. */
   playRefreshStatics(G);
-  G.pendingCombat = { attacker: who, defender: who === 'you' ? 'ai' : 'you', attackers: chosen.map(pm => pm.id) };
+  /* v74: per-attacker AIM. `targets` maps an attacker's perm id
+     to the defending player's PLANESWALKER perm id it attacks
+     instead of the player. An entry that does not name a walker
+     on the defending side is dropped — that attacker aims at
+     the player, as every attacker did before v74. Blockers
+     block the creature either way, exactly as the rules have
+     it; only where unblocked / trample damage LANDS changes. */
+  const aim = {};
+  if (targets) {
+    const D = G.players[who === 'you' ? 'ai' : 'you'];
+    Object.keys(targets).forEach(aid => {
+      const w = D.battlefield.find(pm => pm.id === Number(targets[aid]) && pm.card.isPlaneswalker);
+      if (w && chosen.some(pm => pm.id === Number(aid))) aim[Number(aid)] = w.id;
+    });
+  }
+  G.pendingCombat = { attacker: who, defender: who === 'you' ? 'ai' : 'you', attackers: chosen.map(pm => pm.id), targets: aim };
   playLog(G, P.name + ' ' + playVerb(who, 'attack', 'attacks') + ' with ' + (chosen.length ? chosen.map(pm => pm.card.name).join(', ') : 'nothing') + '.');
+  chosen.forEach(pm => {
+    if (aim[pm.id] != null) {
+      const w = G.players[G.pendingCombat.defender].battlefield.find(x => x.id === aim[pm.id]);
+      if (w) playLog(G, pm.card.name + ' is attacking ' + w.card.name + ' (the planeswalker — its damage will burn loyalty, not life).');
+    }
+  });
   /* v68: attack triggers fire as attackers are declared — each
      attacker is its own occurrence, plus one "you attack" event
      for the declaration itself — and resolve before blockers are
@@ -14745,6 +15177,14 @@ function playCombatDamageStep(G, pc, firstStep) {
     const alive = declared.filter(b => D.battlefield.indexOf(b) >= 0);
     const deals = playDealsStrikePm(a, firstStep);
     let toPlayer = 0, dealt = 0;
+    /* v74: this attacker's aim — a defending planeswalker it is
+       attacking (pc.targets), or the defending player. A walker
+       that has already left (killed in the first strike step)
+       takes the damage nowhere: a blocked attacker stays
+       blocked, an unblocked one was swinging at something that
+       no longer exists. */
+    const aimedAtWalker = !!(pc.targets && pc.targets[a.id] != null);
+    const aimWalker = aimedAtWalker ? (D.battlefield.find(pm => pm.id === pc.targets[a.id] && pm.card.isPlaneswalker) || null) : null;
     if (!declared.length) {
       if (deals) toPlayer = playEffPower(a);
     } else if (deals) {
@@ -14772,7 +15212,20 @@ function playCombatDamageStep(G, pc, firstStep) {
         playLog(G, a.card.name + ' tramples over for ' + remaining + ' more damage to ' + D.name + '.');
       }
     }
-    if (toPlayer > 0) {
+    if (toPlayer > 0 && aimedAtWalker) {
+      /* v74: the damage lands on the planeswalker — loyalty,
+         not life. It is NOT combat damage to a player: no
+         combat-damage-to-a-player triggers, no commander
+         damage. Lifelink (below) still counts it as damage the
+         creature dealt. */
+      if (aimWalker) {
+        aimWalker.loyalty = Math.max(0, (aimWalker.loyalty || 0) - toPlayer);
+        dealt += toPlayer;
+        playLog(G, a.card.name + ' hit ' + aimWalker.card.name + ' for ' + toPlayer + ' — the planeswalker loses that much loyalty (' + aimWalker.loyalty + ' left).');
+      } else {
+        playLog(G, a.card.name + ' was attacking a planeswalker that is no longer on the battlefield — its damage goes nowhere.');
+      }
+    } else if (toPlayer > 0) {
       D.life -= toPlayer; dealt += toPlayer;
       playLog(G, a.card.name + ' hit ' + D.name + ' for ' + toPlayer + ' (' + D.life + ' life left).');
       /* v68: combat damage to a player is an event — the
@@ -14894,10 +15347,15 @@ function playAiBlockAssignments(G) {
     if (cands.length < need) return;
     const survivesPick = cands.find(b => survives(b, a));
     const tradesPick = cands.find(b => kills(b, a));
+    /* v74: an attacker aimed at the AI's planeswalker that can
+       kill it is worth a chump block, same as a lethal hit to
+       the AI's own life. */
+    const wTarget = (pc.targets && pc.targets[a.id] != null) ? D.battlefield.find(pm => pm.id === pc.targets[a.id]) : null;
+    const walkerDies = !!wTarget && playEffPower(a) >= (wTarget.loyalty || 0);
     let picks = [];
     if (survivesPick && (behind || playEffPower(a) >= 3)) picks = [survivesPick];
     else if (tradesPick && (behind || playEffPower(a) >= 2)) picks = [tradesPick];
-    else if (D.life <= playEffPower(a)) picks = [cands[0]]; // chump-block to stay alive
+    else if (D.life <= playEffPower(a) || walkerDies) picks = [cands[0]]; // chump-block to stay alive / save the planeswalker
     if (!picks.length) return;
     if (need === 2) {
       const rest = cands.filter(b => b !== picks[0]);
@@ -14986,7 +15444,13 @@ function playAiMain(G, who) {
            v72: affordability counts the AI's own cost reducers too */
         (x.c.isSplit ? x.c.faces.some(f => !!playTryPayCard(G, who, f, f.cost)) : !!playTryPayCard(G, who, x.c, x.c.cost)))
       .sort((a, b) => b.c.cmc - a.c.cmc);
-    if (perms.length) { playCast(G, who, perms[0].i, playAiEtbTarget(G, who, perms[0].c)); continue; }
+    if (perms.length) {
+      /* v74: an aura is cast onto its host, not at an ETB
+         target — with no legal host the AI holds it (falling
+         through to the spell scan below rather than looping). */
+      const tgt = perms[0].c.isAura ? playAiAuraTarget(G, who, perms[0].c) : playAiEtbTarget(G, who, perms[0].c);
+      if (!perms[0].c.isAura || tgt) { playCast(G, who, perms[0].i, tgt); continue; }
+    }
     let acted = false;
     const spells = P.hand.map((c, i) => {
       /* v70: a split spell is planned by its first PAYABLE half —
@@ -15083,6 +15547,9 @@ function playAiMain(G, who) {
      kills something worthwhile, or a lethal ping (conservative
      by design; see playAiUseAbilities). */
   if (!G.winner && !paused()) playAiUseAbilities(G, who);
+  /* v74: and its planeswalkers' loyalty abilities, on the same
+     conservative terms (see playAiUseWalkers). */
+  if (!G.winner && !paused()) playAiUseWalkers(G, who);
 }
 
 /* The AI attacks with everything that is not clearly suicidal:
@@ -15107,6 +15574,86 @@ function playAiChooseAttackers(G) {
     const trades = legal.some(b => playEffPower(a) >= playEffToughness(b) || (playHasKw(a, 'deathtouch') && playEffPower(a) >= 1));
     return trades || D.life <= playEffPower(a);
   }).map(pm => pm.id);
+}
+
+/* v74: the AI's planeswalker aim — a deliberately simple,
+   stated heuristic: an attacker goes at the human's
+   planeswalker when it can KILL that walker this turn (its
+   power meets the loyalty), or when the walker is at 5 or more
+   loyalty (building toward an ultimate is threatening even if
+   this swing cannot finish it). Among qualifying walkers it
+   picks the one with the most loyalty. Everything else attacks
+   the player, as before. Returns the targets map
+   playDeclareAttackers takes. */
+function playAiAttackTargets(G, atkIds) {
+  const A = G.players.ai, D = G.players.you;
+  const targets = {};
+  const walkers = D.battlefield.filter(pm => pm.card.isPlaneswalker && pm.loyalty != null);
+  if (!walkers.length) return targets;
+  (atkIds || []).forEach(id => {
+    const a = A.battlefield.find(pm => pm.id === id);
+    if (!a) return;
+    const pw = playEffPower(a);
+    const byLoyalty = walkers.slice().sort((x, y) => (y.loyalty || 0) - (x.loyalty || 0));
+    const pick = byLoyalty.find(w => pw >= (w.loyalty || 0)) || byLoyalty.find(w => (w.loyalty || 0) >= 5);
+    if (pick) targets[id] = pick.id;
+  });
+  return targets;
+}
+
+/* v74: the AI's aura target. A beneficial aura (its parsed
+   grants total positive, or it grants keywords) goes on the
+   AI's biggest legal creature; a detrimental one (negative
+   P/T total) goes on the human's biggest legal creature.
+   "Enchant player" auras go on the human. Returns the shared
+   target shape, or null when there is no legal host — the AI
+   then simply does not cast the aura. */
+function playAiAuraTarget(G, who, card) {
+  const spec = card.auraTarget;
+  if (!spec) return null;
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  if (spec.kind === 'player') return { kind: 'player', player: foeKey };
+  const bonus = card.auraBonus || { p: 0, t: 0 };
+  const kwGift = (card.auraGrants && card.auraGrants.keywords.length) ? 1 : 0;
+  const detrimental = (bonus.p + bonus.t) < 0 && !kwGift;
+  const side = detrimental ? foeKey : who;
+  const cands = G.players[side].battlefield.filter(pm =>
+    !!playAuraHost(G, spec, who, { kind: 'perm', player: side, permId: pm.id }) &&
+    playTargetLegal(G, who, card, side, pm).ok)
+    .sort((a, b) => playEffPower(b) - playEffPower(a));
+  return cands.length ? { kind: 'perm', player: side, permId: cands[0].id } : null;
+}
+
+/* v74: the AI uses its planeswalkers' loyalty abilities in its
+   main phases, conservatively like its other ability use: a
+   −N damage ability that kills a worthwhile creature (power 2+
+   or a commander) or finishes the human; otherwise the first
+   +N / 0 ability whose effects need no target (draw, life,
+   tokens, self counters…) — building loyalty toward the
+   ultimate is just good play. Once per turn is enforced by the
+   ability system itself. */
+function playAiUseWalkers(G, who) {
+  const P = G.players[who];
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  const foe = G.players[foeKey];
+  P.battlefield.filter(pm => pm.card.isPlaneswalker).forEach(pm => {
+    if (G.winner) return;
+    const opts = playActivatedOptions(G, who, pm, 'main').filter(o => o.ab.loyaltyAbility);
+    if (!opts.length) return;
+    for (let oi = 0; oi < opts.length; oi++) {
+      const ab = opts[oi].ab;
+      const dmg = ab.effects.find(e => e.kind === 'damage' && (e.target === 'any' || e.target === 'creature'));
+      if (!dmg) continue;
+      const victims = foe.battlefield.filter(v => v.card.isCreature && playEffToughness(v) <= dmg.amount &&
+        !playHasKw(v, 'indestructible') && playTargetLegal(G, who, pm.card, foeKey, v).ok &&
+        (playEffPower(v) >= 2 || v.isCommander))
+        .sort((a, b) => playEffPower(b) - playEffPower(a));
+      if (victims.length) { playActivateAbility(G, who, pm.id, opts[oi].idx, { target: { kind: 'perm', player: foeKey, permId: victims[0].id } }); return; }
+      if (dmg.target === 'any' && foe.life <= dmg.amount) { playActivateAbility(G, who, pm.id, opts[oi].idx, { target: { kind: 'player', player: foeKey } }); return; }
+    }
+    const build = opts.find(o => o.ab.loyalty >= 0 && o.ab.effects.length && o.ab.effects.every(e => !playEffectNeedsTarget(e)));
+    if (build) playActivateAbility(G, who, pm.id, build.idx, {});
+  });
 }
 
 /* Runs the AI's turn up to its attack declaration, through the
@@ -15146,7 +15693,7 @@ function playAiRunTurn(G) {
     playAiPreCombatPumps(G);
     const atk = playAiChooseAttackers(G);
     if (atk.length) {
-      playDeclareAttackers(G, 'ai', atk);
+      playDeclareAttackers(G, 'ai', atk, playAiAttackTargets(G, atk)); /* v74: some attackers may aim at your planeswalker */
       G.step = 'blockers';
       return 'blockers';
     }
@@ -15232,6 +15779,10 @@ const playUI = {
      collected ({ permId, idx, label, stage, sacPermId,
      discardIdxs }). */
   splitCast: null, pendingAbility: null,
+  /* v74: attackTargets = { attackerPermId: walkerPermId } —
+     which of your chosen attackers are aimed at an enemy
+     planeswalker instead of the enemy player (attackers step). */
+  attackTargets: {},
   /* v73: xCast = the X picker open for a cast ({ idx, card, x,
      max, faceIdx, commander }) — X is chosen BEFORE the target /
      mode flows, and the pick rides playUI.pendingCast /
@@ -15608,13 +16159,18 @@ function playTileLabel(pm, P) {
   let s = c.name;
   if (pm.isCommander) s += ' ★';
   if (c.isCreature) s += ' · ' + playEffPower(pm) + '/' + playEffToughness(pm);
+  /* v74: a planeswalker's loyalty is its health — it rides the
+     tile label like a creature's power/toughness does. */
+  if (c.isPlaneswalker) s += ' · ' + (pm.loyalty != null ? pm.loyalty : (c.loyalty || 0)) + ' loyalty';
   if (pm.counters) s += ' · +' + pm.counters + ' counter' + (pm.counters > 1 ? 's' : '');
   if (pm.minusCounters) s += ' · -' + pm.minusCounters + ' counter' + (pm.minusCounters > 1 ? 's' : '');
   if (P && pm.attachedTo != null) {
     const host = P.battlefield.find(x => x.id === pm.attachedTo);
     if (host) s += ' · on ' + host.card.name;
   }
-  if (P && c.isCreature && P.battlefield.some(x => x.attachedTo === pm.id)) s += ' · equipped';
+  if (P && pm.attachedToPlayer) s += ' · on ' + (pm.attachedToPlayer === 'you' ? 'you' : 'the Practice AI');
+  if (P && c.isCreature && P.battlefield.some(x => x.attachedTo === pm.id && x.card.isEquipment)) s += ' · equipped';
+  if (P && c.isCreature && P.battlefield.some(x => x.attachedTo === pm.id && x.card.isAura)) s += ' · enchanted';
   if (pm.tapped) s += ' · tapped';
   if (pm.damage) s += ' · ' + pm.damage + ' dmg';
   if (pm.sick && c.isCreature) s += ' · sick';
@@ -15681,6 +16237,11 @@ function playFieldHtml(P, side) {
     if (G && G.step === 'blockers' && side === 'you' && playUI.blocks[pm.id]) cls = 'blocking';
     if (G && G.step === 'blockers' && side === 'ai' && Object.keys(playUI.blocks).some(bid => playUI.blocks[bid] === pm.id)) cls = 'blocked';
     if (G && (G.step === 'main1' || G.step === 'main2') && side === 'you' && playUI.selPerm === pm.id) cls = 'sel';
+    /* v74: while you are choosing attackers, an enemy
+       planeswalker your chosen attackers are aimed at is lit
+       like a selection — the aim is visible before you commit. */
+    if (G && G.step === 'attackers' && side === 'ai' && pm.card.isPlaneswalker && playUI.attackTargets &&
+      Object.keys(playUI.attackTargets).some(k => playUI.attackTargets[k] === pm.id)) cls = 'sel';
     return playPermTile(pm, side, cls, P);
   }).join('') + '</div>' : '';
   const landsRow = lands.length ? '<div class="play-row play-lands">' + lands.map(pm => playPermTile(pm, side, '', P)).join('') + '</div>' : '';
@@ -16004,8 +16565,18 @@ function renderPlayActions() {
       '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="keep">Keep hand</button>' +
       '<button type="button" class="btn" data-pact="btn" data-act="mulligan">Mulligan to 6 (free)</button></div>';
   } else if (G.step === 'attackers') {
-    html = '<p>Tap your creatures to choose attackers (they tap to attack; a creature that just came in can’t attack yet).</p>' +
-      '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="confirm-attack">Attack with ' + playUI.attackers.size + ' chosen</button>' +
+    html = '<p>Tap your creatures to choose attackers (they tap to attack; a creature that just came in can’t attack yet).</p>';
+    /* v74: planeswalker aim — say how, and show the current aim. */
+    if (G.players.ai.battlefield.some(pm => pm.card.isPlaneswalker)) {
+      html += '<p class="muted small">To attack their <strong>planeswalker</strong> instead of them: choose attackers first, then tap the planeswalker — every chosen attacker aims at it (tap it again to aim them back at the player).</p>';
+    }
+    const aimList = Object.keys(playUI.attackTargets || {}).map(aid => {
+      const a = you.battlefield.find(pm => pm.id === Number(aid));
+      const w = G.players.ai.battlefield.find(pm => pm.id === playUI.attackTargets[aid]);
+      return a && w ? a.card.name + ' → ' + w.card.name : '';
+    }).filter(Boolean);
+    if (aimList.length) html += '<p class="muted small">Aimed at a planeswalker: ' + esc(aimList.join(' · ')) + '</p>';
+    html += '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="confirm-attack">Attack with ' + playUI.attackers.size + ' chosen</button>' +
       '<button type="button" class="btn" data-pact="btn" data-act="no-attack">No attacks</button></div>';
     /* v70: instant-speed activated abilities can also be used
        while choosing attackers (sorcery-speed ones cannot). */
@@ -16018,7 +16589,16 @@ function renderPlayActions() {
       return b && a ? b.card.name + ' blocks ' + a.card.name : '';
     }).filter(Boolean);
     html = '<p>The Practice AI is attacking. Tap one of your untapped creatures, then tap the attacker it blocks.' +
-      (names.length ? '<br>' + esc(names.join(' · ')) : '') + '</p>' +
+      (names.length ? '<br>' + esc(names.join(' · ')) : '') + '</p>';
+    /* v74: name the attackers aimed at YOUR planeswalker —
+       blockers block the creature exactly the same either way. */
+    const wAims = (G.pendingCombat && G.pendingCombat.targets) ? Object.keys(G.pendingCombat.targets).map(aid => {
+      const a = G.players.ai.battlefield.find(pm => pm.id === Number(aid));
+      const w = you.battlefield.find(pm => pm.id === G.pendingCombat.targets[aid]);
+      return a && w ? a.card.name + ' → your ' + w.card.name : '';
+    }).filter(Boolean) : [];
+    if (wAims.length) html += '<p class="muted small">Aimed at your planeswalker: ' + esc(wAims.join(' · ')) + ' — if unblocked, their damage burns its loyalty, not your life.</p>';
+    html +=
       '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="done-block">Done — resolve combat</button>' +
       '<button type="button" class="btn" data-pact="btn" data-act="clear-block">Clear blocks</button></div>';
     /* v70: instant-speed activated abilities can also be used
@@ -16044,11 +16624,24 @@ function renderPlayActions() {
          whose effect the game cannot run is marked manual (it
          still casts, at face value, like any manual spell). */
       const sc = playUI.splitCast;
-      html = '<p><strong>' + esc(sc.card.name) + '</strong> is a split card — cast ONE half at its own cost:</p><div class="row wrap gap">' +
+      html = '<p><strong>' + esc(sc.card.name) + '</strong> ' +
+        (sc.card.isMdfc
+          ? 'is a modal double-faced card — play ONE face; the other face does not happen:'
+          : 'is a split card — cast ONE half at its own cost:') +
+        '</p><div class="row wrap gap">' +
         sc.card.faces.map((f, fi) => {
+          const firstLine = String(f.oracleText || '').split('\n')[0];
+          /* v74: a land face is played as a land, not cast —
+             its button says so, and it is disabled once the
+             turn's land has been played. */
+          if (f.isLand) {
+            const canLand = you.landsPlayed < 1;
+            return '<button type="button" class="btn ' + (canLand ? 'btn-accent' : 'btn-ghost') + '" data-pact="btn" data-act="cast-face" data-midx="' + fi + '"' + (canLand ? '' : ' disabled') + '>' +
+              esc(f.name) + ' — play as a land' +
+              '<br><span class="small">' + esc(firstLine || f.typeLine) + '</span></button>';
+          }
           const fEff = playParseEffect(f);
           const fAfford = !!playTryPayCard(G, 'you', f, f.cost); /* v72: reducers count */
-          const firstLine = String(f.oracleText || '').split('\n')[0];
           return '<button type="button" class="btn ' + (fAfford ? 'btn-accent' : 'btn-ghost') + '" data-pact="btn" data-act="cast-face" data-midx="' + fi + '"' + (fAfford ? '' : ' disabled') + '>' +
             esc(f.name) + (f.manaCost ? ' (' + esc(f.manaCost) + ')' : '') +
             (fEff.kind === 'none' ? ' <span class="muted">(manual effect)</span>' : '') +
@@ -16084,7 +16677,8 @@ function renderPlayActions() {
       html = '<p>' + (playUI.pendingCast.etb ? '<strong>' + esc(c.name) + '</strong> enters and its trigger needs a target — tap it: ' :
         playUI.pendingCast.commander ? 'Casting your commander <strong>' + esc(c.name) + '</strong> — its enter trigger needs a target, tap it: ' :
         'Casting <strong>' + esc(c.name) + '</strong> — tap its target: ') +
-        (playUI.pendingCast.effect.spec ? playSpecNoun(playUI.pendingCast.effect.spec) + ' on either battlefield.' :
+        (playUI.pendingCast.aura ? playUI.pendingCast.effect.auraSpec.text + ' — tap it (a name bar for a player).' :
+          playUI.pendingCast.effect.spec ? playSpecNoun(playUI.pendingCast.effect.spec) + ' on either battlefield.' :
           playUI.pendingCast.effect.kind === 'rad' ? 'a player (tap a name bar).' :
           playUI.pendingCast.effect.target === 'creature' ? 'a creature on either battlefield.' : 'a creature or a player’s life total (tap a name bar).') + '</p>' +
         '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
@@ -16099,8 +16693,10 @@ function renderPlayActions() {
         const eff = playParseEffect(sel);
         const etbT = playEtbTargetEffect(sel);
         /* v70: a split card is affordable if ANY half is — the
-           Cast button opens the half-chooser. */
-        const afford = sel.isSplit ? sel.faces.some(f => !!playTryPayCard(G, 'you', f, f.cost)) : !!playTryPayCard(G, 'you', sel, sel.cost); /* v72: reducers count */
+           Cast button opens the half-chooser. v74: same for a
+           modal double-faced card, whose land face counts as
+           affordable while the turn's land play is unused. */
+        const afford = (sel.isSplit || sel.isMdfc) ? sel.faces.some(f => f.isLand ? you.landsPlayed < 1 : !!playTryPayCard(G, 'you', f, f.cost)) : !!playTryPayCard(G, 'you', sel, sel.cost); /* v72: reducers count */
         html = '<p><strong>' + esc(sel.name) + '</strong> — ' + esc(sel.typeLine) + (sel.manaCost ? ' · ' + esc(sel.manaCost) : '') + '</p><div class="row wrap gap">';
         if (sel.isLand) {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="play-land"' + (you.landsPlayed >= 1 ? ' disabled' : '') + '>Play land</button>';
@@ -16109,6 +16705,8 @@ function renderPlayActions() {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford && eff.kind !== 'counter' ? '' : ' disabled') + '>Cast</button>';
           if (!afford) html += '<span class="muted small">Not enough mana yet.</span>';
           if (sel.isSplit) html += '<span class="muted small">A split card — you cast ONE half at that half’s own cost; the other half does not happen.</span>';
+          if (sel.isMdfc) html += '<span class="muted small">A modal double-faced card — you play ONE face at that face’s own cost (a land face is played as a land); the other face does not happen.</span>';
+          if (sel.isAura && sel.auraTarget) html += '<span class="muted small">An aura — you’ll tap the ' + esc(sel.auraTarget.text.replace(/^Enchant\s+/i, '')) + ' it enchants after tapping Cast.</span>';
           if (etbT) html += '<span class="muted small">Its enter effect needs a target — you’ll tap it after tapping Cast.</span>';
           if (eff.kind === 'modal') html += '<span class="muted small">Choose one — you’ll pick which mode happens when you cast it.</span>';
           if (eff.kind === 'counter') html += '<span class="muted small">A counterspell is cast in answer to a spell — when the Practice AI casts one you can stop, the game will offer this card.</span>';
@@ -16273,6 +16871,11 @@ function playZoom(card, pm) {
      differ. From hand / the command zone it shows the printed
      card, as before. */
   let ptLine = '';
+  if (card.isPlaneswalker) {
+    /* v74: a walker's zoom line is its loyalty — current on the
+       battlefield, printed from hand / the command zone. */
+    ptLine = 'Loyalty ' + (pm && pm.loyalty != null ? pm.loyalty : (card.loyalty != null ? card.loyalty : '—'));
+  }
   if (card.isCreature && pm) {
     const ep = playEffPower(pm), et = playEffToughness(pm);
     ptLine = 'Power ' + ep + ' · Toughness ' + et;
@@ -16342,9 +16945,11 @@ function playHandlePermTap(side, pid) {
       playAfterStack();
       return;
     }
-    if (pm && pm.card.isCreature && eff && (eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any')) {
+    if (pm && eff && (eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any') &&
+      (pm.card.isCreature || (eff.kind === 'damage' && eff.target === 'any' && pm.card.isPlaneswalker))) {
       /* v67: protection / hexproof / shroud can make a creature an
-         illegal target — say so instead of letting it fizzle. */
+         illegal target — say so instead of letting it fizzle.
+         v74: "any target" damage may also pick a planeswalker. */
       const legal = playTargetLegal(G, G.pendingStackTarget.who, G.pendingStackTarget.sourceCard, side, pm);
       if (!legal.ok) { showNotice(legal.reason, 4000); return; }
       playResolveStackTarget(G, { kind: 'perm', player: side, permId: pid });
@@ -16382,7 +16987,7 @@ function playHandlePermTap(side, pid) {
       if (pa.targetSpec) {
         if (!pm) { showNotice('That needs a target on the battlefield.'); return; }
         if (!playSpecMatchesPm(pa.targetSpec, pm)) { showNotice('That ability needs ' + playSpecNoun(pa.targetSpec) + '.', 3500); return; }
-      } else if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.'); return; }
+      } else if (!pm || (!pm.card.isCreature && !(pa.targetKind === 'any' && pm.card.isPlaneswalker))) { showNotice('That needs a creature target.'); return; }
       const srcPm = G.players.you.battlefield.find(x => x.id === pa.permId);
       const legal = srcPm ? playTargetLegal(G, 'you', srcPm.card, side, pm) : { ok: false, reason: 'That permanent is gone.' };
       if (!legal.ok) { showNotice(legal.reason, 4000); return; }
@@ -16394,6 +16999,21 @@ function playHandlePermTap(side, pid) {
   }
   if (playUI.pendingCast) {
     const eff = playUI.pendingCast.effect;
+    /* v74: an aura is cast onto its host — the tap must name a
+       permanent the enchant spec fits (checked exactly), and
+       the host must be a legal target for the aura. */
+    if (playUI.pendingCast.aura) {
+      const spec = eff.auraSpec;
+      if (spec.kind === 'player') { showNotice('That aura enchants a player — tap a name bar.', 3500); return; }
+      if (!pm) { showNotice('That needs a target on the battlefield.'); return; }
+      if (!playAuraHost(G, spec, 'you', { kind: 'perm', player: side, permId: pid })) {
+        showNotice('That aura needs ' + spec.text.toLowerCase() + '.', 3500); return;
+      }
+      const legalA = playTargetLegal(G, 'you', playUI.pendingCast.card, side, pm);
+      if (!legalA.ok) { showNotice(legalA.reason, 4000); return; }
+      playResolvePendingCast({ kind: 'perm', player: side, permId: pid });
+      return;
+    }
     /* v73: a player-targeted spell (rad) wants a name bar. */
     if (eff.kind === 'rad') { showNotice('That spell targets a player — tap a name bar.', 3500); return; }
     /* v73: an X spell's targeted clause may aim at a creature
@@ -16420,7 +17040,9 @@ function playHandlePermTap(side, pid) {
       playResolvePendingCast({ kind: 'perm', player: side, permId: pid });
       return;
     }
-    if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.'); return; }
+    /* v74: "any target" damage can also aim at a planeswalker
+       (its loyalty burns instead of a life total). */
+    if (!pm || (!pm.card.isCreature && !(eff.kind === 'damage' && eff.target === 'any' && pm.card.isPlaneswalker))) { showNotice('That needs a creature target.'); return; }
     if (eff.kind === 'pump' || eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any') {
       const legal = playTargetLegal(G, 'you', playUI.pendingCast.card, side, pm);
       if (!legal.ok) { showNotice(legal.reason, 4000); return; }
@@ -16439,6 +17061,18 @@ function playHandlePermTap(side, pid) {
     }
     return;
   }
+  /* v74: aiming chosen attackers at an enemy PLANESWALKER.
+     Tap the walker to send every chosen attacker at it; tap it
+     again (when they all already aim there) to send them back
+     at the player. Per-attacker aim is chosen by choosing
+     attackers in groups — pick some, aim them, pick more. */
+  if (G.step === 'attackers' && side === 'ai' && pm && pm.card.isPlaneswalker) {
+    if (!playUI.attackers.size) { showNotice('First tap your creatures to choose attackers, then tap the planeswalker they should attack.', 4000); return; }
+    const allOn = Array.from(playUI.attackers).every(id => playUI.attackTargets[id] === pid);
+    playUI.attackers.forEach(id => { if (allOn) delete playUI.attackTargets[id]; else playUI.attackTargets[id] = pid; });
+    renderPlay();
+    return;
+  }
   if (G.step === 'attackers' && side === 'you' && pm) {
     if (!playCanAttack(pm)) {
       showNotice(playHasKw(pm, 'defender') ? pm.card.name + ' has defender — it can’t attack.' :
@@ -16446,6 +17080,7 @@ function playHandlePermTap(side, pid) {
       return;
     }
     if (playUI.attackers.has(pid)) playUI.attackers.delete(pid); else playUI.attackers.add(pid);
+    if (!playUI.attackers.has(pid)) delete playUI.attackTargets[pid];
     renderPlay();
     return;
   }
@@ -16501,6 +17136,15 @@ function playHandlePlayerTap(side) {
       playAfterStack();
     } else {
       showNotice('That trigger can’t target a player.', 3500);
+    }
+    return;
+  }
+  /* v74: an "Enchant player" aura takes a name bar as its host. */
+  if (playUI.pendingCast && playUI.pendingCast.aura) {
+    if (playUI.pendingCast.effect.auraSpec.kind === 'player') {
+      playResolvePendingCast({ kind: 'player', player: side });
+    } else {
+      showNotice('That aura enchants a permanent — tap the permanent it should attach to.', 3500);
     }
     return;
   }
@@ -16582,6 +17226,7 @@ function playFinishYourCombat() {
   });
   playResolveCombat(G, blocks);
   playUI.attackers = new Set();
+  playUI.attackTargets = {}; /* v74 */
   if (G.winner) { renderPlay(); return; }
   /* an end-of-combat trigger of yours may be waiting on a target */
   if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
@@ -16637,6 +17282,15 @@ function playHandleButton(act, midx, pid, aidx) {
     const face = sc.card.faces[fi];
     playUI.splitCast = null;
     if (!face) { renderPlay(); return; }
+    /* v74: a modal double-faced card's LAND face is played as a
+       land for the turn, never cast. */
+    if (face.isLand) {
+      const res = playPlayLand(G, 'you', sc.idx, fi);
+      if (!res.ok) showNotice(res.reason, 4000);
+      playUI.selHand = -1;
+      renderPlay();
+      return;
+    }
     /* v73: an {X} half picks X first, like a whole card. */
     if (face.cost && face.cost.x > 0) {
       playUI.xCast = { idx: sc.idx, card: face, faceIdx: fi, x: 0, max: playMaxX(G, 'you', face) };
@@ -16712,10 +17366,12 @@ function playHandleButton(act, midx, pid, aidx) {
     const idx = playUI.selHand;
     const card = you.hand[idx];
     if (!card) return;
-    if (card.isSplit) {
+    if (card.isSplit || card.isMdfc) {
       /* v70: a split card opens the half-chooser — you cast ONE
          half at its own cost; the whole-card cost is never what
-         a half costs. */
+         a half costs. v74: a modal double-faced card opens the
+         same chooser for its faces (a land face is played as a
+         land from there). */
       playUI.splitCast = { idx: idx, card: card };
       renderPlay();
       return;
@@ -16730,6 +17386,15 @@ function playHandleButton(act, midx, pid, aidx) {
     }
     const eff = playParseEffect(card);
     const etbT = playEtbTargetEffect(card);
+    /* v74: an aura with a parsed enchant spec is cast onto its
+       host — collect the host tap before anything else (its own
+       ETB target, if it also has one, is collected by the
+       engine's normal ETB flow after it enters attached). */
+    if (card.isAura && card.auraTarget) {
+      playUI.pendingCast = { idx: idx, card: card, effect: { kind: 'aura', auraSpec: card.auraTarget }, aura: true };
+      renderPlay();
+      return;
+    }
     if (eff.kind === 'modal') {
       /* v69: the mode chooser comes first — the mode is picked
          before any target, and never for the player. */
@@ -16869,7 +17534,8 @@ function playHandleButton(act, midx, pid, aidx) {
   }
   if (act === 'no-attack') { G.step = 'main2'; playLog(G, 'Second main phase.'); renderPlay(); return; }
   if (act === 'confirm-attack') {
-    const res = playDeclareAttackers(G, 'you', Array.from(playUI.attackers));
+    const res = playDeclareAttackers(G, 'you', Array.from(playUI.attackers), playUI.attackTargets); /* v74: per-attacker planeswalker aim */
+    playUI.attackTargets = {};
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
