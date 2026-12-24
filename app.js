@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v82'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v83'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9608,9 +9608,14 @@ function playParseManaAbility(card) {
   const options = [];
   String(card.oracleText || '').split('\n').forEach(rawLine => {
     const line = rawLine.replace(/\s+/g, ' ').trim();
-    const m = line.match(/^\{T\}:\s*Add (.+)$/i);
+    /* v83: "{T}, Pay {E}: Add …" — the energy route (Servant of
+       the Conduit). The energy cost rides on the line's options
+       as energyCost; the planner may pick the route only when
+       the pool can actually pay it, and playPayCost spends it. */
+    const m = line.match(/^\{T\}(?:,\s*Pay ((?:\{E\}\s*)+))?:\s*Add (.+)$/i);
     if (!m) return;
-    let body = m[1].trim();
+    const energyCost = m[1] ? (m[1].match(/\{E\}/gi) || []).length : 0;
+    let body = m[2].trim();
     let damage = 0;
     const dm = body.match(/deals (\d+) damage to you/i);
     if (dm) damage = parseInt(dm[1], 10);
@@ -9642,7 +9647,7 @@ function playParseManaAbility(card) {
       }
       ok = false;
     });
-    if (ok) lineOptions.forEach(o => { if (restrict) o.restrict = restrict; options.push(o); });
+    if (ok) lineOptions.forEach(o => { if (restrict) o.restrict = restrict; if (energyCost) o.energyCost = energyCost; options.push(o); });
   });
   return options.length ? options : null;
 }
@@ -9758,11 +9763,17 @@ function playParseLandMana(card) {
   String(card.oracleText || '').split('\n').forEach(rawLine => {
     const line = rawLine.replace(/\s+/g, ' ').trim().replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
     if (!line) return;
-    const m = line.match(/^(?:\{T\}|tap):\s*add (.+)$/i);
+    /* v83: "{T}, Pay {E}: Add …" (Aether Hub) — the energy cost
+       rides on the line's options as energyCost and on the
+       lineInfo, so the planner, the payer and the classifier
+       all see the same claim. */
+    const m = line.match(/^(?:\{T\}|tap)(?:,\s*pay ((?:\{E\}\s*)+))?:\s*add (.+)$/i);
     if (!m) return;
+    const energyCost = m[1] ? (m[1].match(/\{E\}/gi) || []).length : 0;
     const info = { status: 'unparsed', text: line.slice(0, 120) };
+    if (energyCost) info.energyCost = energyCost;
     lineInfo.push(info);
-    let rest = m[1].trim();
+    let rest = m[2].trim();
     /* split into sentences on '. ' (symbol braces contain no
        periods; reminder text was stripped above) */
     const sents = rest.split(/\.\s+/).map(x => x.trim().replace(/\.$/, '')).filter(Boolean);
@@ -9846,6 +9857,7 @@ function playParseLandMana(card) {
       if (cond) o.cond = cond;
       if (condNote) o.note = (o.note ? o.note + ' ' : '') + condNote;
       if (chosenTypeFlag) o.chosenType = true;
+      if (energyCost) o.energyCost = energyCost;
       if (cantBeCountered) o.note = (o.note ? o.note + ' ' : '') + 'A spell cast with this mana can’t be countered — noted only: the Practice AI never counters your spells.';
       options.push(o);
     });
@@ -9886,7 +9898,12 @@ const PLAY_KEYWORD_INFO = {
   'menace': 'Menace', 'defender': 'Defender', 'indestructible': 'Indestructible',
   'first strike': 'First strike', 'double strike': 'Double strike',
   'fear': 'Fear', 'intimidate': 'Intimidate', 'skulk': 'Skulk', 'shadow': 'Shadow',
-  'horsemanship': 'Horsemanship', 'hexproof': 'Hexproof', 'shroud': 'Shroud'
+  'horsemanship': 'Horsemanship', 'hexproof': 'Hexproof', 'shroud': 'Shroud',
+  /* v83: infect and wither change what the creature's damage
+     DOES (poison to players, -1/-1 counters to creatures — see
+     playDealDamageFrom / playCombatDamageStep); toxic rides
+     alongside as a number (playParseKeywordInfo's toxicN). */
+  'infect': 'Infect', 'wither': 'Wither', 'toxic': 'Toxic'
 };
 
 /* Keyword names recognised when deciding whether a line is a
@@ -9949,7 +9966,7 @@ function playKeywordTerm(rawTerm) {
    may include 'protection' and 'unblockable'], protection:
    [quality strings, lowercased] }. */
 function playParseKeywordInfo(card) {
-  const out = { keywords: [], protection: [] };
+  const out = { keywords: [], protection: [], toxicN: 0 };
   if (!card) return out;
   const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
   const push = k => { if (out.keywords.indexOf(k) < 0) out.keywords.push(k); };
@@ -9957,7 +9974,12 @@ function playParseKeywordInfo(card) {
   const claim = t => {
     if (!t) return;
     if (t.protection) { push('protection'); t.protection.forEach(pushProt); }
-    else if (PLAY_KEYWORD_INFO[t.name]) push(t.name);
+    else if (PLAY_KEYWORD_INFO[t.name]) {
+      push(t.name);
+      /* v83: "Toxic N" — the N is the whole point (that many
+         poison counters on top of combat damage to a player). */
+      if (t.name === 'toxic' && t.param) { const n = parseInt(t.param, 10); if (n > 0) out.toxicN = n; }
+    }
   };
   /* keyword lines */
   text.split('\n').forEach(line => {
@@ -9998,6 +10020,52 @@ function playParseKeywordInfo(card) {
     terms.forEach(claim);
   });
   return out;
+}
+
+/* v83: which half of the day/night cycle a face belongs to —
+   'day' for a daybound face, 'night' for a nightbound one, null
+   for everything else. Read from the card's own keyword line
+   (the word must sit on a line made only of keyword words, the
+   same discipline as playParseKeywordInfo's line reader). */
+const PLAY_DAYNIGHT_WORDS = (() => {
+  const set = new Set(['daybound', 'nightbound', 'first', 'second']);
+  PLAY_KEYWORD_LINE_NAMES.forEach(n => n.split(/\s+/).forEach(w => set.add(w)));
+  return set;
+})();
+function playParseDayNight(card) {
+  if (!card) return null;
+  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
+  let found = null;
+  text.split('\n').forEach(line => {
+    if (found) return;
+    const clean = line.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+    if (!clean || clean.indexOf(':') >= 0) return;
+    const words = clean.toLowerCase().split(/[,;\s]+/).filter(Boolean);
+    if (!words.length || !words.every(w => PLAY_DAYNIGHT_WORDS.has(w))) return;
+    if (words.indexOf('daybound') >= 0) found = 'day';
+    else if (words.indexOf('nightbound') >= 0) found = 'night';
+  });
+  return found;
+}
+
+/* v83: does THIS face have a printed path to its other face
+   that the engine actually runs? The day/night cycle claims
+   every daybound/nightbound face outright; otherwise one of
+   the face's own parsed abilities must include a transform
+   effect (a step trigger with an honest condition, an event
+   trigger, an activated ability, an ETB). Anything else — a
+   transform buried in an unparsed shape — is NOT claimed, and
+   the card keeps playing as its front face only. */
+function playTransformClaimed(card) {
+  if (!card) return false;
+  if (playParseDayNight(card)) return true;
+  const hasTransform = list => (list || []).some(d => d && !d.optional
+    && (d.effects || (d.effect ? [d.effect] : [])).some(e => e && e.kind === 'transform'));
+  if (hasTransform(playParseStepTrigger(card))) return true;
+  if (hasTransform(playParseEventTriggers(card))) return true;
+  if (hasTransform(playParseActivatedAbilities(card))) return true;
+  if ((playParseEtb(card) || []).some(e => e && e.kind === 'transform')) return true;
+  return false;
 }
 
 /* "Equipped creature has …" grants on an Equipment card, in the
@@ -10533,6 +10601,7 @@ function playCastFromExile(G, who, card, target) {
     kind: 'spell', who: who, card: creature, wholeCard: card, effect: playParseEffect(creature),
     target: target || null, isPerm: true, commander: false, label: creature.name, fromAdventure: true
   };
+  playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
   G.stack.push(item);
   playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: creature }, playEventWatchers(G)));
   playResolveStack(G);
@@ -11348,7 +11417,19 @@ function playUnpayableReason(G, who, card, cost, payFor) {
   if (!P || !cost) return null;
   const eff = playReducedCost(G, who, card, cost);
   if (playPlanPayment(P, eff, { G: G, who: who, payFor: payFor })) return null;
-  if (!playPlanPayment(P, eff, { G: G, who: who, payFor: payFor, ignoreRestrict: true })) return null;
+  /* v83: an ENERGY shortfall is named like a restriction block:
+     if lifting only the energy gate makes the cost payable,
+     the blocker is the energy the payment routes would need. */
+  if (!playPlanPayment(P, eff, { G: G, who: who, payFor: payFor, ignoreRestrict: true })) {
+    const ePlan = playPlanPayment(P, eff, { G: G, who: who, payFor: payFor, ignoreRestrict: true, ignoreEnergy: true });
+    if (ePlan && (ePlan.energy || 0) > 0) {
+      const eNames = [];
+      ePlan.taps.forEach(t => { if ((t.option.energyCost || 0) > 0 && eNames.indexOf(t.pm.card.name) < 0) eNames.push(t.pm.card.name); });
+      return 'Your mana can’t pay for this without energy you don’t have — ' + eNames.join(', ') +
+        ' would need ' + ePlan.energy + ' energy and you have ' + playGetPlayerCounter(P, 'energy') + '.';
+    }
+    return null;
+  }
   const names = [];
   playManaSources(P, { G: G, who: who }).forEach(s => {
     s.options.forEach(o => {
@@ -11595,10 +11676,13 @@ function playNormalizeCard(raw) {
      deathtouch, menace, defender, indestructible, hexproof,
      shroud, protection…) rides along on the same parse. */
   const kwInfo = norm.isSplit
-    ? { keywords: norm.faces[0].keywords.slice(), protection: norm.faces[0].protection.slice() }
+    ? { keywords: norm.faces[0].keywords.slice(), protection: norm.faces[0].protection.slice(), toxicN: norm.faces[0].toxicN || 0 }
     : playParseKeywordInfo(norm);
   norm.keywords = kwInfo.keywords;
   norm.protection = kwInfo.protection;
+  /* v83: the Toxic number (0 = not toxic), read by the combat
+     damage step. */
+  norm.toxicN = kwInfo.toxicN || 0;
   norm.equipGrants = norm.isSplit ? { keywords: [], protection: [] } : playParseEquipGrants(norm);
   /* v72: static / continuous abilities (anthems, group keyword
      grants, conditional self buffs and grants, cost reducers),
@@ -11710,6 +11794,31 @@ function playNormalizeCard(raw) {
       }
     }
   }
+  /* v83: GENERAL TRANSFORM — a transform DFC's back face rides
+     on the front's norm as transformBack (a full norm of the
+     back face, exactly like disturb's back). norm.faces stays
+     null for non-battles (the v78 guard: the face model's
+     consumers are keyed to split / MDFC / adventure / battle
+     shapes, and a Siege's transform keeps riding faces, never
+     this field). transformClaimed records whether THIS face
+     has a printed path to its other face that the engine
+     actually runs — the day/night cycle (daybound/nightbound)
+     or a parsed trigger / activated ability / ETB whose effects
+     include a transform (playTransformClaimed). Unclaimed pairs
+     (a one-off shape beyond the vocabulary) keep playing as
+     their front face, and the classifier keeps charging the
+     back face as unmodelled — the claim and the code agree. */
+  norm.transformBack = null;
+  norm.dayNightFace = playParseDayNight(norm);
+  if (raw && raw.layout === 'transform' && !norm.isBattle && !norm.isSplit
+      && Array.isArray(raw.card_faces) && raw.card_faces.length >= 2 && raw.card_faces[1]) {
+    norm.transformBack = playNormalizeCard(Object.assign({}, raw.card_faces[1], { layout: 'normal', card_faces: undefined }));
+  }
+  /* the claim is a property of the face's OWN text, so it is
+     computed for every norm — a standalone back face (which the
+     classifier reads on its own) knows its printed way back
+     just as the front knows its way over. */
+  norm.transformClaimed = playTransformClaimed(norm);
   return norm;
 }
 
@@ -12328,7 +12437,19 @@ function playParseGraveSpec(rawPhrase) {
 }
 
 function playParseEtb(card) {
-  if (!card || card.isLand || card.isSplit) return []; // v70: per face, never the joined whole
+  if (!card || card.isSplit) return []; // v70: per face, never the joined whole
+  /* v83: a LAND's enters trigger is read for exactly one shape —
+     the energy gain (Aether Hub: "When this land enters, you get
+     {E}.") — the one land ETB the energy build needs; every
+     other land ETB stays unread, exactly as before. */
+  if (card.isLand) {
+    const lt = String(card.oracleText || '').replace(/\s+/g, ' ');
+    let lm = lt.match(/when this (?:land|permanent) enters, you get ((?:\{E\}\s*)+)/i);
+    if (lm) { const n = (lm[1].match(/\{E\}/gi) || []).length; if (n) return [{ kind: 'energy', n: n }]; }
+    lm = lt.match(/when this (?:land|permanent) enters, you get (\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten) energy counters?/i);
+    if (lm) { const n = playNumWord(lm[1]) || parseInt(lm[1], 10); if (n) return [{ kind: 'energy', n: n }]; }
+    return [];
+  }
   const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
   if (!text) return [];
   const effects = [];
@@ -12402,6 +12523,20 @@ function playParseEtb(card) {
   if (/you may/i.test(s)) return effects; // optional triggers stay manual
   m = s.match(/look at the top (\d+|a|an|one|two|three|four|five|six|seven) cards? of your library/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'look', n: n }); }
+  /* v83: energy gains on entry — "you get {E}{E}" / "you get N
+     energy counters" (Servant of the Conduit). The shared
+     vocabulary has claimed the shape since v75 for triggers;
+     the ETB clause fallback below rejected it only because the
+     printed reminder text "(two energy counters)" counted as
+     unparsed filler, so it is claimed here directly and the
+     fallback is told the clause is owned. Resolves through the
+     same 'energy' effect kind as every other gain. */
+  m = s.match(/you get ((?:\{E\}\s*)+)/i);
+  if (m) { const n = (m[1].match(/\{E\}/gi) || []).length; if (n) effects.push({ kind: 'energy', n: n }); }
+  if (!effects.some(e => e.kind === 'energy')) {
+    m = s.match(/you get (\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten) energy counters?/i);
+    if (m) { const n = playNumWord(m[1]) || parseInt(m[1], 10); if (n) effects.push({ kind: 'energy', n: n }); }
+  }
   /* v76: the look-and-take-a-land follow-through — when the
      NEXT two sentences are exactly "You may put a land card
      from among them onto the battlefield tapped." and "Put
@@ -12573,7 +12708,7 @@ function playParseEtb(card) {
   if (!/choose one/i.test(s)) {
     const effPart = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
     const clauses = effPart.split(/\s*,\s*|\s+and\s+/).map(x => x.trim()).filter(Boolean);
-    const OWNED = /(look at the top|scry \d|surveil \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power|explores|amass|incubate|discover|manifest|cloak)/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above; v79: explore / amass / incubate / discover are owned by the v79 patterns above; v80: surveil is owned by the ETB pattern above; v81: manifest / cloak are owned by the v81 patterns above */
+    const OWNED = /(look at the top|scry \d|surveil \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power|explores|amass|incubate|discover|manifest|cloak|you get (\{E\}|.*energy counters?))/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above; v79: explore / amass / incubate / discover are owned by the v79 patterns above; v80: surveil is owned by the ETB pattern above; v81: manifest / cloak are owned by the v81 patterns above; v83: the energy gain is owned by the ETB pattern above */
     clauses.forEach(cl => {
       if (OWNED.test(cl)) return;
       if (/^(if|unless|where|as long as)\b/i.test(cl)) return;
@@ -12716,6 +12851,17 @@ function playParseTriggerEffectText(clause) {
   if (m) take(m, { kind: 'regenerate', target: 'eachYours' });
   m = s.match(/\bregenerate (target creature|this creature|it)\b/i);
   if (m) take(m, { kind: 'regenerate', target: m[1].toLowerCase() === 'target creature' ? 'creature' : 'self' });
+  /* v83: transform — "transform this creature / this permanent
+     / it" flips a double-faced permanent to its other face IN
+     PLACE (playTransformPerm: same permanent, counters / damage
+     / tapped state / attachments stay). Only the SELF form is
+     claimed; transforming a chosen target or another permanent
+     stays manual. A source with no other face (a non-DFC, a
+     battle, a face-down creature) fizzles with a log line at
+     resolution — the printed shape is still claimed, because
+     that IS what the rules do with it. */
+  m = s.match(/\btransform (this (?:creature|permanent|land|artifact|enchantment|planeswalker)|it)\b/i);
+  if (m) take(m, { kind: 'transform', target: 'self' });
   m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'draw', n: n }); }
   m = s.match(/gain (\d+) life/i);
@@ -13155,7 +13301,18 @@ function playParseStepTrigger(card) {
       if (mm) { pat = PLAY_STEP_TRIGGERS[i]; m = mm; break; }
     }
     if (!pat) continue;
-    const clause = s.slice(m[0].length).replace(/^[\s,]+/, '').replace(/\.$/, '').trim();
+    let clause = s.slice(m[0].length).replace(/^[\s,]+/, '').replace(/\.$/, '').trim();
+    /* v83: the two honest "spells cast last turn" intervening-if
+       shapes (the werewolf conditions) are stripped from the
+       clause and carried on the descriptor as `cond`, checked
+       against the game's real per-turn spell counts at fire
+       time (playCollectStepTriggers). Any OTHER "if …" opening
+       stays in the clause, where it fails to parse — that
+       trigger stays unclaimed, exactly as before. */
+    let cond = null;
+    let condM = clause.match(/^if no spells were cast last turn,\s*/i);
+    if (condM) { cond = 'noSpellsLastTurn'; clause = clause.slice(condM[0].length); }
+    else { condM = clause.match(/^if a player cast two or more spells last turn,\s*/i); if (condM) { cond = 'twoSpellsLastTurn'; clause = clause.slice(condM[0].length); } }
     const parts = [];
     const addSentence = (sent, clauseText) => {
       if (/^you may\b/i.test(clauseText) || /\byou may\b/i.test(sent) && parts.length === 0) {
@@ -13196,7 +13353,8 @@ function playParseStepTrigger(card) {
       notes: parts.filter(p => !p.effect).map(p => p.sentence),
       partial: parts.some(p => p.partial),
       optional: parts.length > 0 && parts.every(p => !p.effect) && parts.some(p => p.optional),
-      sentence: s
+      sentence: s,
+      cond: cond /* v83: 'noSpellsLastTurn' | 'twoSpellsLastTurn' | null */
     });
   }
   return out;
@@ -14019,6 +14177,7 @@ function playDescribeEffect(e) {
   if (e.kind === 'pumpall') return 'creatures you control get +' + e.p + '/+' + e.t + ' until end of turn';
   if (e.kind === 'counters-minus') return 'put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + (e.target === 'creature' ? ' on a creature' : '');
   if (e.kind === 'sacrifice-self') return 'sacrifice this permanent';
+  if (e.kind === 'transform') return 'transform this permanent to its other face'; /* v83 */
   /* v82: the edict family and the controller's own sacrifice pick. */
   if (e.kind === 'sacrifice-each') return (e.who === 'each' ? 'each player sacrifices ' : 'each opponent sacrifices ') + playSpecNoun(e.spec);
   if (e.kind === 'sacrifice-pick') return 'sacrifice ' + playSpecNoun(e.spec);
@@ -14578,11 +14737,25 @@ function playDealDamageFrom(G, who, srcPm, srcCard, target, amount, label) {
   const srcName = srcCard ? srcCard.name : 'The creature';
   if (!target) return 0;
   if (!(amount > 0)) { playLog(G, label + ': ' + srcName + ' has 0 power — it deals no damage.'); return 0; }
+  /* v83: the source's damage traits. Infect changes what its
+     damage DOES everywhere (players: poison instead of life
+     loss; creatures: -1/-1 counters instead of marked damage);
+     wither is the creature half alone. Sources without them
+     deal normal damage even alongside infect sources. Toxic is
+     combat-only and read in the combat step, not here. */
+  const srcInfect = srcPm ? playHasKw(srcPm, 'infect') : playCardHasKw(srcCard, 'infect');
+  const srcWither = srcPm ? playHasKw(srcPm, 'wither') : playCardHasKw(srcCard, 'wither');
   if (target.kind === 'player') {
     const T = G.players[target.player];
+    const llP = srcPm ? playHasKw(srcPm, 'lifelink') : playCardHasKw(srcCard, 'lifelink');
+    if (srcInfect) {
+      playAddPlayerCounter(G, target.player, 'poison', amount);
+      playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + T.name + ' — infect: that is ' + amount + ' poison counter' + (amount === 1 ? '' : 's') + ' instead of life loss (' + playGetPlayerCounter(T, 'poison') + ' poison; 10 loses the game).');
+      if (llP) { playGainLife(G, who, amount); playLog(G, srcName + ' has lifelink — ' + P.name + ' gained ' + amount + ' life (now ' + P.life + ').'); }
+      return amount;
+    }
     T.life -= amount;
     playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + T.name + ' (' + T.life + ' life left).');
-    const llP = srcPm ? playHasKw(srcPm, 'lifelink') : playCardHasKw(srcCard, 'lifelink');
     if (llP) { playGainLife(G, who, amount); playLog(G, srcName + ' has lifelink — ' + P.name + ' gained ' + amount + ' life (now ' + P.life + ').'); }
     return amount;
   }
@@ -14606,6 +14779,14 @@ function playDealDamageFrom(G, who, srcPm, srcCard, target, amount, label) {
        reads defense 0 as defeated. */
     pm.defense = Math.max(0, (pm.defense || 0) - amount);
     playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + pm.card.name + ' — it loses that many defense counters (' + pm.defense + ' left).');
+  } else if (srcInfect || srcWither) {
+    /* v83: the damage is dealt as -1/-1 counters — permanent
+       shrinkage instead of marked damage (deathtouch still marks
+       its own track: the creature WAS dealt damage by a
+       deathtouch source, so the sweep destroys it). */
+    pm.minusCounters = (pm.minusCounters || 0) + amount;
+    if (dt) pm.dtDamage = (pm.dtDamage || 0) + amount;
+    playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + pm.card.name + ' as -1/-1 counters (' + (srcInfect ? 'infect' : 'wither') + ') — it is now a ' + playEffPower(pm) + '/' + playEffToughness(pm) + '.');
   } else {
     pm.damage = (pm.damage || 0) + amount;
     if (dt) pm.dtDamage = (pm.dtDamage || 0) + amount;
@@ -14987,6 +15168,7 @@ function playCastDiscovered(G, who, card, label) {
     item.effects = [item.effect];
   }
   if (!G.stack) G.stack = [];
+  playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
   G.stack.push(item);
   /* "Whenever you cast a spell" watchers see the free cast too
      — it goes on the stack on top of the spell, as printed. The
@@ -15277,6 +15459,14 @@ function playResolveTriggerEffects(G, item) {
          SPENDING energy ({E} in a cost) is not modelled — it
          is named in "How it plays". */
       playAddPlayerCounter(G, item.who, 'energy', e.n);
+    } else if (e.kind === 'transform') {
+      /* v83: flip the source permanent to its other face, in
+         place. A source that has left, or that has no other
+         face, fizzles honestly — never a silent no-op. */
+      let spm = null, spmWho = item.who;
+      ['you', 'ai'].forEach(w => { const f = G.players[w].battlefield.find(x => x.id === item.sourcePermId); if (f) { spm = f; spmWho = w; } });
+      if (!spm) playLog(G, item.label + ' fizzled — the permanent it would transform is gone.');
+      else if (!playTransformPerm(G, spmWho, spm)) playLog(G, item.label + ': ' + spm.card.name + ' has no other face to transform into — nothing happens.');
     } else if (e.kind === 'radmill') {
       /* v73: the rad phase trigger itself (playFireRadTrigger):
          mill one card per rad counter, then for each nonland
@@ -15946,6 +16136,7 @@ function playApplyCounter(G, handIdx) {
     return true;
   }
   P.hand.splice(handIdx, 1);
+  playNoteSpellCast(G, 'you'); /* v83: the counter-window cast counts too */
   playLog(G, 'You cast ' + opt.card.name + ' in response to ' + pend.spellItem.card.name + '.');
   if (!G.stack) G.stack = [];
   G.stack.push({ kind: 'spell', who: 'you', card: opt.card, effect: opt.effect, target: null, isPerm: false, commander: false, label: opt.card.name, counterTargetItem: pend.spellItem });
@@ -16226,6 +16417,15 @@ function playCollectStepTriggers(G, when) {
       playParseStepTrigger(pm.card).forEach(tr => {
         if (tr.when !== when) return;
         if (tr.scope === 'yours' && who !== G.active) return;
+        /* v83: an honest intervening-if is checked against last
+           turn's real spell counts — a trigger whose condition
+           fails does not fire at all (and is not noted: in the
+           real game it simply never triggers). */
+        if (tr.cond) {
+          const lt = G.spellsCastLastTurn || { you: 0, ai: 0 };
+          if (tr.cond === 'noSpellsLastTurn' && (lt.you || 0) + (lt.ai || 0) > 0) return;
+          if (tr.cond === 'twoSpellsLastTurn' && Math.max(lt.you || 0, lt.ai || 0) < 2) return;
+        }
         found.push({ who: who, pm: pm, tr: tr });
       });
     });
@@ -16644,6 +16844,103 @@ function playApplyDread(G, binIdx) {
    creature's printed "when this creature is turned face up"
    triggers now fire on the flip (playFireFaceUpTriggers),
    on every flip path — morph, disguise, manifest, cloak. */
+/* v83: "when(ever) this creature transforms into <its own
+   name>, …" — the watcher a back face carries for the moment
+   it arrives by transforming (Ravager of the Fells, Avacyn the
+   Purifier). Parsed from the NEW face's text at flip time; the
+   clause runs through the shared multi-effect vocabulary, and
+   anything beyond it stays unclaimed (this returns null and
+   the flip simply happens — the classifier judges the sentence
+   by the same parse). An optional ("you may") form is reported
+   as such and never auto-run. */
+function playParseTransformsInto(card) {
+  if (!card) return null;
+  const nameFull = String(card.name || '').split(' // ')[0];
+  const shortName = nameFull.split(',')[0].trim();
+  const sentences = [];
+  String(card.oracleText || '').split('\n').forEach(line => {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (clean) (clean.match(/[^.]+\./g) || [clean]).forEach(s2 => sentences.push(s2.trim()));
+  });
+  for (const s of sentences) {
+    const m = s.match(/^when(?:ever)? this (?:creature|permanent) transforms into (.+?),\s*(.+)$/i);
+    if (!m) continue;
+    const intoName = m[1].trim().replace(/\.$/, '');
+    if (intoName !== nameFull && intoName !== shortName) continue;
+    /* an effect that OPENS with "you may" is optional whole —
+       never auto-run (the house rule). A "you may" buried in a
+       later clause is the multi-effect parser's call: it
+       refuses such clauses, and the trigger stays unclaimed. */
+    if (/^\s*you may\b/i.test(m[2])) return { optional: true, sentence: s, effects: [] };
+    const parsed = playParseMultiEffects(m[2].replace(/\.$/, ''));
+    if (parsed.effects.length) return { effects: parsed.effects, partial: !!parsed.partial, sentence: s };
+    return null;
+  }
+  return null;
+}
+
+/* v83: TRANSFORM a permanent in place — the same permanent
+   shows its other face: counters, marked damage, tapped state,
+   summoning sickness and attachments all stay; the new face's
+   printed characteristics (name, types, P/T, abilities) apply
+   from this moment. It does NOT enter the battlefield (no ETB
+   triggers), but a printed "transforms into" watcher on the
+   new face goes on the stack. Refuses — returns false — for a
+   permanent with no other face, a face-down permanent (a
+   face-down card has no other face showing to flip from) and a
+   crewed Vehicle (its card is a temporary derived copy). */
+function playTransformPerm(G, who, pm) {
+  if (!pm || !pm.altFace || pm.faceDown || pm.crewed) return false;
+  const from = pm.card, to = pm.altFace;
+  pm.card = to; pm.altFace = from;
+  playLog(G, from.name + ' transforms into ' + to.name + ' — the same permanent: its counters, damage, tapped state and attachments stay.');
+  if (pm.attachedTo != null && !to.isAura && !to.isEquipment) {
+    pm.attachedTo = null;
+    playLog(G, to.name + ' can no longer be attached to what it was attached to — it falls off.');
+  }
+  const ti = playParseTransformsInto(to);
+  if (ti && ti.effects && ti.effects.length) {
+    if (!G.stack) G.stack = [];
+    const item = { kind: 'trigger', who: who, sourceName: to.name, sourceCard: to, sourcePermId: pm.id,
+      label: to.name + '’s transform trigger', effects: ti.effects, target: null, partial: !!ti.partial };
+    item.needsTarget = item.effects.some(playEffectNeedsTarget);
+    G.stack.push(item);
+    playLog(G, 'On the stack: ' + item.label + ' (' + ti.effects.map(playDescribeEffect).join(', ') + ').');
+  } else if (ti && ti.optional) {
+    playLog(G, to.name + ' has an optional ("you may") transform trigger — not auto-run; resolve it manually from the card text: ' + ti.sentence);
+  }
+  playRefreshEquip(G);
+  playRefreshStatics(G);
+  return true;
+}
+
+/* v83: set the day/night state — starting the tracking, or the
+   turn-rollover change. On a CHANGE, every permanent whose
+   current face belongs to the other half of the cycle flips
+   with it (daybound faces at night, nightbound faces by day). */
+function playSetDayNight(G, dn) {
+  if (!G || (dn !== 'day' && dn !== 'night') || G.dayNight === dn) return;
+  const was = G.dayNight;
+  G.dayNight = dn;
+  playLog(G, was ? ('It becomes ' + dn + '.') : ('It is now ' + dn + ' — the game tracks day and night from here on.'));
+  ['you', 'ai'].forEach(w => {
+    (G.players[w].battlefield || []).slice().forEach(pm => {
+      const face = playParseDayNight(pm.card);
+      if ((dn === 'night' && face === 'day') || (dn === 'day' && face === 'night')) playTransformPerm(G, w, pm);
+    });
+  });
+}
+
+/* v83: per-turn spell counting — the werewolf intervening-if
+   conditions and the day/night cycle both read how many spells
+   each player cast during a turn. Counted at cast time (a
+   countered spell was still cast); playStartTurn snapshots the
+   ending turn's counts into G.spellsCastLastTurn. */
+function playNoteSpellCast(G, who) {
+  if (!G.spellsCast) G.spellsCast = { you: 0, ai: 0 };
+  G.spellsCast[who] = (G.spellsCast[who] || 0) + 1;
+}
+
 function playTurnFaceUp(G, who, permId) {
   const P = G.players[who];
   const pm = P.battlefield.find(x => x.id === permId);
@@ -16854,6 +17151,7 @@ function playCastFaceDown(G, who, handIdx) {
   const pay = playPayCost(G, who, { generic: 3, pips: [], x: 0 }, { payFor: { kind: 'spell', card: card } });
   if (!pay) return { ok: false, reason: 'Not enough mana — casting a card face down costs {3}.' };
   P.hand.splice(handIdx, 1);
+  playNoteSpellCast(G, who); /* v83: a face-down cast is still a cast, for the day/night + werewolf counts */
   const fdCard = playMakeFaceDownCard(mc.disguise);
   playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: fdCard }, playEventWatchers(G)));
   const pm = playNewPerm(G, playMakeFaceDownCard(mc.disguise));
@@ -17086,6 +17384,7 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
     xValue: xValue, graveMode: mode.kind, exileAfter: !!mode.exileAfter,
     escaped: mode.kind === 'escape', escapeCounters: mode.escapeCounters || 0, disturb: mode.kind === 'disturb' };
   if (!isPerm && playSpellNeedsTarget(effect)) { item.needsTarget = true; item.effects = [effect]; }
+  playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
   G.stack.push(item);
   playLog(G, P.name + ' cast ' + castCard.name + ' from the graveyard (' + mode.label + ' ' + (mode.costText || '') + ').');
   playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: castCard }, playEventWatchers(G)));
@@ -18040,6 +18339,12 @@ function playNewGame(youCards, aiCards, opts) {
     /* v78: a defeated Siege of the human's waiting on the
        cast-the-back-face-or-not answer. */
     pendingSiege: null,
+    /* v83: day/night (null until a daybound/nightbound card or
+       a set-day/night effect starts the tracking) and the
+       per-turn spell counts the werewolf conditions read —
+       spellsCast is the CURRENT turn's, spellsCastLastTurn the
+       snapshot playStartTurn took as the turn rolled over. */
+    dayNight: null, spellsCast: { you: 0, ai: 0 }, spellsCastLastTurn: { you: 0, ai: 0 }, prevActivePlayer: null,
     /* v81: a cloak-from-hand waiting on the human's hand pick,
        and a manifest dread waiting on the human's choice of
        which of the top two cards goes to the graveyard. */
@@ -18095,6 +18400,24 @@ function playKeepHand(G) {
    playContinueBeginTurn should run once the stack settles. */
 function playStartTurn(G, who) {
   const P = G.players[who];
+  /* v83: the turn rolls over. FIRST snapshot the ending turn's
+     spell counts (the werewolf intervening-if conditions read
+     them all turn), then run the day/night change for the new
+     turn — the real rule (721.2): it becomes night when the
+     previous turn's ACTIVE player cast no spells, day when
+     they cast two or more; one spell leaves it as it was.
+     Daybound / nightbound permanents flip with the change.
+     The previous active player is simply the other player —
+     turns strictly alternate in a two-player game. */
+  const prevActive = who === 'you' ? 'ai' : 'you';
+  G.spellsCastLastTurn = { you: (G.spellsCast && G.spellsCast.you) || 0, ai: (G.spellsCast && G.spellsCast.ai) || 0 };
+  G.spellsCast = { you: 0, ai: 0 };
+  G.prevActivePlayer = prevActive;
+  if (G.dayNight) {
+    const prevCount = G.spellsCastLastTurn[prevActive] || 0;
+    if (G.dayNight === 'day' && prevCount === 0) playSetDayNight(G, 'night');
+    else if (G.dayNight === 'night' && prevCount >= 2) playSetDayNight(G, 'day');
+  }
   G.active = who;
   playLog(G, '— Turn ' + G.turn + ': ' + P.name + ' —');
   G.step = 'untap';
@@ -18188,7 +18511,15 @@ function playNewPerm(G, card) {
        the flip. disturbExile: a permanent cast with disturb is
        exiled instead of going to the graveyard when it leaves
        the battlefield (the printed disturb rule). */
-    faceUpCost: null, faceUpCostText: null, megaMorph: false, morphCast: false, disturbExile: false
+    faceUpCost: null, faceUpCostText: null, megaMorph: false, morphCast: false, disturbExile: false,
+    /* v83: transform state. altFace is the OTHER face's norm
+       (from the front norm's transformBack) — playTransformPerm
+       swaps card <-> altFace in place. frontFace is the front
+       face's norm: the physical card every other zone sees when
+       this permanent leaves the battlefield transformed. Both
+       null for a card with no second face. */
+    altFace: (card && card.transformBack) || null,
+    frontFace: (card && card.transformBack) ? card : null
   };
 }
 
@@ -18364,6 +18695,15 @@ function playRemovePerm(G, who, pm, dest) {
     const real = pm.faceDownCard;
     pm.card = real; pm.faceDown = false; pm.faceDownCard = null; pm.cloaked = false;
     playLog(G, 'The face-down creature was ' + real.name + ' all along — it leaves the battlefield face up.');
+  }
+  /* v83: a TRANSFORMED permanent leaves as the physical card —
+     its FRONT face (in every other zone a double-faced card is
+     its front face). Restored here, after the dies / leaves
+     records were collected against the face that was actually
+     up, exactly like the face-down restore above. */
+  if (pm.frontFace && pm.card !== pm.frontFace) {
+    pm.card = pm.frontFace;
+    pm.altFace = pm.frontFace.transformBack || null;
   }
   P.battlefield = P.battlefield.filter(x => x !== pm);
   if (pm.isCommander) {
@@ -18588,6 +18928,15 @@ function playPlanPayment(P, cost, ctx) {
   const taps = [];
   const pool = []; // mana units already produced by chosen taps ('*' = any colour, WUBRG only)
   let flexGeneric = 0; // v70: generic owed by {2/X} pips settled the generic way (see payPip)
+  /* v83: the energy budget — an option carrying energyCost (a
+     "{T}, Pay {E}: Add …" line) may be chosen only while the
+     pool can pay it; choosing it spends from the budget and
+     backtracking restores it, like the mana pool itself. The
+     planner therefore picks the energy route only when it
+     actually pays the energy. ctx.ignoreEnergy lifts the gate
+     (playUnpayableReason uses it to name an energy shortfall,
+     exactly like ignoreRestrict). */
+  let energyLeft = ctx.ignoreEnergy ? Infinity : playGetPlayerCounter(P, 'energy');
   function unitsOf(opt) { return opt.anyColor ? ['*'] : opt.mana.slice(); }
   /* v76: a restricted option can only be spent on a payment
      its restriction names. ctx.payFor says what is being
@@ -18601,10 +18950,11 @@ function playPlanPayment(P, cost, ctx) {
     return playRestrictLegal(opt.restrict, ctx.payFor, opt.chosenType);
   }
   function flexScore(opt, opts) {
-    if (opt.anyColor) return 90 + (opt.damage ? 100 : 0);
+    if (opt.anyColor) return 90 + (opt.damage ? 100 : 0) + (opt.energyCost ? 50 : 0); /* v83: spending energy is a real cost — a later resort than plain mana */
     let score = opt.mana.length; // fewer units wasted = sooner
     if (opt.mana.length === 1 && opts.indexOf(opt.mana[0]) >= 0) score = 0; // exact single
     if (opt.damage) score += 100;
+    if (opt.energyCost) score += 50;
     return score;
   }
   function payPip(i) {
@@ -18623,6 +18973,7 @@ function playPlanPayment(P, cost, ctx) {
       if (used[si]) return;
       s.options.forEach(opt => {
         if (!optLegal(opt)) return; /* v76: restricted mana can't pay for this */
+        if ((opt.energyCost || 0) > energyLeft) return; /* v83: the energy route only when it can actually be paid */
         const canPay = unitsOf(opt).some(u => opts.indexOf(u) >= 0) ||
           (opt.anyColor && opts.some(c => 'WUBRG'.indexOf(c) >= 0));
         if (canPay) cands.push({ si: si, opt: opt, score: flexScore(opt, opts) });
@@ -18633,6 +18984,8 @@ function playPlanPayment(P, cost, ctx) {
       const cand = cands[ci];
       if (used[cand.si]) continue;
       used[cand.si] = true;
+      const eCost = cand.opt.energyCost || 0;
+      energyLeft -= eCost;
       taps.push({ pm: sources[cand.si].pm, option: cand.opt });
       const units = unitsOf(cand.opt);
       units.forEach(u => pool.push(u));
@@ -18649,6 +19002,7 @@ function playPlanPayment(P, cost, ctx) {
       if (consumed !== null) pool.push(consumed);
       units.forEach(u => { const ix = pool.indexOf(u); if (ix >= 0) pool.splice(ix, 1); });
       taps.pop();
+      energyLeft += eCost;
       used[cand.si] = false;
     }
     /* v70: a {2/X} pip can instead be settled with generic mana —
@@ -18668,7 +19022,7 @@ function playPlanPayment(P, cost, ctx) {
   if (genericLeft > 0) {
     function genericScore(opt) {
       const units = opt.anyColor ? ['*'] : opt.mana;
-      return (opt.damage ? 1000 : 0) + (opt.anyColor ? 40 : 0) - units.length * 10 -
+      return (opt.damage ? 1000 : 0) + (opt.anyColor ? 40 : 0) + (opt.energyCost ? 50 : 0) - units.length * 10 -
         (units.every(u => u === 'C') ? 5 : 0);
     }
     const rest = [];
@@ -18681,18 +19035,21 @@ function playPlanPayment(P, cost, ctx) {
     for (let ri = 0; ri < rest.length && genericLeft > 0; ri++) {
       const s = sources[rest[ri]];
       let best = null;
-      s.options.forEach(opt => { if (!optLegal(opt)) return; if (!best || genericScore(opt) < genericScore(best)) best = opt; });
+      s.options.forEach(opt => { if (!optLegal(opt)) return; if ((opt.energyCost || 0) > energyLeft) return; if (!best || genericScore(opt) < genericScore(best)) best = opt; });
       if (!best) continue;
       used[rest[ri]] = true;
+      energyLeft -= (best.energyCost || 0);
       taps.push({ pm: s.pm, option: best });
       genericLeft -= best.anyColor ? 1 : best.mana.length;
     }
   }
   if (genericLeft > 0) return null;
   let damage = 0;
+  let energy = 0;
   const notes = [];
   taps.forEach(t => {
     damage += (t.option.damage || 0);
+    energy += (t.option.energyCost || 0); /* v83: spent by playPayCost from the energy pool */
     /* v76: an unmodelled rider on a tapped source is surfaced,
        never silently dropped — playPayCost logs these. */
     if (t.option.note) {
@@ -18700,7 +19057,7 @@ function playPlanPayment(P, cost, ctx) {
       if (notes.indexOf(line) < 0) notes.push(line);
     }
   });
-  return { taps: taps, damage: damage, notes: notes };
+  return { taps: taps, damage: damage, notes: notes, energy: energy };
 }
 
 /* Can P pay `cost` right now? Returns the permanents that would
@@ -18738,12 +19095,20 @@ function playPayCost(G, who, cost, ctx) {
     playLog(G, srcNames.join(' and ') + ' dealt ' + plan.damage + ' damage to ' + P.name + ' for its coloured mana (' + P.life + ' life left).');
     playRefreshStatics(G); /* v76: life-total counts (Serra Avatar) track payment damage too */
   }
+  /* v83: energy the plan spent on "{T}, Pay {E}: Add …" routes
+     comes out of the player's energy pool for real — the
+     planner only chose those routes because the pool could
+     pay, so this never overdraws. */
+  if (plan.energy > 0) {
+    const leftE = playRemovePlayerCounter(G, who, 'energy', plan.energy);
+    playLog(G, P.name + ' paid ' + plan.energy + ' energy for mana (' + leftE + ' left).');
+  }
   /* v76: riders the engine could not model on mana that was
      actually spent are logged, once per distinct note — the
      honest behaviour for an unmodelled restriction/rider: the
      mana flows, the text is flagged for the player to check. */
   (plan.notes || []).forEach(n => playLog(G, 'Mana note — part of this mana’s text is not auto-run; check it by hand. ' + n));
-  return { taps: plan.taps.map(t => t.pm), desc: desc, damage: plan.damage };
+  return { taps: plan.taps.map(t => t.pm), desc: desc, damage: plan.damage, energy: plan.energy || 0 };
 }
 
 function playPlayLand(G, who, handIdx, faceIdx) {
@@ -18778,6 +19143,18 @@ function playPlayLand(G, who, handIdx, faceIdx) {
   playChooseLandTypeOnEnter(G, who, pm); /* v76: a chosen-type land gets its type as it is played */
   playLog(G, P.name + ' played ' + landCard.name + (whole ? ' (the land face of ' + card.name + ' — the other face does not happen)' : '') + (et.tapped ? ' (it entered tapped, as printed)' : '') + '.');
   if (et.note) playLog(G, et.note);
+  /* v83: a played land can also start the day/night tracking
+     (a daybound land face — the same rule as playEnterPermanent),
+     and the one land ETB the engine reads — the energy gain —
+     goes on the stack like any other ETB. */
+  if (!G.dayNight) { const dnFace = playParseDayNight(landCard); if (dnFace) playSetDayNight(G, dnFace); }
+  const landEtb = playParseEtb(landCard);
+  if (landEtb.length) {
+    if (!G.stack) G.stack = [];
+    G.stack.push({ kind: 'trigger', who: who, sourceName: landCard.name, sourceCard: landCard, sourcePermId: pm.id,
+      label: landCard.name + '’s enter-the-battlefield trigger', effects: landEtb, target: null, partial: false, needsTarget: false });
+    playLog(G, 'On the stack: ' + landCard.name + '’s enter-the-battlefield trigger (' + landEtb.map(playDescribeEffect).join(', ') + ').');
+  }
   /* v68: landfall — a land entering fires the enters watchers
      (landfall is the same event family with a land subject);
      they go on the stack and resolve before play continues. */
@@ -18831,6 +19208,13 @@ function playEnterPermanent(G, who, card, target, xValue) {
       G.players[pm.protector].name + ' protect' + (pm.protector === 'you' ? '' : 's') + ' it — only ' +
       (who === 'you' ? 'your' : 'the Practice AI’s') + ' creatures can attack it, and damage dealt to it removes defense counters.');
   }
+  /* v83: the day/night cycle starts being tracked the moment a
+     daybound or nightbound permanent enters — day for a
+     daybound face, night for a nightbound one (the printed
+     rule: if it's neither day nor night, it becomes day as a
+     daybound permanent enters; a nightbound face arriving
+     face-up starts the game at night). */
+  if (!G.dayNight) { const dnFace = playParseDayNight(card); if (dnFace) playSetDayNight(G, dnFace); }
   /* v68: other permanents' enters watchers see this entry. The
      records queue only (matched against the battlefield as it now
      stands, the new permanent included — it still never matches
@@ -19082,6 +19466,7 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
      it reaches the top of the stack, the human may be offered a
      chance to counter it (playResolveStack). */
   if (who === 'ai') spellItem.counterWindow = true;
+  playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
   G.stack.push(spellItem);
   /* v68: "whenever you cast a spell" triggers go on the stack ON
      TOP of the spell, so they resolve before it — the real rule.
@@ -19255,6 +19640,18 @@ function playApplyEffect(G, who, card, effect, target) {
 }
 
 function playSweepDeaths(G) {
+  /* v83: poison — a player with 10 or more poison counters
+     loses the game. It is a state-based action, checked here
+     with the deaths; playCheckEnd (called at the end of the
+     sweep) turns the loss into a winner. */
+  let poisonLoss = false;
+  ['you', 'ai'].forEach(w => {
+    const P = G.players[w];
+    if (P && !P.lost && playGetPlayerCounter(P, 'poison') >= 10) {
+      P.lost = true; poisonLoss = true;
+      playLog(G, P.name + ' ha' + (w === 'you' ? 've' : 's') + ' ' + playGetPlayerCounter(P, 'poison') + ' poison counters — 10 or more poison loses the game.');
+    }
+  });
   /* v68: one watcher snapshot for the whole sweep — simultaneous
      deaths all see each other (a dies watcher that is itself
      dying still fires for the others, and for itself). Queued
@@ -19391,6 +19788,10 @@ function playSweepDeaths(G) {
     });
   }
   G._sweepWatchers = null;
+  /* v83: a poison loss marked at the top of the sweep ends the
+     game now (life-based losses are converted by the callers'
+     own checks; this one is new, so it converts here). */
+  if (poisonLoss) playCheckEnd(G);
   /* v68: every resolver path closes with a sweep, so processing
      the queue here is what makes event triggers fire from every
      effect in the game through the one pipeline. */
@@ -19493,6 +19894,7 @@ function playCastSiegeBack(G, who, wholeCard) {
     item.effects = [item.effect];
   }
   if (!G.stack) G.stack = [];
+  playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
   G.stack.push(item);
   playLog(G, P.name + ' cast' + (who === 'you' ? '' : 's') + ' ' + back.name + ' transformed, without paying its mana cost.');
   playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: back }, playEventWatchers(G)));
@@ -19560,6 +19962,7 @@ function playCastCommander(G, who, target, xValue) {
     isPerm: true, commander: true, label: card.name, xValue: xv
   };
   if (who === 'ai') cmdItem.counterWindow = true; /* v69: a commander cast can be countered too */
+  playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
   G.stack.push(cmdItem);
   /* v68: casting a commander is casting a spell — cast triggers
      fire on top of it, as for any cast. */
@@ -19863,13 +20266,24 @@ function playCombatDamageStep(G, pc, firstStep) {
         let lethal;
         if (playHasKw(a, 'deathtouch')) lethal = (b.dtDamage || 0) > 0 ? 0 : 1;
         else lethal = Math.max(0, playEffToughness(b) - (b.damage || 0));
+        /* v83: for an infect/wither attacker the same number is
+           also the lethal count — that many -1/-1 counters
+           either shrinks the blocker until its marked damage
+           kills it or takes its toughness to 0 outright. */
         let assign = Math.min(remaining, lethal);
         if (i === alive.length - 1 && !playHasKw(a, 'trample')) assign = remaining;
         if (assign > 0) {
-          b.damage = (b.damage || 0) + assign;
-          if (playHasKw(a, 'deathtouch')) b.dtDamage = (b.dtDamage || 0) + assign;
-          dealt += assign; remaining -= assign;
-          playLog(G, a.card.name + ' dealt ' + assign + ' damage to ' + b.card.name + (playHasKw(a, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
+          if (playHasKw(a, 'infect') || playHasKw(a, 'wither')) {
+            b.minusCounters = (b.minusCounters || 0) + assign;
+            if (playHasKw(a, 'deathtouch')) b.dtDamage = (b.dtDamage || 0) + assign;
+            dealt += assign; remaining -= assign;
+            playLog(G, a.card.name + ' dealt ' + assign + ' damage to ' + b.card.name + ' as -1/-1 counters (' + (playHasKw(a, 'infect') ? 'infect' : 'wither') + ') — it is now a ' + playEffPower(b) + '/' + playEffToughness(b) + '.');
+          } else {
+            b.damage = (b.damage || 0) + assign;
+            if (playHasKw(a, 'deathtouch')) b.dtDamage = (b.dtDamage || 0) + assign;
+            dealt += assign; remaining -= assign;
+            playLog(G, a.card.name + ' dealt ' + assign + ' damage to ' + b.card.name + (playHasKw(a, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
+          }
         }
       });
       if (remaining > 0 && playHasKw(a, 'trample')) {
@@ -19899,8 +20313,24 @@ function playCombatDamageStep(G, pc, firstStep) {
         playLog(G, a.card.name + ' was attacking a planeswalker or battle that is no longer on the battlefield — its damage goes nowhere.');
       }
     } else if (toPlayer > 0) {
-      D.life -= toPlayer; dealt += toPlayer;
-      playLog(G, a.card.name + ' hit ' + D.name + ' for ' + toPlayer + ' (' + D.life + ' life left).');
+      /* v83: infect — the damage is dealt as poison counters
+         instead of life loss (it is still combat damage to the
+         player: the triggers below and commander damage read
+         it as normal). Toxic N — the player ALSO gets N poison
+         counters, on top of plain damage (or on top of
+         infect's poison). */
+      if (playHasKw(a, 'infect')) {
+        playAddPlayerCounter(G, pc.defender, 'poison', toPlayer);
+        playLog(G, a.card.name + ' hit ' + D.name + ' for ' + toPlayer + ' — infect: that is ' + toPlayer + ' poison counter' + (toPlayer === 1 ? '' : 's') + ' instead of life loss (' + playGetPlayerCounter(D, 'poison') + ' poison; 10 loses the game).');
+      } else {
+        D.life -= toPlayer;
+        playLog(G, a.card.name + ' hit ' + D.name + ' for ' + toPlayer + ' (' + D.life + ' life left).');
+      }
+      dealt += toPlayer;
+      if ((a.card.toxicN || 0) > 0) {
+        playAddPlayerCounter(G, pc.defender, 'poison', a.card.toxicN);
+        playLog(G, a.card.name + ' has toxic ' + a.card.toxicN + ' — ' + D.name + ' get' + (pc.defender === 'you' ? '' : 's') + ' ' + a.card.toxicN + ' poison counter' + (a.card.toxicN === 1 ? '' : 's') + ' (' + playGetPlayerCounter(D, 'poison') + ' total).');
+      }
       /* v68: combat damage to a player is an event — the
          attacker's combat-damage triggers queue here (watchers
          as they stand mid-step) and process at the step's closing
@@ -19927,9 +20357,15 @@ function playCombatDamageStep(G, pc, firstStep) {
         playLog(G, a.card.name + ' has protection — ' + b.card.name + '’s damage to it is prevented.');
         return;
       }
-      a.damage = (a.damage || 0) + pw;
-      if (playHasKw(b, 'deathtouch')) a.dtDamage = (a.dtDamage || 0) + pw;
-      playLog(G, b.card.name + ' dealt ' + pw + ' damage back to ' + a.card.name + (playHasKw(b, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
+      if (playHasKw(b, 'infect') || playHasKw(b, 'wither')) {
+        a.minusCounters = (a.minusCounters || 0) + pw;
+        if (playHasKw(b, 'deathtouch')) a.dtDamage = (a.dtDamage || 0) + pw;
+        playLog(G, b.card.name + ' dealt ' + pw + ' damage back to ' + a.card.name + ' as -1/-1 counters (' + (playHasKw(b, 'infect') ? 'infect' : 'wither') + ') — it is now a ' + playEffPower(a) + '/' + playEffToughness(a) + '.');
+      } else {
+        a.damage = (a.damage || 0) + pw;
+        if (playHasKw(b, 'deathtouch')) a.dtDamage = (a.dtDamage || 0) + pw;
+        playLog(G, b.card.name + ' dealt ' + pw + ' damage back to ' + a.card.name + (playHasKw(b, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
+      }
       if (playHasKw(b, 'lifelink')) {
         playGainLife(G, pc.defender, pw);
         playLog(G, b.card.name + ' has lifelink — ' + D.name + ' gained ' + pw + ' life (now ' + D.life + ').');
@@ -20032,10 +20468,19 @@ function playAiBlockAssignments(G) {
        block, exactly like one that can kill a planeswalker. */
     const bTarget = (!wTarget && pc.targets && pc.targets[a.id] != null) ? A.battlefield.find(pm => pm.id === pc.targets[a.id] && pm.card.isBattle) : null;
     const battleDies = !!bTarget && playEffPower(a) >= (bTarget.defense || 0);
+    /* v83: poison respect — an infect/toxic attacker threatens
+       the 10-point clock: when the poison it would add brings
+       the AI close to losing, the AI blocks it like a lethal
+       hit, and prefers a blocker that KILLS it over one that
+       merely survives (a survivor keeps the -1/-1 counters
+       infect leaves behind). Stated heuristic, kept simple. */
+    const poisonHit = (playHasKw(a, 'infect') ? playEffPower(a) : 0) + (a.card.toxicN || 0);
+    const poisonDanger = poisonHit > 0 && playGetPlayerCounter(D, 'poison') + poisonHit >= 7;
     let picks = [];
-    if (survivesPick && (behind || playEffPower(a) >= 3)) picks = [survivesPick];
+    if (poisonDanger && tradesPick) picks = [tradesPick];
+    else if (survivesPick && (behind || playEffPower(a) >= 3)) picks = [survivesPick];
     else if (tradesPick && (behind || playEffPower(a) >= 2)) picks = [tradesPick];
-    else if (D.life <= playEffPower(a) || walkerDies || battleDies) picks = [cands[0]]; // chump-block to stay alive / save the planeswalker / save the battle
+    else if (D.life <= playEffPower(a) || walkerDies || battleDies || poisonDanger) picks = [cands[0]]; // chump-block to stay alive / save the planeswalker / save the battle / stop the poison
     if (!picks.length) return;
     if (need === 2) {
       const rest = cands.filter(b => b !== picks[0]);
@@ -20427,7 +20872,13 @@ function playAiChooseAttackers(G) {
     const suicidal = legal.some(b => kills(b) && survives(b));
     if (!suicidal) return true;
     const trades = legal.some(b => playEffPower(a) >= playEffToughness(b) || (playHasKw(a, 'deathtouch') && playEffPower(a) >= 1));
-    return trades || D.life <= playEffPower(a);
+    /* v83: an infect/toxic attacker races the 10-point poison
+       clock, not the life total — it attacks into a bad block
+       when the poison it would add brings the defender close
+       to losing (stated heuristic, deliberately simple). */
+    const poisonHit = (playHasKw(a, 'infect') ? playEffPower(a) : 0) + (a.card.toxicN || 0);
+    const poisonClock = poisonHit > 0 && playGetPlayerCounter(D, 'poison') + poisonHit >= 8;
+    return trades || D.life <= playEffPower(a) || poisonClock;
   }).map(pm => pm.id);
 }
 
@@ -21218,7 +21669,7 @@ function playBarHtml(P, side) {
     /* v73: counters ON the player (rad) show in the bar — a
        player should never have to guess why they're milling. */
     (Object.keys(playPlayerCounters(P)).filter(k => P.counters[k] > 0).map(k =>
-      '<span class="small"><strong>' + (k === 'rad' ? '☢ ' : '') + k.charAt(0).toUpperCase() + k.slice(1) + ' counters: ' + P.counters[k] + '</strong></span>').join('')) +
+      '<span class="small"><strong>' + (k === 'rad' ? '☢ ' : k === 'poison' ? '☠ ' : '') + k.charAt(0).toUpperCase() + k.slice(1) + ' counters: ' + P.counters[k] + '</strong></span>').join('')) +
     '<span class="muted small">Library ' + P.library.length + ' · Hand ' + P.hand.length + ' · Graveyard ' + P.graveyard.length + '</span></button>';
 }
 
@@ -21608,6 +22059,9 @@ function renderPlay() {
   $('#play-mid').innerHTML = '<span class="play-turn">Turn ' + G.turn + ' — ' +
     (G.step === 'over' ? 'game over' : (G.active === 'you' ? 'your turn' : 'Practice AI’s turn')) +
     (G.step !== 'over' && PLAY_UI_STEP_LABELS[G.step] ? ' · ' + PLAY_UI_STEP_LABELS[G.step] : '') +
+    /* v83: the day/night marker rides the top bar while the
+       game is tracking it (☀ day / ☾ night). */
+    (G.dayNight ? ' · ' + (G.dayNight === 'day' ? '☀ Day' : '☾ Night') : '') +
     (G.stack && G.stack.length ? ' · ⧉ Stack: ' + G.stack.length : '') + '</span>';
   const hand = $('#play-hand');
   /* v63: the hand is a wrapped grid — size its tiles from the hand
