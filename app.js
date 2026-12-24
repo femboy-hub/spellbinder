@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v65'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v66'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9429,14 +9429,29 @@ async function onPhotoFile(file) {
    talismans and mana dorks pay costs through the same payment
    planner as lands (summoning sickness applies to creature mana
    sources, talisman coloured mana deals its printed damage, and
-   the damage is logged). Remaining simplifications (also stated
-   in the Play tab itself): no responses during the opponent's
-   turn, no keyword abilities (flying / haste / trample /
-   lifelink …), planeswalkers enter but do nothing, mana sources
-   auto-tap to pay costs, X is paid as 0, and anything whose text
-   is not mechanically simple is cast for face value with a
-   "resolve manually" log note — the full oracle text is always
-   one tap away on the zoom view. */
+   the damage is logged). v66 (Play abilities batch 2) adds the
+   FULL TURN STRUCTURE: every turn runs the real phases and steps
+   in order — beginning phase (untap step, upkeep step with real
+   "at the beginning of your upkeep" triggers, draw step), first
+   main, combat phase (beginning of combat, declare attackers,
+   declare blockers, a FIRST STRIKE combat damage step, the
+   regular combat damage step, end of combat), second main, and
+   the ending phase (end step with its triggers, then the cleanup
+   step: discard to 7, damage removed, "until end of turn" effects
+   end). Spells and triggered abilities resolve through a basic
+   visible STACK: simultaneous triggers are ordered APNAP (the
+   active player's go on first, so the other player's resolve
+   first), and a lone spell or trigger resolves at once — there is
+   no priority passing and the AI never responds. The damage steps
+   consult first strike / double strike in oracle text (the rest
+   of the keyword bundle is batch 3). Remaining simplifications
+   (also stated in the Play tab itself): no responses during the
+   opponent's turn, no other keyword abilities (flying / haste /
+   trample / lifelink …), planeswalkers enter but do nothing, mana
+   sources auto-tap to pay costs, X is paid as 0, and anything
+   whose text is not mechanically simple is cast for face value
+   with a "resolve manually" log note — the full oracle text is
+   always one tap away on the zoom view. */
 
 /* PLAY-ENGINE-BEGIN — pure game logic: no DOM, no network, no
    Supabase. The build harness extracts this block verbatim from
@@ -9666,6 +9681,15 @@ function playNormalizeCard(raw) {
      card so every payment / land-play path sees them. */
   norm.entersTapped = playParseEntersTapped(norm);
   norm.manaAbility = playParseManaAbility(norm);
+  /* v66: the combat damage steps consult first strike / double
+     strike. Read from the oracle text (the rest of the keyword
+     bundle — evasion, trample, lifelink… — is batch 3). A card
+     whose text merely GRANTS one of these reads as having it
+     itself until batch 3 models grants; the hyphenated reminder
+     wording ("first-strike") does not match, so a double strike
+     card is not misread as plain first strike. */
+  norm.doubleStrike = /\bdouble strike\b/i.test(oracle);
+  norm.firstStrike = /\bfirst strike\b/i.test(oracle);
   return norm;
 }
 
@@ -9772,6 +9796,360 @@ function playEtbTargetEffect(card) {
   return null;
 }
 
+/* ---- v66 (Play abilities batch 2): the stack + step triggers ----
+   Spells and triggered abilities resolve through G.stack. Items
+   are pushed in APNAP order for simultaneous triggers (the active
+   player's triggers go on first, so the non-active player's
+   resolve first — resolution pops from the top). A lone item
+   resolves immediately: there is no priority passing in this
+   batch and the AI never responds. Resolution pauses only when
+   the HUMAN must choose a target (G.pendingStackTarget — the item
+   stays on top of the stack) or order a look/scry (the existing
+   G.pendingLook). */
+
+/* Parse ONE simple effect out of a trigger clause (the words after
+   "At the beginning of your upkeep,"). Same conservative shapes as
+   the ETB reader. Returns { effect, rest } — rest is the clause
+   with the matched span removed, so the caller can tell whether
+   part of the trigger was left unrun — or null. */
+function playParseTriggerEffectText(clause) {
+  const s = String(clause || '').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  let m = s.match(/look at the top (\d+|a|an|one|two|three|four|five) cards? of your library/i);
+  if (m) { const n = playNumWord(m[1]); if (n) return { effect: { kind: 'look', n: n }, rest: s.replace(m[0], ' ') }; }
+  m = s.match(/\bscry (\d+|one|two|three|four|five)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) return { effect: { kind: 'scry', n: n }, rest: s.replace(m[0], ' ') }; }
+  m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) return { effect: { kind: 'draw', n: n }, rest: s.replace(m[0], ' ') }; }
+  m = s.match(/gain (\d+) life/i);
+  if (m) return { effect: { kind: 'gainlife', amount: parseInt(m[1], 10) }, rest: s.replace(m[0], ' ') };
+  m = s.match(/deals (\d+) damage to (any target|target creature|target player|target opponent)/i);
+  if (m) {
+    const t = m[2].toLowerCase();
+    return { effect: { kind: 'damage', amount: parseInt(m[1], 10), target: t === 'any target' ? 'any' : (t === 'target creature' ? 'creature' : 'player') }, rest: s.replace(m[0], ' ') };
+  }
+  m = s.match(/create (\d+|a|an|one|two|three|four|five) (\d+)\/(\d+) ([a-z ]*?)creature tokens?/i);
+  if (m && !/for each/i.test(m[4])) {
+    const n = playNumWord(m[1]);
+    if (n) {
+      const words = m[4].trim().split(/\s+/).filter(Boolean);
+      const type = words.length ? words[words.length - 1] : '';
+      return { effect: { kind: 'token', n: n, p: parseInt(m[2], 10), t: parseInt(m[3], 10), tokenName: type ? type.charAt(0).toUpperCase() + type.slice(1) : 'Token' }, rest: s.replace(m[0], ' ') };
+    }
+  }
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) return { effect: { kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }, rest: s.replace(m[0], ' ') }; }
+  return null;
+}
+
+const PLAY_STEP_TRIGGERS = [
+  { re: /^at the beginning of your upkeep\b/i, when: 'upkeep', scope: 'yours' },
+  { re: /^at the beginning of each (?:player's )?upkeep\b/i, when: 'upkeep', scope: 'each' },
+  { re: /^at the beginning of your draw step\b/i, when: 'draw', scope: 'yours' },
+  { re: /^at the beginning of each player's draw step\b/i, when: 'draw', scope: 'each' },
+  { re: /^at the beginning of combat on your turn\b/i, when: 'combat', scope: 'yours' },
+  { re: /^at the beginning of each combat\b/i, when: 'combat', scope: 'each' },
+  { re: /^at the beginning of your end step\b/i, when: 'endstep', scope: 'yours' },
+  { re: /^at the beginning of (?:the|each) end step\b/i, when: 'endstep', scope: 'each' },
+  { re: /^at the beginning of each player's end step\b/i, when: 'endstep', scope: 'each' },
+  { re: /^at end of combat\b/i, when: 'endcombat', scope: 'each' }
+];
+
+/* Read a card's step triggers ("At the beginning of your upkeep,
+   …" and friends). Returns [{ when, scope, effect, partial,
+   optional, sentence }]: effect is the one simple parsed effect
+   (null when the trigger's text is beyond the simple shapes, or
+   the trigger is optional — "you may" triggers are never
+   auto-run); partial means an effect was parsed but part of the
+   clause was not, so the engine resolves what it parsed and logs
+   a note about the rest. scope 'yours' fires only on the
+   controller's own turn step; 'each' fires on every player's. */
+function playParseStepTrigger(card) {
+  if (!card) return [];
+  const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
+  if (!text) return [];
+  const sentences = text.match(/[^.]+\./g) || [text];
+  const out = [];
+  sentences.forEach(rawS => {
+    const s = rawS.trim();
+    for (let i = 0; i < PLAY_STEP_TRIGGERS.length; i++) {
+      const p = PLAY_STEP_TRIGGERS[i];
+      const m = s.match(p.re);
+      if (!m) continue;
+      const clause = s.slice(m[0].length).replace(/^[\s,]+/, '').replace(/\.$/, '').trim();
+      if (/you may/i.test(s)) { out.push({ when: p.when, scope: p.scope, effect: null, partial: false, optional: true, sentence: s }); return; }
+      const parsed = playParseTriggerEffectText(clause);
+      if (!parsed) { out.push({ when: p.when, scope: p.scope, effect: null, partial: false, optional: false, sentence: s }); return; }
+      const filler = parsed.rest.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
+      out.push({ when: p.when, scope: p.scope, effect: parsed.effect, partial: filler.length > 3, optional: false, sentence: s });
+      return;
+    }
+  });
+  return out;
+}
+
+function playEffectNeedsTarget(e) {
+  return !!e && (e.kind === 'damage' || (e.kind === 'counters' && e.target === 'creature'));
+}
+
+function playDescribeEffect(e) {
+  if (!e) return 'a trigger';
+  if (e.kind === 'draw') return 'draw ' + e.n + ' card' + (e.n > 1 ? 's' : '');
+  if (e.kind === 'gainlife') return 'gain ' + e.amount + ' life';
+  if (e.kind === 'damage') return 'deal ' + e.amount + ' damage';
+  if (e.kind === 'token') return 'create ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '');
+  if (e.kind === 'counters') return 'put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '');
+  if (e.kind === 'look' || e.kind === 'scry') return (e.kind === 'look' ? 'look at' : 'scry') + ' the top ' + e.n;
+  return 'an effect';
+}
+
+/* Does a legal target exist anywhere for this stack item's
+   targeted effect? Checked before pausing for the human, so a
+   trigger with no legal target is removed with a note instead of
+   soft-locking the game. */
+function playTriggerHasLegalTarget(G, item) {
+  const eff = (item.effects || []).find(playEffectNeedsTarget);
+  if (!eff) return true;
+  if (eff.kind === 'damage' && eff.target !== 'creature') return true; // a player is always there
+  return ['you', 'ai'].some(w => G.players[w].battlefield.some(pm => pm.card.isCreature));
+}
+
+/* The AI's target for one of its own stack triggers: damage at
+   the biggest enemy creature it can kill, else at the enemy
+   player; counters on its own biggest creature. Mirrors
+   playAiEtbTarget. Returns null when there is no legal target. */
+function playAiTriggerTarget(G, who, effects) {
+  const eff = (effects || []).find(playEffectNeedsTarget);
+  if (!eff) return null;
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  if (eff.kind === 'counters') {
+    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature)
+      .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
+    return own ? { kind: 'perm', player: who, permId: own.id } : null;
+  }
+  if (eff.target === 'player') return { kind: 'player', player: foeKey };
+  const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature && playEffToughness(pm) <= eff.amount)
+    .sort((a, b) => playEffPower(b) - playEffPower(a));
+  if (victims.length) return { kind: 'perm', player: foeKey, permId: victims[0].id };
+  if (eff.target === 'any') return { kind: 'player', player: foeKey };
+  return null;
+}
+
+/* Resolve one trigger item's effects, in the order they were
+   written on the card. */
+function playResolveTriggerEffects(G, item) {
+  const P = G.players[item.who];
+  (item.effects || []).forEach(e => {
+    if (e.kind === 'draw') {
+      playLog(G, item.label + ': ' + P.name + ' drew ' + e.n + ' card' + (e.n > 1 ? 's' : '') + '.');
+      playDraw(G, item.who, e.n);
+    } else if (e.kind === 'gainlife') {
+      P.life += e.amount;
+      playLog(G, item.label + ': ' + P.name + ' gained ' + e.amount + ' life (now ' + P.life + ').');
+    } else if (e.kind === 'damage') {
+      playApplyEffect(G, item.who, item.sourceCard, e, item.target);
+    } else if (e.kind === 'token') {
+      for (let i = 0; i < e.n; i++) P.battlefield.push(playNewPerm(G, playMakeTokenCard(e.p, e.t, e.tokenName)));
+      playLog(G, item.label + ' created ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '') + '.');
+    } else if (e.kind === 'counters') {
+      const tgt = e.target === 'self'
+        ? P.battlefield.find(x => x.id === item.sourcePermId)
+        : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+      if (tgt) {
+        tgt.counters += e.n;
+        playLog(G, item.label + ' put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on ' + tgt.card.name + '.');
+      } else {
+        playLog(G, item.label + ' fizzled — its target was already gone.');
+      }
+    } else if (e.kind === 'look' || e.kind === 'scry') {
+      if (item.who === 'you') {
+        G.pendingLook = { player: 'you', n: e.n, kind: e.kind, cardName: item.sourceName };
+        playLog(G, item.label + ': look at the top ' + e.n + ' cards of your library — send any of them to the bottom, the rest stay on top.');
+      } else {
+        playLog(G, item.label + ': ' + P.name + ' looked at the top ' + e.n + ' cards of its library and kept the order.');
+      }
+    }
+  });
+  if (item.partial) playLog(G, 'Part of ' + item.sourceName + '’s trigger is not auto-run — the rest is on the card text.');
+  playSweepDeaths(G);
+  playCheckEnd(G);
+}
+
+/* Resolve the top item of the stack (already popped by
+   playResolveStack). A spell item does what playCast used to do
+   after payment; a permanent spell's ETB triggers are pushed by
+   playEnterPermanent and resolve next, on top of the stack —
+   the correct order. */
+function playResolveStackItem(G, item) {
+  if (item.kind === 'trigger') { playResolveTriggerEffects(G, item); return; }
+  const who = item.who, card = item.card, P = G.players[who];
+  if (item.commander) {
+    const pm = playEnterPermanent(G, who, card, item.target);
+    pm.isCommander = true;
+    P.commanderPermId = pm.id;
+  } else if (item.isPerm) {
+    playEnterPermanent(G, who, card, item.target);
+    if (card.isPlaneswalker) playLog(G, 'Phase 1 note: planeswalkers just sit there for now — loyalty abilities are not in yet.');
+    if (item.effect.kind !== 'none' && !card.isCreature) playLog(G, 'Phase 1 note: ' + card.name + '’s ability is not auto-run yet — its text is on the card.');
+  } else {
+    if (item.effect.kind === 'none') {
+      playLog(G, card.name + ' has a complex effect — the game does not auto-resolve it, so it was cast for face value. Its text: ' + card.oracleText);
+    } else {
+      playApplyEffect(G, who, card, item.effect, item.target);
+    }
+    P.graveyard.push(card);
+  }
+  playSweepDeaths(G);
+  playCheckEnd(G);
+}
+
+/* Drain the stack. Returns 'done' when it emptied, 'target' when
+   it paused on G.pendingStackTarget (the item stays on top of the
+   stack), 'look' when it paused on G.pendingLook. AI-controlled
+   items get their targets chosen by the AI heuristic; an item
+   with no legal target is removed with a note. */
+function playResolveStack(G) {
+  if (!G.stack) G.stack = [];
+  while (G.stack.length && !G.winner) {
+    const item = G.stack[G.stack.length - 1];
+    if (item.needsTarget && !item.target) {
+      if (!playTriggerHasLegalTarget(G, item)) {
+        G.stack.pop();
+        playLog(G, item.label + ' was removed from the stack — it has no legal target.');
+        continue;
+      }
+      if (item.who === 'you') { G.pendingStackTarget = item; return 'target'; }
+      item.target = playAiTriggerTarget(G, item.who, item.effects);
+      if (!item.target) {
+        G.stack.pop();
+        playLog(G, item.label + ' was removed from the stack — it has no legal target.');
+        continue;
+      }
+    }
+    G.stack.pop();
+    if (G.pendingStackTarget === item) G.pendingStackTarget = null;
+    playResolveStackItem(G, item);
+    if (G.pendingStackTarget) return 'target';
+    if (G.pendingLook) return 'look';
+  }
+  if (G.winner) { G.stack.length = 0; G.pendingStackTarget = null; }
+  return 'done';
+}
+
+/* The human picked a target for the paused stack item: give it
+   the target and keep draining. */
+function playResolveStackTarget(G, target) {
+  const item = G.pendingStackTarget;
+  if (!item) return false;
+  item.target = target;
+  G.pendingStackTarget = null;
+  return playResolveStack(G);
+}
+
+const PLAY_STEP_LABELS = { upkeep: 'upkeep', draw: 'draw step', combat: 'beginning-of-combat', endstep: 'end step', endcombat: 'end-of-combat' };
+
+/* Collect the step triggers that fire at `when` right now, in
+   APNAP push order: the active player's triggers first (so the
+   other player's resolve first), each player's in battlefield
+   order. 'yours' triggers fire only for the active player (every
+   step in this engine belongs to the active player's turn);
+   'each' triggers fire for their controller whoever is active. */
+function playCollectStepTriggers(G, when) {
+  const other = G.active === 'you' ? 'ai' : 'you';
+  const found = [];
+  [G.active, other].forEach(who => {
+    G.players[who].battlefield.forEach(pm => {
+      playParseStepTrigger(pm.card).forEach(tr => {
+        if (tr.when !== when) return;
+        if (tr.scope === 'yours' && who !== G.active) return;
+        found.push({ who: who, pm: pm, tr: tr });
+      });
+    });
+  });
+  return found;
+}
+
+/* Put this step's triggers on the stack (APNAP) and drain it.
+   Triggers the engine cannot run (unparsed or optional) get a
+   manual-resolution note at the moment they would fire. */
+function playFireStepTriggers(G, when) {
+  const found = playCollectStepTriggers(G, when);
+  found.forEach(f => {
+    if (!f.tr.effect) {
+      playLog(G, f.pm.card.name + ' has a ' + PLAY_STEP_LABELS[when] + ' trigger the game does not auto-run — resolve it manually from the card text.');
+      return;
+    }
+    const item = {
+      kind: 'trigger', who: f.who, sourceName: f.pm.card.name, sourceCard: f.pm.card, sourcePermId: f.pm.id,
+      label: f.pm.card.name + '’s ' + PLAY_STEP_LABELS[when] + ' trigger',
+      effects: [f.tr.effect], target: null, partial: !!f.tr.partial
+    };
+    item.needsTarget = item.effects.some(playEffectNeedsTarget);
+    if (!G.stack) G.stack = [];
+    G.stack.push(item);
+    playLog(G, 'On the stack: ' + item.label + ' (' + playDescribeEffect(f.tr.effect) + ').');
+  });
+  if (found.length) playResolveStack(G);
+}
+
+/* The beginning-of-combat step: its triggers fire BEFORE any
+   attacker is declared. Returns true when resolution paused
+   (human target or look) so the caller can hold the step. */
+function playBeginCombat(G) {
+  G.step = 'begin-combat';
+  playLog(G, 'Beginning of combat step.');
+  playFireStepTriggers(G, 'combat');
+  return !!(G.pendingStackTarget || G.pendingLook);
+}
+
+/* The end step: its triggers fire here, before cleanup. Returns
+   true when resolution paused. */
+function playEndStep(G) {
+  G.step = 'end-step';
+  playLog(G, 'End step.');
+  playFireStepTriggers(G, 'endstep');
+  return !!(G.pendingStackTarget || G.pendingLook);
+}
+
+/* The cleanup step's removals (the discard to 7 happens just
+   before this, inside the same step — see the turn flows). If a
+   state-based check ends the game here, playCheckEnd says so;
+   anything that would trigger FROM cleanup itself is not parsed
+   in this batch and stays a manual note on the card, as before. */
+function playCleanupStep(G) {
+  G.step = 'cleanup';
+  playLog(G, 'Cleanup step — damage is removed and “until end of turn” effects end.');
+  playCleanup(G);
+  playCheckEnd(G);
+}
+
+/* The draw step: the active player draws (the first player skips
+   the game's first draw), THEN draw-step triggers fire. Pauses
+   set G.beginPaused = 'main1'. */
+function playDrawStep(G, who) {
+  const P = G.players[who];
+  G.step = 'draw';
+  const skipDraw = (who === 'you' && G.turn === 1);
+  playLog(G, skipDraw ? 'Draw step — the first player skips the first draw of the game.' : 'Draw step.');
+  if (!skipDraw) playDraw(G, who, 1);
+  if (!G.winner) {
+    playFireStepTriggers(G, 'draw');
+    if (G.pendingStackTarget || G.pendingLook) { G.beginPaused = 'main1'; return; }
+  }
+  G.beginPaused = null;
+  if (!G.winner) { G.step = 'main1'; playLog(G, 'First main phase.'); }
+}
+
+/* Resume a beginning phase that paused on a human target / look
+   (UI calls this once the stack has settled). */
+function playContinueBeginTurn(G) {
+  if (!G.beginPaused || G.winner) { G.beginPaused = null; return; }
+  const stage = G.beginPaused;
+  G.beginPaused = null;
+  if (stage === 'draw') playDrawStep(G, G.active);
+  else if (stage === 'main1' && !G.winner) { G.step = 'main1'; playLog(G, 'First main phase.'); }
+}
+
 /* A simple token creature card, in the same shape playNormalizeCard
    produces. Tokens are game pieces, never collection cards. */
 function playMakeTokenCard(p, t, typeName) {
@@ -9781,7 +10159,8 @@ function playMakeTokenCard(p, t, typeName) {
     power: p, toughness: t, image: '', imageLarge: '', colors: [],
     isLand: false, isCreature: true, isLegendary: false, isEquipment: false,
     isArtifact: false, isEnchantment: false, isInstant: false, isSorcery: false,
-    isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null
+    isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null,
+    firstStrike: false, doubleStrike: false
   };
 }
 
@@ -9858,7 +10237,9 @@ function playNewGame(youCards, aiCards, opts) {
   const G = {
     turn: 1, active: 'you', step: 'mulligan', winner: null, mode: commander ? 'commander' : 'regular',
     players: { you: playNewPlayer('You', youCards, life), ai: playNewPlayer('Practice AI', aiCards, life) },
-    log: [], seq: 1, mulliganUsed: false, pendingCombat: null, pendingLook: null
+    log: [], seq: 1, mulliganUsed: false, pendingCombat: null, pendingLook: null,
+    /* v66: the stack and the turn-structure pause/resume flags. */
+    stack: [], pendingStackTarget: null, beginPaused: null, aiStage: null, aiEndPaused: false
   };
   if (commander) {
     if (opts.youCommander) G.players.you.commandZone = opts.youCommander;
@@ -9896,15 +10277,26 @@ function playKeepHand(G) {
   playLog(G, 'You keep your hand. Your turn — main phase.');
 }
 
+/* The beginning phase, in its real order: untap step (nothing
+   can be played, no triggers), upkeep step (upkeep triggers fire
+   here, BEFORE the draw), draw step (playDrawStep). For the AI
+   this always runs straight through — its targets are chosen by
+   the AI heuristic. For the human it can pause on an upkeep
+   trigger's target or a look: G.beginPaused then says which stage
+   playContinueBeginTurn should run once the stack settles. */
 function playStartTurn(G, who) {
   const P = G.players[who];
   G.active = who;
+  playLog(G, '— Turn ' + G.turn + ': ' + P.name + ' —');
+  G.step = 'untap';
   P.battlefield.forEach(pm => { pm.tapped = false; pm.sick = false; });
   P.landsPlayed = 0;
-  playLog(G, '— Turn ' + G.turn + ': ' + P.name + ' —');
-  const skipDraw = (who === 'you' && G.turn === 1); // first player skips the first draw
-  if (!skipDraw) playDraw(G, who, 1);
-  if (who === 'you') G.step = 'main1';
+  playLog(G, 'Beginning phase · untap step — ' + P.name + ' untaps everything.');
+  G.step = 'upkeep';
+  playLog(G, 'Upkeep step.');
+  playFireStepTriggers(G, 'upkeep');
+  if (G.pendingStackTarget || G.pendingLook) { G.beginPaused = 'draw'; return; }
+  playDrawStep(G, who);
 }
 
 function playNewPerm(G, card) {
@@ -10154,40 +10546,41 @@ function playEnterPermanent(G, who, card, target) {
   const pm = playNewPerm(G, card);
   P.battlefield.push(pm);
   const etb = playParseEtb(card);
-  let lookSet = false;
+  /* "Enters with N +1/+1 counters" is not a trigger — it is a
+     replacement effect, so it applies as the permanent enters,
+     never touching the stack. */
+  const triggerEffects = [];
   etb.forEach(e => {
     if (e.kind === 'counters-self') {
       pm.counters += e.n;
       playLog(G, card.name + ' entered with ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on it.');
-    } else if (e.kind === 'counters') {
-      const tgt = e.target === 'self' ? pm : (target && target.kind === 'perm' ? G.players[target.player].battlefield.find(x => x.id === target.permId) : null);
-      if (tgt) {
-        tgt.counters += e.n;
-        playLog(G, card.name + ' put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on ' + tgt.card.name + '.');
-      }
-    } else if (e.kind === 'draw') {
-      playLog(G, card.name + '’s enter effect: ' + P.name + ' drew ' + e.n + ' card' + (e.n > 1 ? 's' : '') + '.');
-      playDraw(G, who, e.n);
-    } else if (e.kind === 'gainlife') {
-      P.life += e.amount;
-      playLog(G, card.name + '’s enter effect: ' + P.name + ' gained ' + e.amount + ' life (now ' + P.life + ').');
-    } else if (e.kind === 'damage') {
-      playApplyEffect(G, who, card, { kind: 'damage', amount: e.amount, target: e.target }, target);
-    } else if (e.kind === 'token') {
-      for (let i = 0; i < e.n; i++) P.battlefield.push(playNewPerm(G, playMakeTokenCard(e.p, e.t, e.tokenName)));
-      playLog(G, card.name + '’s enter effect created ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '') + '.');
-    } else if ((e.kind === 'look' || e.kind === 'scry') && !lookSet) {
-      lookSet = true;
-      if (who === 'you') {
-        G.pendingLook = { player: 'you', n: e.n, kind: e.kind, cardName: card.name };
-        playLog(G, card.name + '’s enter effect: look at the top ' + e.n + ' cards of your library — send any of them to the bottom, the rest stay on top. (Any further instructions on the card, like revealing one to your hand, are manual — tap the card to read it.)');
-      } else {
-        playLog(G, card.name + '’s enter effect: ' + P.name + ' looked at the top ' + e.n + ' cards of its library and kept the order.');
-      }
+    } else if (e.kind === 'counters' && e.target === 'self') {
+      pm.counters += e.n;
+      playLog(G, card.name + ' put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on itself as it entered.');
+    } else if ((e.kind === 'look' || e.kind === 'scry') && triggerEffects.some(x => x.kind === 'look' || x.kind === 'scry')) {
+      /* a second look/scry in the same trigger stays folded into
+         the first, as before */
+    } else {
+      triggerEffects.push(e);
     }
   });
+  /* v66: the rest of the ETB trigger goes ON THE STACK as one
+     trigger item (its effects resolve in card order when the
+     stack drains — the caller drains). The target the caster
+     chose before casting (the v61 flow) rides along on it. */
+  if (triggerEffects.length) {
+    const item = {
+      kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: pm.id,
+      label: card.name + '’s enter-the-battlefield trigger',
+      effects: triggerEffects, target: target || null, partial: false
+    };
+    item.needsTarget = !item.target && item.effects.some(playEffectNeedsTarget);
+    if (!G.stack) G.stack = [];
+    G.stack.push(item);
+    playLog(G, 'On the stack: ' + item.label + ' (' + triggerEffects.map(playDescribeEffect).join(', ') + ').');
+  }
   if (!etb.length && playHasEtbText(card)) {
-    playLog(G, card.name + ' has an enter-the-battlefield trigger Phase 1.5 does not auto-run — resolve it manually from the card text.');
+    playLog(G, card.name + ' has an enter-the-battlefield trigger the game does not auto-run — resolve it manually from the card text.');
   }
   playRefreshEquip(G);
   return pm;
@@ -10209,20 +10602,16 @@ function playCast(G, who, handIdx, target) {
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + '.' };
   P.hand.splice(handIdx, 1);
   playLog(G, P.name + ' cast ' + card.name + pay.desc + '.');
-  if (isPerm) {
-    playEnterPermanent(G, who, card, target);
-    if (card.isPlaneswalker) playLog(G, 'Phase 1 note: planeswalkers just sit there for now — loyalty abilities are not in yet.');
-    if (effect.kind !== 'none' && !card.isCreature) playLog(G, 'Phase 1 note: ' + card.name + '’s ability is not auto-run yet — its text is on the card.');
-  } else {
-    if (effect.kind === 'none') {
-      playLog(G, card.name + ' has a complex effect — Phase 1 does not auto-resolve it, so it was cast for face value. Its text: ' + card.oracleText);
-    } else {
-      playApplyEffect(G, who, card, effect, target);
-    }
-    P.graveyard.push(card);
-  }
-  playSweepDeaths(G);
-  playCheckEnd(G);
+  /* v66: the spell goes on the stack and resolves from there
+     (immediately, when nothing else is pending). Its ETB trigger,
+     if any, is pushed by playEnterPermanent during resolution and
+     resolves on top of the stack, after the spell itself. */
+  if (!G.stack) G.stack = [];
+  G.stack.push({
+    kind: 'spell', who: who, card: card, effect: effect, target: target || null,
+    isPerm: isPerm, commander: false, label: card.name
+  });
+  playResolveStack(G);
   return { ok: true, effect: effect };
 }
 
@@ -10291,11 +10680,14 @@ function playCastCommander(G, who, target) {
   P.commandZone = null;
   P.commanderCasts++;
   playLog(G, P.name + ' cast their commander ' + card.name + ' from the command zone' + (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
-  const pm = playEnterPermanent(G, who, card, target);
-  pm.isCommander = true;
-  P.commanderPermId = pm.id;
-  playSweepDeaths(G);
-  playCheckEnd(G);
+  /* v66: through the stack, like any other spell (the commander
+     flag rides on the item; resolution marks the permanent). */
+  if (!G.stack) G.stack = [];
+  G.stack.push({
+    kind: 'spell', who: who, card: card, effect: { kind: 'none' }, target: target || null,
+    isPerm: true, commander: true, label: card.name
+  });
+  playResolveStack(G);
   return { ok: true };
 }
 
@@ -10360,6 +10752,9 @@ function playApplyLook(G, bottomPositions) {
   G.pendingLook = null;
   playLog(G, P.name + ' looked at the top ' + shown.length + ' card' + (shown.length > 1 ? 's' : '') +
     (bottomed.length ? ' and put ' + bottomed.length + ' on the bottom of the library.' : ' and kept them all on top.'));
+  /* v66: a look can pause the stack mid-drain — resume it now
+     that the ordering is settled. */
+  playResolveStack(G);
   return true;
 }
 
@@ -10380,8 +10775,52 @@ function playDeclareAttackers(G, who, permIds) {
 }
 
 /* blocks: {blockerPermId: attackerPermId}. One blocker per attacker
-   is honoured in Phase 1; extra blockers on the same attacker watch
-   (all damage still goes to the first blocker). */
+   is honoured; extra blockers on the same attacker watch (all
+   damage still goes to the first blocker).
+   v66: combat damage resolves in the real two steps. FIRST the
+   first strike step — only creatures with first strike or double
+   strike deal damage; anything that dies is removed before the
+   regular step and deals no damage there. THEN the regular step —
+   surviving creatures without first strike deal theirs, and
+   double strikers deal again. A blocked attacker whose blocker
+   died in the first step deals nothing in the regular step (it is
+   still blocked; trample is batch 3). Creatures stay flagged
+   "attacking" until the cleanup step, as the rules have it. */
+function playDealsStrike(card, firstStep) {
+  const fs = !!(card && card.firstStrike), ds = !!(card && card.doubleStrike);
+  return firstStep ? (fs || ds) : (!fs || ds);
+}
+
+function playCombatDamageStep(G, pc, firstStep) {
+  const A = G.players[pc.attacker], D = G.players[pc.defender];
+  const attackers = pc.attackers.map(id => A.battlefield.find(pm => pm.id === id)).filter(Boolean);
+  attackers.forEach(a => {
+    const deals = playDealsStrike(a.card, firstStep);
+    const b = pc.blockerByAttacker[a.id];
+    const bAlive = !!b && D.battlefield.indexOf(b) >= 0;
+    if (!b) {
+      if (deals) {
+        D.life -= playEffPower(a);
+        playLog(G, a.card.name + ' hit ' + D.name + ' for ' + playEffPower(a) + ' (' + D.life + ' life left).');
+        if (a.isCommander && G.mode === 'commander') {
+          D.cmdrDmgFrom[pc.attacker] = (D.cmdrDmgFrom[pc.attacker] || 0) + playEffPower(a);
+          playLog(G, 'Commander damage: ' + D.name + ' has taken ' + D.cmdrDmgFrom[pc.attacker] + ' from ' + a.card.name + ' (21 loses the game).');
+        }
+      }
+    } else if (bAlive) {
+      if (deals) {
+        b.damage += playEffPower(a);
+        playLog(G, a.card.name + ' dealt ' + playEffPower(a) + ' damage to ' + b.card.name + '.');
+      }
+      if (playDealsStrike(b.card, firstStep)) {
+        a.damage += playEffPower(b);
+        playLog(G, b.card.name + ' dealt ' + playEffPower(b) + ' damage back to ' + a.card.name + '.');
+      }
+    }
+    /* blocked, but the blocker is gone: no damage without trample */
+  });
+}
+
 function playResolveCombat(G, blocks) {
   const pc = G.pendingCombat;
   if (!pc) return { ok: false, reason: 'No combat to resolve.' };
@@ -10394,24 +10833,26 @@ function playResolveCombat(G, blocks) {
     const a = attackers.find(pm => pm.id === Number(blocks[bid]));
     if (b && a && b.card.isCreature && !b.tapped && !blockerByAttacker[a.id]) blockerByAttacker[a.id] = b;
   });
-  attackers.forEach(a => {
-    const b = blockerByAttacker[a.id];
-    if (!b) {
-      D.life -= playEffPower(a);
-      playLog(G, a.card.name + ' hit ' + D.name + ' for ' + playEffPower(a) + ' (' + D.life + ' life left).');
-      if (a.isCommander && G.mode === 'commander') {
-        D.cmdrDmgFrom[pc.attacker] = (D.cmdrDmgFrom[pc.attacker] || 0) + playEffPower(a);
-        playLog(G, 'Commander damage: ' + D.name + ' has taken ' + D.cmdrDmgFrom[pc.attacker] + ' from ' + a.card.name + ' (21 loses the game).');
-      }
-    } else {
-      b.damage += playEffPower(a);
-      a.damage += playEffPower(b);
-      playLog(G, b.card.name + ' blocked ' + a.card.name + '.');
-    }
-    a.attacking = false;
+  pc.blockerByAttacker = blockerByAttacker;
+  Object.keys(blockerByAttacker).forEach(aid => {
+    playLog(G, blockerByAttacker[aid].card.name + ' blocks ' + A.battlefield.find(pm => pm.id === Number(aid)).card.name + '.');
   });
-  G.pendingCombat = null;
+  G.step = 'first-strike';
+  playLog(G, 'First strike combat damage step — only first strike and double strike creatures deal damage.');
+  playCombatDamageStep(G, pc, true);
   playSweepDeaths(G);
+  if (!G.winner) {
+    G.step = 'combat-damage';
+    playLog(G, 'Regular combat damage step — the surviving creatures without first strike deal damage; double strikers deal again.');
+    playCombatDamageStep(G, pc, false);
+    playSweepDeaths(G);
+  }
+  G.pendingCombat = null;
+  if (!G.winner) {
+    G.step = 'end-combat';
+    playLog(G, 'End of combat step.');
+    playFireStepTriggers(G, 'endcombat');
+  }
   playCheckEnd(G);
   return { ok: true };
 }
@@ -10539,40 +10980,78 @@ function playAiChooseAttackers(G) {
   }).map(pm => pm.id);
 }
 
-/* Runs the AI's untap/draw, first main and attack declaration.
-   Returns 'blockers' when the human must assign blockers (state.step
-   is 'blockers'), otherwise 'done'. */
+/* Runs the AI's turn up to its attack declaration, through the
+   same step structure as the human's: beginning phase (inside
+   playStartTurn), first main, beginning of combat (its triggers
+   fire BEFORE attackers are declared), declare attackers.
+   Returns 'blockers' when the human must assign blockers
+   (G.step is 'blockers'), 'paused' when a HUMAN-controlled
+   trigger is waiting on its target / a look (the UI resumes with
+   playAiRunTurn once the stack settles), otherwise 'done'.
+   Staged on G.aiStage so a paused turn resumes where it stopped. */
 function playAiBeginTurn(G) {
-  playStartTurn(G, 'ai');
-  if (G.winner) return 'done';
-  playAiMain(G, 'ai');
-  if (G.winner) return 'done';
-  const atk = playAiChooseAttackers(G);
-  if (atk.length) {
-    playDeclareAttackers(G, 'ai', atk);
-    G.step = 'blockers';
-    return 'blockers';
+  if (!G.aiStage) G.aiStage = 'start';
+  return playAiRunTurn(G);
+}
+
+function playAiRunTurn(G) {
+  if (G.winner) { G.aiStage = null; return 'done'; }
+  if (G.aiStage === 'start') {
+    playStartTurn(G, 'ai');
+    if (G.pendingStackTarget || G.pendingLook || G.beginPaused) return 'paused';
+    if (G.winner) { G.aiStage = null; return 'done'; }
+    G.aiStage = 'main1';
+  }
+  if (G.aiStage === 'main1') {
+    playAiMain(G, 'ai');
+    if (G.winner) { G.aiStage = null; return 'done'; }
+    if (playBeginCombat(G)) return 'paused';
+    G.aiStage = 'attack';
+  }
+  if (G.aiStage === 'attack') {
+    G.aiStage = null;
+    const atk = playAiChooseAttackers(G);
+    if (atk.length) {
+      playDeclareAttackers(G, 'ai', atk);
+      G.step = 'blockers';
+      return 'blockers';
+    }
   }
   return 'done';
 }
 
 /* After combat (or when there was none): the AI's second main,
-   discard down to 7, cleanup, and the human's next turn begins. */
+   end step (its triggers fire), cleanup step (discard down to 7
+   first, then damage and "until end of turn" effects clear), and
+   the human's next turn begins through its own beginning phase.
+   Returns 'paused' when a human-controlled end-step trigger is
+   waiting on its target / a look (G.aiEndPaused; call again once
+   the stack settles), otherwise 'done'. */
 function playAiFinishTurn(G) {
-  if (!G.winner) {
+  if (!G.winner && !G.aiEndPaused) {
+    G.step = 'main2';
+    playLog(G, 'Second main phase.');
     playAiMain(G, 'ai');
+    if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
+  }
+  G.aiEndPaused = false;
+  if (!G.winner) {
+    G.step = 'cleanup';
     const P = G.players.ai;
     while (P.hand.length > 7) {
       let idx = P.hand.findIndex(c => c.isLand);
       if (idx < 0) idx = P.hand.reduce((bi, c, i) => (c.cmc > P.hand[bi].cmc ? i : bi), 0);
       playDiscard(G, 'ai', idx);
     }
+    playCleanupStep(G);
+  } else {
+    playCleanup(G);
   }
-  playCleanup(G);
   if (!G.winner) {
     G.turn++;
     playStartTurn(G, 'you');
   }
+  return 'done';
 }
 
 /* v63: hand-grid tile sizing — pure arithmetic (no DOM) so the
@@ -10608,7 +11087,21 @@ function playHandTileWidth(n, innerW, handH, labelH) {
 const playUI = {
   game: null, selHand: -1, attackers: new Set(), blocks: {},
   selBlocker: null, pendingCast: null, deckSizeNote: '', busy: false,
-  selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {}
+  selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {},
+  /* v66: what to do once a paused stack fully settles
+     ('attackers' after begin-combat triggers, 'end-turn' after
+     end-step triggers, 'after-blocks' / 'to-main2' after combat). */
+  afterStack: null
+};
+
+/* v66: plain-language names for the game's steps, shown in the
+   pinned turn line so Jakson can watch the order working. */
+const PLAY_UI_STEP_LABELS = {
+  mulligan: 'Opening hand', untap: 'Untap step', upkeep: 'Upkeep step', draw: 'Draw step',
+  main1: 'First main phase', 'begin-combat': 'Beginning of combat', attackers: 'Declare attackers',
+  blockers: 'Declare blockers', 'first-strike': 'First strike damage', 'combat-damage': 'Combat damage',
+  'end-combat': 'End of combat', main2: 'Second main phase', 'end-step': 'End step',
+  cleanup: 'Cleanup step', discard: 'Cleanup — discard down to 7', ai: 'Practice AI is playing'
 };
 
 /* The practice opponent's commander in Commander mode: one simple
@@ -11087,8 +11580,14 @@ function renderPlay() {
   renderPlayLook();
   /* v62: play-mid lives in the pinned top bar now, so it carries only
      the turn line; the long deck-size note was pushed into the game
-     log once at start (see playStartGame). */
-  $('#play-mid').innerHTML = '<span class="play-turn">Turn ' + G.turn + ' — ' + (G.step === 'over' ? 'game over' : (G.active === 'you' ? 'your turn' : 'Practice AI’s turn')) + '</span>';
+     log once at start (see playStartGame).
+     v66: the turn line also names the current phase/step, so the
+     turn structure is visible as it runs, plus a compact stack
+     indicator while anything sits on the stack. */
+  $('#play-mid').innerHTML = '<span class="play-turn">Turn ' + G.turn + ' — ' +
+    (G.step === 'over' ? 'game over' : (G.active === 'you' ? 'your turn' : 'Practice AI’s turn')) +
+    (G.step !== 'over' && PLAY_UI_STEP_LABELS[G.step] ? ' · ' + PLAY_UI_STEP_LABELS[G.step] : '') +
+    (G.stack && G.stack.length ? ' · ⧉ Stack: ' + G.stack.length : '') + '</span>';
   const hand = $('#play-hand');
   /* v63: the hand is a wrapped grid — size its tiles from the hand
      count and the live viewport so every card stays visible at
@@ -11123,7 +11622,21 @@ function renderPlayActions() {
   if (!G || !box) return;
   const you = G.players.you;
   let html = '';
-  if (G.step === 'over') {
+  /* v66: while anything sits on the stack, say so (top first —
+     the top is what resolves next). */
+  const stackHtml = (G.stack && G.stack.length)
+    ? '<p class="muted small">⧉ <strong>Stack</strong> (resolves top first): ' +
+      G.stack.slice().reverse().map(it => esc(it.label)).join(' · ') + '</p>'
+    : '';
+  if (G.pendingStackTarget) {
+    /* v66: a trigger of YOURS is on the stack waiting for its
+       target — this outranks every other action panel. */
+    const it = G.pendingStackTarget;
+    const eff = (it.effects || []).find(playEffectNeedsTarget);
+    html = '<p><strong>' + esc(it.label) + '</strong> is on the stack and needs a target — tap ' +
+      (eff && eff.kind === 'counters' ? 'a creature to put the counter' + (eff.n > 1 ? 's' : '') + ' on.' :
+        eff && eff.target === 'creature' ? 'a creature.' : 'a creature or a player’s life total (tap a name bar).') + '</p>';
+  } else if (G.step === 'over') {
     html = '<p class="play-result">' + (G.winner === 'you' ? '🏆 You win!' : 'The Practice AI wins this one.') + '</p>' +
       '<button type="button" class="btn btn-accent" data-pact="btn" data-act="again">Back to deck choice</button>';
   } else if (G.step === 'mulligan') {
@@ -11148,6 +11661,11 @@ function renderPlayActions() {
     html = '<p>You have ' + you.hand.length + ' cards — tap ' + (you.hand.length - 7) + ' to discard down to 7.</p>';
   } else if (G.step === 'ai') {
     html = '<p>The Practice AI is playing…</p>';
+  } else if (['untap', 'upkeep', 'draw', 'begin-combat', 'end-step', 'cleanup', 'first-strike', 'combat-damage', 'end-combat'].indexOf(G.step) >= 0) {
+    /* v66: transient steps rest here only while a target or a
+       look is being chosen (handled above / in the look panel);
+       otherwise they pass in the log. */
+    html = '<p class="muted">' + (PLAY_UI_STEP_LABELS[G.step] || 'Playing') + '…</p>';
   } else { // main1 / main2
     if (G.pendingLook) {
       html = '<p>Finish the look at the top of your library first — use the panel above your hand.</p>';
@@ -11216,28 +11734,42 @@ function renderPlayActions() {
         '<button type="button" class="btn" data-pact="btn" data-act="end-turn">End turn →</button></div>';
     }
   }
-  box.innerHTML = html;
+  box.innerHTML = stackHtml + html;
 }
 
 /* ---------- game flow (UI side) ---------- */
+/* v66: run the AI's turn from wherever it currently is, handling
+   the pauses the step structure can produce (a human-controlled
+   trigger waiting on its target or a look — the prompt is already
+   on screen; playAfterStack resumes from there). */
+function playRunAiTurn() {
+  const G = playUI.game;
+  if (!G || G.winner) { renderPlay(); return; }
+  const r = playAiBeginTurn(G);
+  if (G.winner) { renderPlay(); return; }
+  if (r === 'paused') { renderPlay(); return; }
+  if (r === 'blockers') {
+    playUI.blocks = {}; playUI.selBlocker = null;
+    renderPlay();
+  } else {
+    playAiFinishTurn(G);
+    renderPlay();
+  }
+}
+
+/* v66: the human's cleanup step (any discard already happened in
+   the discard step just before), then the AI's whole turn. */
 function playFinishHumanTurn() {
   const G = playUI.game;
   if (!G || G.winner) { renderPlay(); return; }
-  playCleanup(G);
+  playCleanupStep(G);
+  if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
   playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
-    const r = playAiBeginTurn(G);
-    if (G.winner) { renderPlay(); return; }
-    if (r === 'blockers') {
-      playUI.blocks = {}; playUI.selBlocker = null;
-      renderPlay();
-    } else {
-      playAiFinishTurn(G);
-      renderPlay();
-    }
+    playRunAiTurn();
   }, 650);
 }
 
@@ -11251,6 +11783,54 @@ function playAfterBlocks() {
     playAiFinishTurn(G);
     renderPlay();
   }, 650);
+}
+
+/* v66: after end-step triggers settle, the rest of ending the
+   turn: discard down to 7 first (that IS the cleanup step's first
+   job), then the cleanup removals and the AI's turn. */
+function playProceedEndTurn() {
+  const G = playUI.game;
+  if (!G) return;
+  if (G.winner) { renderPlay(); return; }
+  if (G.players.you.hand.length > 7) { G.step = 'discard'; renderPlay(); return; }
+  playFinishHumanTurn();
+}
+
+/* v66: called whenever something that can pause the stack is
+   settled (a stack target chosen, a look finished). If the stack
+   still has work or another pause, just re-render; otherwise run
+   whichever continuation the pause interrupted. */
+function playAfterStack() {
+  const G = playUI.game;
+  if (!G) return;
+  if (G.pendingLook || G.pendingStackTarget || (G.stack && G.stack.length)) { renderPlay(); return; }
+  if (G.beginPaused) {
+    playContinueBeginTurn(G);
+    if (G.pendingStackTarget || G.pendingLook) { renderPlay(); return; }
+    if (G.active === 'you') { renderPlay(); return; }
+    /* the AI's beginning phase just finished — move its stage
+       past 'start' so playRunAiTurn does not run the phase twice. */
+    if (G.aiStage === 'start') G.aiStage = 'main1';
+  }
+  if (G.aiEndPaused) { playAiFinishTurn(G); renderPlay(); return; }
+  if (G.aiStage) { playRunAiTurn(); return; }
+  const cont = playUI.afterStack;
+  playUI.afterStack = null;
+  if (cont === 'attackers') {
+    G.step = 'attackers';
+    playUI.attackers = new Set();
+    playUI.selHand = -1;
+    renderPlay();
+    return;
+  }
+  if (cont === 'end-turn') { playProceedEndTurn(); return; }
+  if (cont === 'after-blocks') { playAfterBlocks(); return; }
+  if (cont === 'to-main2') {
+    if (!G.winner) { G.step = 'main2'; playLog(G, 'Second main phase.'); }
+    renderPlay();
+    return;
+  }
+  renderPlay();
 }
 
 function playZoom(card) {
@@ -11292,6 +11872,18 @@ function playHandlePermTap(side, pid) {
   if (!G) return;
   const owner = G.players[side];
   const pm = owner.battlefield.find(x => x.id === pid);
+  /* v66: a paused stack trigger of yours outranks everything —
+     a creature tap is its target. */
+  if (G.pendingStackTarget) {
+    const eff = (G.pendingStackTarget.effects || []).find(playEffectNeedsTarget);
+    if (pm && pm.card.isCreature && eff && (eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any')) {
+      playResolveStackTarget(G, { kind: 'perm', player: side, permId: pid });
+      playAfterStack();
+    } else {
+      showNotice('That trigger needs a creature target.', 3500);
+    }
+    return;
+  }
   if (playUI.pendingCast) {
     const eff = playUI.pendingCast.effect;
     if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.'); return; }
@@ -11343,7 +11935,19 @@ function playHandlePermTap(side, pid) {
 
 function playHandlePlayerTap(side) {
   const G = playUI.game;
-  if (!G || !playUI.pendingCast) return;
+  if (!G) return;
+  /* v66: a player tap can be the target of a paused stack trigger. */
+  if (G.pendingStackTarget) {
+    const eff = (G.pendingStackTarget.effects || []).find(playEffectNeedsTarget);
+    if (eff && eff.kind === 'damage' && (eff.target === 'any' || eff.target === 'player')) {
+      playResolveStackTarget(G, { kind: 'player', player: side });
+      playAfterStack();
+    } else {
+      showNotice('That trigger can’t target a player.', 3500);
+    }
+    return;
+  }
+  if (!playUI.pendingCast) return;
   const eff = playUI.pendingCast.effect;
   if (eff.kind !== 'damage' || (eff.target !== 'any' && eff.target !== 'player')) {
     showNotice('That can’t target a player.', 3500);
@@ -11444,14 +12048,19 @@ function playHandleButton(act) {
   if (act === 'look-done') {
     playApplyLook(G, Array.from(playUI.lookBottom));
     playUI.lookBottom = new Set();
-    renderPlay();
+    playAfterStack();
     return;
   }
   if (act === 'cancel-cast') { playUI.pendingCast = null; renderPlay(); return; }
   if (act === 'deselect') { playUI.selHand = -1; renderPlay(); return; }
   if (act === 'view-sel') { const c = playSelectedCard(); if (c) playZoom(c); return; }
-  if (act === 'go-combat') { G.step = 'attackers'; playUI.attackers = new Set(); playUI.selHand = -1; renderPlay(); return; }
-  if (act === 'no-attack') { G.step = 'main2'; renderPlay(); return; }
+  if (act === 'go-combat') {
+    /* v66: the beginning-of-combat step comes first — its
+       triggers fire (and settle) before attackers are declared. */
+    if (playBeginCombat(G)) { playUI.afterStack = 'attackers'; renderPlay(); return; }
+    G.step = 'attackers'; playUI.attackers = new Set(); playUI.selHand = -1; renderPlay(); return;
+  }
+  if (act === 'no-attack') { G.step = 'main2'; playLog(G, 'Second main phase.'); renderPlay(); return; }
   if (act === 'confirm-attack') {
     const res = playDeclareAttackers(G, 'you', Array.from(playUI.attackers));
     if (!res.ok) { showNotice(res.reason, 4000); return; }
@@ -11463,7 +12072,11 @@ function playHandleButton(act) {
     });
     playResolveCombat(G, blocks);
     playUI.attackers = new Set();
-    if (!G.winner) G.step = 'main2';
+    if (G.winner) { renderPlay(); return; }
+    /* an end-of-combat trigger of yours may be waiting on a target */
+    if (G.pendingStackTarget || G.pendingLook) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+    G.step = 'main2';
+    playLog(G, 'Second main phase.');
     renderPlay();
     return;
   }
@@ -11471,14 +12084,17 @@ function playHandleButton(act) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
   if (act === 'clear-block') { playUI.blocks = {}; playUI.selBlocker = null; renderPlay(); return; }
   if (act === 'end-turn') {
     playUI.selHand = -1; playUI.pendingCast = null;
-    if (you.hand.length > 7) { G.step = 'discard'; renderPlay(); return; }
-    playFinishHumanTurn();
+    /* v66: the end step comes first — its triggers fire (and
+       settle) before the cleanup step's discard. */
+    if (playEndStep(G)) { playUI.afterStack = 'end-turn'; renderPlay(); return; }
+    playProceedEndTurn();
     return;
   }
 }

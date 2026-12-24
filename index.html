@@ -370,7 +370,7 @@
           <p id="live-status" class="muted small"></p>
           <p id="live-ai-timing" class="muted small" hidden></p>
           <p id="live-ai-debug" class="muted small" hidden></p>
-          <p class="muted small">Spellbinder <span id="app-version-scanner">v65</span></p>
+          <p class="muted small">Spellbinder <span id="app-version-scanner">v66</span></p>
           <div id="live-stage" class="live-stage" hidden>
             <video id="live-video" playsinline muted></video>
             <div id="live-guide" class="live-guide"></div>
@@ -405,8 +405,9 @@
     </section>
 
 
-    <!-- Play (Package v64: Arena-style facing board; v63 hand grid +
-         compact chrome; v62 phone fixes; Phase 1.5): a solo practice duel against a
+    <!-- Play (Package v66: full turn structure + stack; v64
+         Arena-style facing board; v63 hand grid + compact chrome;
+         v62 phone fixes; Phase 1.5): a solo practice duel against a
          simple built-in AI, with decks built from your own
          collection. The game runs entirely in memory — it reads your
          decks and Main Collection and writes nothing back. While a
@@ -437,8 +438,17 @@
         <p id="play-setup-status" class="muted"></p>
         <button id="play-start" class="btn btn-accent" type="button">Start game</button>
         <h3 class="family-title">How it plays</h3>
-        <p class="muted small">Draw 7, one free mulligan to 6. Turn order: untap, draw, main phase, combat,
-          second main phase, end. Lands and mana rocks (Sol Ring, talismans, mana creatures…) tap automatically
+        <p class="muted small">Draw 7, one free mulligan to 6. Every turn runs the real turn structure, in
+          order: <strong>beginning phase</strong> (untap step, upkeep step, draw step), <strong>first main
+          phase</strong>, <strong>combat</strong> (beginning of combat, declare attackers, declare blockers,
+          a first strike damage step, the regular damage step, end of combat), <strong>second main
+          phase</strong>, and the <strong>ending phase</strong> (end step, then cleanup: discard down to 7,
+          damage comes off, “until end of turn” effects end). The step you are in shows in the top bar, and
+          every step leaves a line in the game log. “At the beginning of your upkeep…” and similar step
+          triggers fire at their real step. Spells and triggers go on a visible <strong>stack</strong>: if
+          several triggers fire at once they are ordered the real way (the player whose turn it is puts
+          theirs on first, so the other player’s resolve first), and a spell or trigger on its own resolves
+          straight away. Lands and mana rocks (Sol Ring, talismans, mana creatures…) tap automatically
           to pay for spells, each for the mana its text makes — a talisman’s coloured mana deals you its printed
           1 damage, and the log says so. Lands that say they enter tapped do — including the “unless you
           control…” ones the game can check from the board; a shockland enters tapped with a note instead of
@@ -446,9 +456,12 @@
           (direct damage, “destroy target creature”, small pumps, life gain, card draw), Equipment can be
           equipped for its equip cost, and simple “when this enters…” effects happen on their own — look at
           the top cards of your library, draw, gain life, damage, tokens, +1/+1 counters.</p>
-        <p class="muted small"><strong>Simplified for now:</strong> no casting spells during the AI’s turn, no
-          keyword abilities (flying, haste, trample, lifelink…), planeswalkers just sit there, X costs count
-          as 0, a commander always returns to the command zone when it dies (bounce/exile tricks are manual),
+        <p class="muted small"><strong>Simplified for now:</strong> there is no priority passing and the
+          Practice AI never responds to what you do — spells and triggers resolve as soon as they are on
+          their own on the stack. No casting spells during the AI’s turn, no keyword abilities yet except
+          first strike and double strike (flying, haste, trample, lifelink… are coming), planeswalkers just
+          sit there, X costs count as 0, a commander always returns to the command zone when it dies
+          (bounce/exile tricks are manual),
           and anything with complicated text is cast for its face value with a note in the game log — its full
           text is always one tap away. Nothing here changes your binders or decks; quitting throws the game
           away.</p>
@@ -622,7 +635,7 @@
 
         <button class="btn btn-accent" type="submit">Save profile</button>
         <p id="profile-status" class="muted"></p>
-        <p class="muted small">Spellbinder <span id="app-version-profile">v65</span></p>
+        <p class="muted small">Spellbinder <span id="app-version-profile">v66</span></p>
         <p id="profile-error" class="error" hidden></p>
       </form>
     </section>
