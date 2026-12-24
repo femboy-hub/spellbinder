@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v64'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v65'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9421,14 +9421,22 @@ async function onPhotoFile(file) {
    = 40 life, command zone, commander tax, 21 commander damage),
    Equipment with a working Equip action, and the simple common
    enter-the-battlefield triggers (look at the top N / scry, draw,
-   gain life, damage, simple tokens, +1/+1 counters). Remaining
-   simplifications (also stated in the Play tab itself): no
-   responses during the opponent's turn, no keyword abilities
-   (flying / haste / trample / lifelink …), planeswalkers enter but
-   do nothing, lands auto-tap to pay costs, X is paid as 0, and
-   anything whose text is not mechanically simple is cast for face
-   value with a "resolve manually" log note — the full oracle text
-   is always one tap away on the zoom view. */
+   gain life, damage, simple tokens, +1/+1 counters). v65 (Play
+   abilities batch 1) adds: lands entering tapped exactly as
+   printed (unconditional, plus the board-checkable "unless you
+   control …" conditions; shocklands enter tapped with a note —
+   life is never paid silently), and nonland mana — Sol Ring,
+   talismans and mana dorks pay costs through the same payment
+   planner as lands (summoning sickness applies to creature mana
+   sources, talisman coloured mana deals its printed damage, and
+   the damage is logged). Remaining simplifications (also stated
+   in the Play tab itself): no responses during the opponent's
+   turn, no keyword abilities (flying / haste / trample /
+   lifelink …), planeswalkers enter but do nothing, mana sources
+   auto-tap to pay costs, X is paid as 0, and anything whose text
+   is not mechanically simple is cast for face value with a
+   "resolve manually" log note — the full oracle text is always
+   one tap away on the zoom view. */
 
 /* PLAY-ENGINE-BEGIN — pure game logic: no DOM, no network, no
    Supabase. The build harness extracts this block verbatim from
@@ -9454,6 +9462,153 @@ function playParseManaCost(costStr) {
 }
 
 const PLAY_BASIC_MANA = { Plains: 'W', Island: 'U', Swamp: 'B', Mountain: 'R', Forest: 'G' };
+
+/* ---- v65 (Play abilities batch 1): enters-tapped + nonland mana ---- */
+
+/* Parse a land's "enters tapped" clause. Returns null when the land
+   has none. Otherwise { kind, exact, cond? }:
+   - 'always': the plain "This land enters tapped."
+   - 'shock': the shockland shape ("As ~ enters, you may pay 2
+     life. If you don't, it enters tapped." / "enters tapped unless
+     you pay 2 life"). The life payment is a CHOICE — the engine
+     never pays life silently, so these enter tapped with a log
+     note (see playEvalEntersTapped).
+   - 'conditional': "enters tapped unless you control …". When the
+     condition is one of the shapes playEvalEntersTapped can check
+     exactly from the board (land counts, basic-land counts, "a
+     [basic land type] or [basic land type]"), exact:true and cond
+     describes it; anything else (reveal-a-card conditions, "unless
+     you control a Cleric", …) is exact:false and the land enters
+     tapped — the printed main clause — with a log note. */
+function playParseEntersTapped(card) {
+  if (!card || !card.isLand) return null;
+  const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  const shockM = text.match(/you may pay (\d+) life/i);
+  if (shockM && /enters(?: the battlefield)? tapped/i.test(text)) {
+    return { kind: 'shock', exact: true, life: parseInt(shockM[1], 10) };
+  }
+  /* Reveal-a-card conditions ("As ~ enters, you may reveal a …
+     card from your hand. If you don't, it enters tapped.") are a
+     choice the engine does not make — printed default, with a
+     note. Caught before the plain-match below, which would
+     otherwise read the trailing "it enters tapped" as
+     unconditional and stay silent about the missed choice. */
+  if (/you may reveal/i.test(text) && /enters(?: the battlefield)? tapped/i.test(text)) {
+    return { kind: 'conditional', exact: false };
+  }
+  /* The self-reference may be the full name OR just the part
+     before the first comma ("Untaidake enters tapped." on
+     Untaidake, the Cloud Keeper) — try both. */
+  const fullName = String(card.name || '').split(' // ')[0];
+  const nameEsc = fullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const shortEsc = fullName.split(',')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp('(?:this (?:land|permanent)|' + nameEsc + '|' + shortEsc + ') enters(?: the battlefield)? tapped([^.]*)', 'i');
+  const m = text.match(re);
+  if (!m) return null;
+  const tail = (m[1] || '').trim();
+  if (!tail) return { kind: 'always', exact: true };
+  const tailShock = tail.match(/^unless you pay (\d+) life/i);
+  if (tailShock) return { kind: 'shock', exact: true, life: parseInt(tailShock[1], 10) };
+  const um = tail.match(/^unless you control (.+)$/i);
+  if (um) {
+    const what = um[1].trim();
+    const numWords = { one: 1, two: 2, three: 3, four: 4 };
+    let nm = what.match(/^(two|three|four) or more (.+)$/i);
+    if (nm) {
+      const n = numWords[nm[1].toLowerCase()], rest = nm[2].trim();
+      if (/^(other )?lands$/i.test(rest)) return { kind: 'conditional', exact: true, cond: { type: 'landCount', n: n } };
+      if (/^basic lands$/i.test(rest)) return { kind: 'conditional', exact: true, cond: { type: 'basicLandCount', n: n } };
+      return { kind: 'conditional', exact: false };
+    }
+    nm = what.match(/^(one|two|three) or fewer (.+)$/i);
+    if (nm) {
+      const n = numWords[nm[1].toLowerCase()], rest = nm[2].trim();
+      if (/^(other )?lands$/i.test(rest)) return { kind: 'conditional', exact: true, cond: { type: 'landCountMax', n: n } };
+      return { kind: 'conditional', exact: false };
+    }
+    const am = what.match(/^(?:a|an) (.+)$/i);
+    if (am) {
+      /* "an Island or a Swamp" — each listed type carries its own
+         article, so strip it per part before the single-word
+         check. */
+      const types = am[1].split(/\s+or\s+/i).map(s => s.trim().replace(/^(?:a|an) /i, ''));
+      if (types.length && types.every(t => t && !/\s/.test(t))) {
+        return { kind: 'conditional', exact: true, cond: { type: 'subtype', types: types } };
+      }
+    }
+    return { kind: 'conditional', exact: false };
+  }
+  return { kind: 'conditional', exact: false };
+}
+
+/* Evaluate a parsed enters-tapped clause against the live board
+   (the new land is NOT on the battlefield yet, so "other lands"
+   counts are exact). Returns { tapped, note }. */
+function playEvalEntersTapped(G, who, card) {
+  const parsed = card ? card.entersTapped : null;
+  if (!parsed) return { tapped: false, note: null };
+  const P = G.players[who];
+  if (parsed.kind === 'always') return { tapped: true, note: null };
+  if (parsed.kind === 'shock') {
+    const n = parsed.life || 2;
+    return { tapped: true, note: card.name + ' could have entered untapped by paying ' + n + ' life — the game never pays life silently, so it entered tapped. Pay the ' + n + ' life by hand if you want it untapped.' };
+  }
+  if (parsed.kind === 'conditional' && parsed.exact && parsed.cond) {
+    const c = parsed.cond;
+    const lands = P.battlefield.filter(pm => pm.card.isLand);
+    let ok = false;
+    if (c.type === 'landCount') ok = lands.length >= c.n;
+    else if (c.type === 'landCountMax') ok = lands.length <= c.n;
+    else if (c.type === 'basicLandCount') ok = lands.filter(pm => /\bBasic\b/.test(pm.card.typeLine)).length >= c.n;
+    else if (c.type === 'subtype') ok = P.battlefield.some(pm => c.types.some(t => pm.card.typeLine.indexOf(t) >= 0));
+    return { tapped: !ok, note: null };
+  }
+  return { tapped: true, note: card.name + ' has an enters-tapped condition the game does not auto-check — it entered tapped (the printed default).' };
+}
+
+/* Parse the plain "{T}: Add …" mana abilities of a NONLAND
+   permanent (Sol Ring, talismans, mana dorks, signets-without-a-
+   mana-cost…). Returns a list of options — one per way the
+   permanent can be tapped for mana: { mana: ['C','C'] } for symbol
+   runs, { anyColor: true } for "one mana of any color" (including
+   the commander's-colour-identity wording), each carrying
+   damage: N when the printed ability also deals that much damage
+   to its controller (the talismans' coloured mode). Abilities with
+   any additional cost ("{1}, {T}: Add …" signets, sacrifice
+   costs), variable amounts, or spend-only restrictions in the same
+   sentence are NOT claimed — they stay manual, exactly as before.
+   Lands don't use this: they pay through producedMana. */
+function playParseManaAbility(card) {
+  if (!card || card.isLand) return null;
+  const options = [];
+  String(card.oracleText || '').split('\n').forEach(rawLine => {
+    const line = rawLine.replace(/\s+/g, ' ').trim();
+    const m = line.match(/^\{T\}:\s*Add (.+)$/i);
+    if (!m) return;
+    let body = m[1].trim();
+    let damage = 0;
+    const dm = body.match(/deals (\d+) damage to you/i);
+    if (dm) damage = parseInt(dm[1], 10);
+    body = body.split('.')[0].trim(); // mana only; later sentences are riders, not mana
+    if (/spend this mana/i.test(body) || /for each/i.test(body)) return;
+    const parts = body.split(/\s+or\s+/i).map(s => s.trim()).filter(Boolean);
+    if (!parts.length) return;
+    const lineOptions = [];
+    let ok = true;
+    parts.forEach(part => {
+      if (/^one mana of any color/i.test(part)) { lineOptions.push({ anyColor: true, damage: damage }); return; }
+      const syms = part.match(/\{([WUBRGC])\}/g);
+      if (syms && part.replace(/\{[WUBRGC]\}/g, '').trim() === '') {
+        lineOptions.push({ mana: syms.map(s => s.slice(1, -1).toUpperCase()), damage: damage });
+        return;
+      }
+      ok = false;
+    });
+    if (ok) lineOptions.forEach(o => options.push(o));
+  });
+  return options.length ? options : null;
+}
 
 function playNormalizeCard(raw) {
   let face = raw || {};
@@ -9484,7 +9639,7 @@ function playNormalizeCard(raw) {
     }
   }
   const pw = parseInt(face.power, 10), tw = parseInt(face.toughness, 10);
-  return {
+  const norm = {
     name: face.name || 'Unknown card',
     manaCost: face.mana_cost || '',
     cost: playParseManaCost(face.mana_cost || ''),
@@ -9507,6 +9662,11 @@ function playNormalizeCard(raw) {
     isPlaneswalker: /\bPlaneswalker\b/.test(typeLine),
     producedMana: produced
   };
+  /* v65: the two batch-1 ability parses ride on the normalized
+     card so every payment / land-play path sees them. */
+  norm.entersTapped = playParseEntersTapped(norm);
+  norm.manaAbility = playParseManaAbility(norm);
+  return norm;
 }
 
 /* Conservative spell-effect reader: only effects that are the
@@ -9621,7 +9781,7 @@ function playMakeTokenCard(p, t, typeName) {
     power: p, toughness: t, image: '', imageLarge: '', colors: [],
     isLand: false, isCreature: true, isLegendary: false, isEquipment: false,
     isArtifact: false, isEnchantment: false, isInstant: false, isSorcery: false,
-    isPlaneswalker: false, producedMana: null, isToken: true
+    isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null
   };
 }
 
@@ -9800,40 +9960,169 @@ function playRemovePerm(G, who, pm, dest) {
   playRefreshEquip(G);
 }
 
-/* Auto-tap payment: each untapped land yields ONE mana of one colour
-   from its producedMana list. Returns the perms to tap, or null. */
-function playTryPay(P, cost) {
-  const sources = P.battlefield
-    .filter(pm => pm.card.isLand && !pm.tapped)
-    .map(pm => ({ pm: pm, options: (pm.card.producedMana && pm.card.producedMana.length) ? pm.card.producedMana.slice() : ['C'] }));
-  const used = new Array(sources.length).fill(null);
-  function assignPip(i) {
+/* ---- v65: payment with nonland mana sources ----
+   Every untapped permanent of P's that can be tapped for mana
+   right now, as { pm, options }: lands through their producedMana
+   (one mana of one listed colour, as always), nonlands through
+   their parsed "{T}: Add …" abilities — which may yield several
+   mana at once (Sol Ring's {C}{C}), a mana of any colour, or
+   coloured mana at the price of damage to the controller
+   (talismans). A creature with a mana ability that entered this
+   turn is summoning sick and cannot tap yet (a mana dork); a
+   non-creature artifact like Sol Ring can — that distinction is
+   the v60 live failure this fixes. Lands are tapped freely as
+   before, creature lands included (the engine has never made a
+   land wait). */
+function playManaSources(P) {
+  const sources = [];
+  P.battlefield.forEach(pm => {
+    if (pm.tapped) return;
+    if (pm.card.isLand) {
+      const cols = (pm.card.producedMana && pm.card.producedMana.length) ? pm.card.producedMana : ['C'];
+      sources.push({ pm: pm, options: cols.map(c => ({ mana: [c], damage: 0 })) });
+    } else if (pm.card.manaAbility && pm.card.manaAbility.length) {
+      if (pm.card.isCreature && pm.sick) return; // summoning-sick mana dork
+      sources.push({ pm: pm, options: pm.card.manaAbility });
+    }
+  });
+  return sources;
+}
+
+/* Work out how P could pay `cost`, or return null. The plan is
+   { taps: [{pm, option}], damage } — PURE: it taps nothing and
+   deals no damage; playPayCost performs it. Coloured pips are
+   settled first, preferring the least flexible source that can
+   pay each (an exact-colour single mana before a multi-mana
+   producer before an any-colour source; damage-free before
+   damaging), so coloured mana is kept for coloured costs and
+   colourless producers are spent first where legal. Leftover
+   mana from multi-mana producers, then the generic phase's picks
+   (damage-free, biggest and colourless producers first, any-
+   colour last), pay the generic part. Note a real Magic rule the
+   planner honours: "any color" mana is coloured mana — it can
+   never pay a {C} pip, which needs true colourless. */
+function playPlanPayment(P, cost) {
+  const sources = playManaSources(P);
+  const used = new Array(sources.length).fill(false);
+  const taps = [];
+  const pool = []; // mana units already produced by chosen taps ('*' = any colour, WUBRG only)
+  function unitsOf(opt) { return opt.anyColor ? ['*'] : opt.mana.slice(); }
+  function flexScore(opt, opts) {
+    if (opt.anyColor) return 90 + (opt.damage ? 100 : 0);
+    let score = opt.mana.length; // fewer units wasted = sooner
+    if (opt.mana.length === 1 && opts.indexOf(opt.mana[0]) >= 0) score = 0; // exact single
+    if (opt.damage) score += 100;
+    return score;
+  }
+  function payPip(i) {
     if (i >= cost.pips.length) return true;
     const opts = cost.pips[i];
-    for (let s = 0; s < sources.length; s++) {
-      if (used[s]) continue;
-      for (let k = 0; k < opts.length; k++) {
-        const col = opts[k];
-        if (sources[s].options.indexOf(col) >= 0) {
-          used[s] = col;
-          if (assignPip(i + 1)) return true;
-          used[s] = null;
-        }
+    for (let k = 0; k < opts.length; k++) { // a unit already in the pool first
+      const ix = pool.indexOf(opts[k]);
+      if (ix >= 0) { pool.splice(ix, 1); if (payPip(i + 1)) return true; pool.push(opts[k]); }
+    }
+    if (opts.some(c => 'WUBRG'.indexOf(c) >= 0)) {
+      const ix = pool.indexOf('*');
+      if (ix >= 0) { pool.splice(ix, 1); if (payPip(i + 1)) return true; pool.push('*'); }
+    }
+    const cands = [];
+    sources.forEach((s, si) => {
+      if (used[si]) return;
+      s.options.forEach(opt => {
+        const canPay = unitsOf(opt).some(u => opts.indexOf(u) >= 0) ||
+          (opt.anyColor && opts.some(c => 'WUBRG'.indexOf(c) >= 0));
+        if (canPay) cands.push({ si: si, opt: opt, score: flexScore(opt, opts) });
+      });
+    });
+    cands.sort((a, b) => a.score - b.score);
+    for (let ci = 0; ci < cands.length; ci++) {
+      const cand = cands[ci];
+      if (used[cand.si]) continue;
+      used[cand.si] = true;
+      taps.push({ pm: sources[cand.si].pm, option: cand.opt });
+      const units = unitsOf(cand.opt);
+      units.forEach(u => pool.push(u));
+      let consumed = null;
+      for (let k = 0; k < opts.length && consumed === null; k++) {
+        const ix = pool.indexOf(opts[k]);
+        if (ix >= 0) consumed = pool.splice(ix, 1)[0];
       }
+      if (consumed === null && opts.some(c => 'WUBRG'.indexOf(c) >= 0)) {
+        const ix = pool.indexOf('*');
+        if (ix >= 0) consumed = pool.splice(ix, 1)[0];
+      }
+      if (consumed !== null && payPip(i + 1)) return true;
+      if (consumed !== null) pool.push(consumed);
+      units.forEach(u => { const ix = pool.indexOf(u); if (ix >= 0) pool.splice(ix, 1); });
+      taps.pop();
+      used[cand.si] = false;
     }
     return false;
   }
-  if (!assignPip(0)) return null;
-  let genericLeft = cost.generic;
-  for (let s = 0; s < sources.length && genericLeft > 0; s++) {
-    if (used[s]) continue;
-    used[s] = sources[s].options[0];
-    genericLeft--;
+  if (!payPip(0)) return null;
+  let genericLeft = (cost.generic || 0) - pool.length;
+  if (genericLeft > 0) {
+    function genericScore(opt) {
+      const units = opt.anyColor ? ['*'] : opt.mana;
+      return (opt.damage ? 1000 : 0) + (opt.anyColor ? 40 : 0) - units.length * 10 -
+        (units.every(u => u === 'C') ? 5 : 0);
+    }
+    const rest = [];
+    sources.forEach((s, si) => { if (!used[si]) rest.push(si); });
+    rest.sort((a, b) => {
+      const ga = Math.min.apply(null, sources[a].options.map(genericScore));
+      const gb = Math.min.apply(null, sources[b].options.map(genericScore));
+      return ga - gb;
+    });
+    for (let ri = 0; ri < rest.length && genericLeft > 0; ri++) {
+      const s = sources[rest[ri]];
+      let best = null;
+      s.options.forEach(opt => { if (!best || genericScore(opt) < genericScore(best)) best = opt; });
+      if (!best) continue;
+      used[rest[ri]] = true;
+      taps.push({ pm: s.pm, option: best });
+      genericLeft -= best.anyColor ? 1 : best.mana.length;
+    }
   }
   if (genericLeft > 0) return null;
-  const taps = [];
-  sources.forEach((s, i) => { if (used[i]) taps.push(s.pm); });
-  return taps;
+  let damage = 0;
+  taps.forEach(t => { damage += (t.option.damage || 0); });
+  return { taps: taps, damage: damage };
+}
+
+/* Can P pay `cost` right now? Returns the permanents that would
+   be tapped, or null. Pure affordability check (the UI and the AI
+   use it to decide what is castable) — nothing is tapped. */
+function playTryPay(P, cost) {
+  const plan = playPlanPayment(P, cost);
+  return plan ? plan.taps.map(t => t.pm) : null;
+}
+
+/* Perform a payment for real: tap the planned sources, apply any
+   damage the chosen mana abilities deal their controller, and
+   describe the taps for the log (nonland sources are named —
+   damage is never silent). Returns { taps, desc, damage } or
+   null when the cost cannot be paid. */
+function playPayCost(G, who, cost) {
+  const P = G.players[who];
+  const plan = playPlanPayment(P, cost);
+  if (!plan) return null;
+  plan.taps.forEach(t => { t.pm.tapped = true; });
+  const rockNames = plan.taps.filter(t => !t.pm.card.isLand).map(t => t.pm.card.name);
+  const landCount = plan.taps.length - rockNames.length;
+  let desc = '';
+  if (plan.taps.length) {
+    const parts = [];
+    if (landCount) parts.push(landCount + ' land' + (landCount > 1 ? 's' : ''));
+    rockNames.forEach(n => parts.push(n));
+    desc = ' (tapped ' + parts.join(' and ') + ')';
+  }
+  if (plan.damage > 0) {
+    P.life -= plan.damage;
+    const srcNames = plan.taps.filter(t => (t.option.damage || 0) > 0).map(t => t.pm.card.name);
+    playLog(G, srcNames.join(' and ') + ' dealt ' + plan.damage + ' damage to ' + P.name + ' for its coloured mana (' + P.life + ' life left).');
+  }
+  return { taps: plan.taps.map(t => t.pm), desc: desc, damage: plan.damage };
 }
 
 function playPlayLand(G, who, handIdx) {
@@ -9841,10 +10130,16 @@ function playPlayLand(G, who, handIdx) {
   const card = P.hand[handIdx];
   if (!card || !card.isLand) return { ok: false, reason: 'That is not a land.' };
   if (P.landsPlayed >= 1) return { ok: false, reason: 'Already played a land this turn.' };
+  /* v65: enters-tapped is evaluated BEFORE the land joins the
+     battlefield, so "other lands" conditions count exactly. */
+  const et = playEvalEntersTapped(G, who, card);
   P.hand.splice(handIdx, 1);
-  P.battlefield.push(playNewPerm(G, card));
+  const pm = playNewPerm(G, card);
+  if (et.tapped) pm.tapped = true;
+  P.battlefield.push(pm);
   P.landsPlayed++;
-  playLog(G, P.name + ' played ' + card.name + '.');
+  playLog(G, P.name + ' played ' + card.name + (et.tapped ? ' (it entered tapped, as printed)' : '') + '.');
+  if (et.note) playLog(G, et.note);
   return { ok: true };
 }
 
@@ -9910,11 +10205,10 @@ function playCast(G, who, handIdx, target) {
   const needsTarget = effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump' ||
     (isPerm && !!playEtbTargetEffect(card));
   if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
-  const taps = playTryPay(P, card.cost);
-  if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay ' + (card.manaCost || 'its cost') + '.' };
-  taps.forEach(pm => { pm.tapped = true; });
+  const pay = playPayCost(G, who, card.cost);
+  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + '.' };
   P.hand.splice(handIdx, 1);
-  playLog(G, P.name + ' cast ' + card.name + (taps.length ? ' (tapped ' + taps.length + ' land' + (taps.length > 1 ? 's' : '') + ')' : '') + '.');
+  playLog(G, P.name + ' cast ' + card.name + pay.desc + '.');
   if (isPerm) {
     playEnterPermanent(G, who, card, target);
     if (card.isPlaneswalker) playLog(G, 'Phase 1 note: planeswalkers just sit there for now — loyalty abilities are not in yet.');
@@ -9992,9 +10286,8 @@ function playCastCommander(G, who, target) {
   if (!P.commandZone) return { ok: false, reason: 'Your commander is not in the command zone.' };
   const card = P.commandZone;
   if (playEtbTargetEffect(card) && !target) return { ok: false, reason: 'needs-target' };
-  const taps = playTryPay(P, playCommanderCost(G, who));
-  if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') + '.' };
-  taps.forEach(pm => { pm.tapped = true; });
+  const pay = playPayCost(G, who, playCommanderCost(G, who));
+  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') + '.' };
   P.commandZone = null;
   P.commanderCasts++;
   playLog(G, P.name + ' cast their commander ' + card.name + ' from the command zone' + (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
@@ -10008,7 +10301,7 @@ function playCastCommander(G, who, target) {
 
 /* ---- Equipment (Phase 1.5) ---- */
 /* Attach (or move) an Equipment you control to one of your
-   creatures, paying its equip cost by auto-tapping lands. */
+   creatures, paying its equip cost by auto-tapping mana sources. */
 function playEquip(G, who, equipPermId, creaturePermId) {
   const P = G.players[who];
   const eq = P.battlefield.find(x => x.id === equipPermId);
@@ -10018,13 +10311,13 @@ function playEquip(G, who, equipPermId, creaturePermId) {
   const cost = playParseEquipCost(eq.card);
   if (!cost) return { ok: false, reason: 'no-equip-cost' };
   if (eq.attachedTo === cr.id) return { ok: false, reason: 'It is already equipped to that creature.' };
-  const taps = playTryPay(P, cost);
-  if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay the equip cost.' };
-  taps.forEach(pm => { pm.tapped = true; });
+  const pay = playPayCost(G, who, cost);
+  if (!pay) return { ok: false, reason: 'Not enough mana to pay the equip cost.' };
   eq.attachedTo = cr.id;
   playRefreshEquip(G);
   const b = playParseEquipBonus(eq.card);
   playLog(G, P.name + ' equipped ' + eq.card.name + ' to ' + cr.card.name + (b ? ' (now ' + playEffPower(cr) + '/' + playEffToughness(cr) + ')' : ' (its bonus, if any, is on the card text)') + '.');
+  playCheckEnd(G); // a talisman-paid equip could have dealt its controller lethal damage
   return { ok: true };
 }
 
@@ -10035,12 +10328,12 @@ function playUnequip(G, who, equipPermId) {
   if (eq.attachedTo == null) return { ok: false, reason: 'It is not attached to anything.' };
   const cost = playParseEquipCost(eq.card);
   if (!cost) return { ok: false, reason: 'no-equip-cost' };
-  const taps = playTryPay(P, cost);
-  if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay the equip cost.' };
-  taps.forEach(pm => { pm.tapped = true; });
+  const pay = playPayCost(G, who, cost);
+  if (!pay) return { ok: false, reason: 'Not enough mana to pay the equip cost.' };
   eq.attachedTo = null;
   playRefreshEquip(G);
   playLog(G, P.name + ' unequipped ' + eq.card.name + ' (it stays on the battlefield, unattached).');
+  playCheckEnd(G);
   return { ok: true };
 }
 
@@ -10634,6 +10927,13 @@ async function playStartGame() {
 function playTouchGuard(e) {
   if (e.target && e.target.closest &&
       e.target.closest('#play-ai-field, #play-you-field, #play-hand, #play-look, .play-actions, .play-log, .play-zoom-card')) return;
+  /* v65: drags that start on the v64 board chrome — the .play-half
+     panels, the .play-divider band, and the bars/zones inside the
+     halves — are swallowed explicitly here, like every other
+     surface that is not one of the board's own scroll strips. The
+     panels are layout, never scroll pockets: in v64 a drag on a
+     panel could still nudge a crushed field underneath it. */
+  if (e.target && e.target.closest && e.target.closest('.play-half, .play-divider')) { e.preventDefault(); return; }
   e.preventDefault();
 }
 function playLockScroll(on) {
@@ -10733,7 +11033,12 @@ function playZoneHtml(P, side) {
     const c = P.commandZone;
     html += '<button type="button" class="play-tile play-zone-tile" data-pact="zone" data-side="' + side + '">' +
       playTileArt(c) +
-      '<span class="play-tile-label">' + esc(c.name) + ' ★' + (P.commanderCasts ? ' · tax +{' + (2 * P.commanderCasts) + '}' : '') + '</span></button>';
+      '<span class="play-tile-label">' + esc(c.name) + ' ★' + (P.commanderCasts ? ' · tax +{' + (2 * P.commanderCasts) + '}' : '') + '</span></button>' +
+      /* v65: on the compressed board the zone tile's own label is
+         hidden, so the commander's name and the tax ride as plain
+         spans beside the tile and are never lost. */
+      '<span class="small">' + esc(c.name) + ' ★</span>' +
+      (P.commanderCasts ? '<span class="muted small">tax +{' + (2 * P.commanderCasts) + '}</span>' : '');
   } else {
     html += '<span class="muted small">commander is on the battlefield</span>';
   }
@@ -10788,10 +11093,12 @@ function renderPlay() {
   /* v63: the hand is a wrapped grid — size its tiles from the hand
      count and the live viewport so every card stays visible at
      once (see playHandTileWidth). The hand zone's height budget
-     matches its CSS max-height (30dvh). */
+     matches its CSS max-height (v65: 15dvh — the v65 board-fit
+     compression; the label allowance is the capped 30px the
+     play-active label rule now guarantees). */
   hand.style.setProperty('--htw', playHandTileWidth(
     you.hand.length, Math.max(200, window.innerWidth - 16),
-    Math.round(window.innerHeight * 0.30), 38) + 'px');
+    Math.round(window.innerHeight * 0.15), 30) + 'px');
   hand.innerHTML = you.hand.map((c, i) => {
     const cls = (i === playUI.selHand) ? 'sel' : '';
     return '<button type="button" class="play-tile play-hand-tile ' + cls + '" data-pact="hand" data-idx="' + i + '">' +
@@ -10868,7 +11175,7 @@ function renderPlayActions() {
           if (you.landsPlayed >= 1) html += '<span class="muted small">Already played a land this turn.</span>';
         } else {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford ? '' : ' disabled') + '>Cast</button>';
-          if (!afford) html += '<span class="muted small">Not enough untapped lands yet.</span>';
+          if (!afford) html += '<span class="muted small">Not enough mana yet.</span>';
           if (etbT) html += '<span class="muted small">Its enter effect needs a target — you’ll tap it after tapping Cast.</span>';
           if (!sel.isCreature && eff.kind === 'none') html += '<span class="muted small">Complex effect — Phase 1 casts it for face value and notes it in the log.</span>';
         }
@@ -10882,7 +11189,7 @@ function renderPlayActions() {
         if (cost) {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="equip-start"' + (affordEq ? '' : ' disabled') + '>Equip…</button>';
           if (selPm.attachedTo != null) html += '<button type="button" class="btn" data-pact="btn" data-act="unequip"' + (affordEq ? '' : ' disabled') + '>Unequip</button>';
-          if (!affordEq) html += '<span class="muted small">Not enough untapped lands for the equip cost.</span>';
+          if (!affordEq) html += '<span class="muted small">Not enough mana for the equip cost.</span>';
         } else {
           html += '<span class="muted small">This Equipment’s equip cost isn’t a plain mana cost — equip it by hand using the card text.</span>';
         }
@@ -10894,7 +11201,7 @@ function renderPlayActions() {
           '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
       } else {
-        html = '<p class="muted">Tap a card in your hand to play or cast it. Lands auto-tap to pay for spells. Tap your Equipment on the battlefield to equip it.</p>';
+        html = '<p class="muted">Tap a card in your hand to play or cast it. Lands and mana rocks auto-tap to pay for spells. Tap your Equipment on the battlefield to equip it.</p>';
       }
       if (G.mode === 'commander' && you.commandZone) {
         const cc = playCommanderCost(G, 'you');
@@ -10902,7 +11209,7 @@ function renderPlayActions() {
         html += '<div class="row wrap gap" style="margin-top:8px;">' +
           '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-commander"' + (affordC ? '' : ' disabled') + '>' +
           '★ Cast commander — ' + esc(you.commandZone.name) + ' (' + esc(you.commandZone.manaCost || 'no cost') + (you.commanderCasts ? ' + tax {' + (2 * you.commanderCasts) + '}' : '') + ')</button>' +
-          (affordC ? '' : '<span class="muted small">Not enough untapped lands yet.</span>') + '</div>';
+          (affordC ? '' : '<span class="muted small">Not enough mana yet.</span>') + '</div>';
       }
       html += '<div class="row wrap gap" style="margin-top:8px;">' +
         (G.step === 'main1' ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="go-combat">⚔ Go to combat</button>' : '') +

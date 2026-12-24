@@ -370,7 +370,7 @@
           <p id="live-status" class="muted small"></p>
           <p id="live-ai-timing" class="muted small" hidden></p>
           <p id="live-ai-debug" class="muted small" hidden></p>
-          <p class="muted small">Spellbinder <span id="app-version-scanner">v64</span></p>
+          <p class="muted small">Spellbinder <span id="app-version-scanner">v65</span></p>
           <div id="live-stage" class="live-stage" hidden>
             <video id="live-video" playsinline muted></video>
             <div id="live-guide" class="live-guide"></div>
@@ -438,8 +438,11 @@
         <button id="play-start" class="btn btn-accent" type="button">Start game</button>
         <h3 class="family-title">How it plays</h3>
         <p class="muted small">Draw 7, one free mulligan to 6. Turn order: untap, draw, main phase, combat,
-          second main phase, end. Lands tap automatically to pay for spells — one mana each, of the colours
-          that land can make. Creatures can’t attack the turn they arrive. Simple spells resolve for real
+          second main phase, end. Lands and mana rocks (Sol Ring, talismans, mana creatures…) tap automatically
+          to pay for spells, each for the mana its text makes — a talisman’s coloured mana deals you its printed
+          1 damage, and the log says so. Lands that say they enter tapped do — including the “unless you
+          control…” ones the game can check from the board; a shockland enters tapped with a note instead of
+          ever paying your life silently. Creatures can’t attack the turn they arrive. Simple spells resolve for real
           (direct damage, “destroy target creature”, small pumps, life gain, card draw), Equipment can be
           equipped for its equip cost, and simple “when this enters…” effects happen on their own — look at
           the top cards of your library, draw, gain life, damage, tokens, +1/+1 counters.</p>
@@ -619,7 +622,7 @@
 
         <button class="btn btn-accent" type="submit">Save profile</button>
         <p id="profile-status" class="muted"></p>
-        <p class="muted small">Spellbinder <span id="app-version-profile">v64</span></p>
+        <p class="muted small">Spellbinder <span id="app-version-profile">v65</span></p>
         <p id="profile-error" class="error" hidden></p>
       </form>
     </section>

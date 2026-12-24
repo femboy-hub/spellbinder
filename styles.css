@@ -671,26 +671,30 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 html.play-locked, body.play-locked { overflow: hidden; overscroll-behavior: none; }
 html.play-locked { height: 100%; }
 body.play-locked { height: 100%; }
-#page-play.play-active { position: fixed; top: 0; right: 0; bottom: 0; left: 0; max-height: 100dvh; z-index: 45; background: var(--bg); overflow: hidden; display: flex; flex-direction: column; padding: .4rem .5rem; box-sizing: border-box; }
+#page-play.play-active { position: fixed; top: 0; right: 0; bottom: 0; left: 0; max-height: 100dvh; z-index: 45; background: var(--bg); overflow: hidden; display: flex; flex-direction: column; padding: .25rem .5rem; box-sizing: border-box; }
 #page-play.play-active .page-head { display: none; }
 #page-play.play-active #play-game { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
-#page-play.play-active #play-topbar { flex: 0 0 auto; margin-bottom: .1rem; }
+#page-play.play-active #play-topbar { flex: 0 0 auto; margin-bottom: .05rem; }
 #page-play.play-active .play-mid { flex: 1 1 auto; min-width: 0; margin: 0; padding: .1rem 0; border-top: 0; border-bottom: 0; font-size: .78rem; }
-#page-play.play-active .play-bar { flex: 0 0 auto; margin: .15rem 0 .1rem; }
-#page-play.play-active .play-bar-main { padding: .22rem .45rem; }
-#page-play.play-active .play-life { font-size: .98rem; }
-#page-play.play-active .play-zone { flex: 0 0 auto; margin: .1rem 0; }
+#page-play.play-active .play-bar { flex: 0 0 auto; margin: .1rem 0 .05rem; }
+#page-play.play-active .play-bar-main { padding: .12rem .45rem; }
+#page-play.play-active .play-life { font-size: .88rem; }
+#page-play.play-active .play-zone { flex: 0 0 auto; margin: .05rem 0; }
 #page-play.play-active #play-ai-field, #page-play.play-active #play-you-field { flex: 1 1 0; min-height: 0; overflow-y: auto; margin-bottom: 0; }
-#page-play.play-active #play-hand { position: relative; z-index: 2; flex: 0 1 auto; min-height: 0; max-height: 30dvh; overflow-y: auto; margin-bottom: .1rem; }
+#page-play.play-active #play-hand { position: relative; z-index: 2; flex: 0 1 auto; min-height: 0; max-height: 15dvh; overflow-y: auto; margin-bottom: .1rem; }
 #page-play.play-active #play-look { flex: 0 1 auto; min-height: 0; max-height: 30dvh; overflow-y: auto; margin: .2rem 0; }
-#page-play.play-active .play-actions { position: relative; z-index: 1; flex: 0 1 auto; min-height: 0; margin: .2rem 0; padding: .3rem .45rem; max-height: 22dvh; overflow-y: auto; }
-#page-play.play-active .play-log { flex: 0 0 40px; max-height: 40px; overflow-y: auto; font-size: .78rem; padding: .3rem .5rem; }
-#page-play.play-active .play-tile { width: clamp(38px, 9.5dvh, 60px); }
-#page-play.play-active .play-lands .play-tile { width: clamp(30px, 7.5dvh, 48px); }
+#page-play.play-active .play-actions { position: relative; z-index: 1; flex: 0 1 auto; min-height: 0; margin: .2rem 0; padding: .3rem .45rem; max-height: 12dvh; overflow-y: auto; }
+#page-play.play-active .play-log { flex: 0 1 22px; max-height: 22px; min-height: 0; overflow-y: auto; font-size: .7rem; padding: .1rem .5rem; }
+#page-play.play-active .play-tile { width: clamp(28px, 4.5dvh, 76px); }
+#page-play.play-active .play-lands .play-tile { width: clamp(22px, 3.5dvh, 60px); }
 #page-play.play-active .play-hand-tile { width: var(--htw, clamp(46px, 12.5dvh, 68px)); }
-#page-play.play-active .play-zone-tile { width: clamp(34px, 8.5dvh, 46px); }
-#page-play.play-active .play-tile-label { padding: .12rem .2rem; }
+#page-play.play-active .play-zone-tile { width: clamp(24px, 3dvh, 36px); }
+#page-play.play-active .play-tile-label { padding: .12rem .2rem; font-size: .58rem; line-height: 1.15; max-height: 1.62rem; overflow: hidden; }
+#page-play.play-active .play-zone-tile .play-tile-label { display: none; }
 #page-play.play-active .play-zone-tile .play-tile-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* (v65: the display:none above wins on the compressed board — the
+   zone tile's name lives in its art box and the commander tax is
+   rendered as its own span by playZoneHtml.) */
 
 /* Play v63 — compact chrome (Jakson: make the buttons smaller so
    there's more room for the cards). Scoped to the active game board
@@ -724,13 +728,44 @@ body.play-locked { height: 100%; }
    "facing" cue beyond position + tint is a soft shadow gathering
    on the divider edge of each tile's art (bottom edge for the
    opponent's tiles, top edge for yours) — purely cosmetic. */
-.play-half { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .3rem .4rem; box-sizing: border-box; }
+.play-half { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .15rem .4rem; box-sizing: border-box; }
 .play-half-ai { background: rgba(229, 83, 75, .07); background: color-mix(in srgb, var(--danger) 8%, transparent); border-color: rgba(229, 83, 75, .35); border-color: color-mix(in srgb, var(--danger) 32%, transparent); }
 .play-half-you { background: rgba(201, 162, 39, .07); background: color-mix(in srgb, var(--accent) 8%, transparent); border-color: rgba(201, 162, 39, .35); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
 .play-divider { display: flex; align-items: center; gap: .55rem; margin: .3rem 0; }
 .play-divider::before, .play-divider::after { content: ''; flex: 1 1 auto; height: 2px; border-radius: 1px; background: var(--accent); opacity: .5; }
-.play-divider-label { font-size: .68rem; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; color: var(--accent); white-space: nowrap; }
-#page-play.play-active .play-half { flex: 1 1 0; min-height: 0; }
-#page-play.play-active .play-divider { flex: 0 0 auto; margin: .15rem 0; }
+.play-divider-label { font-size: .58rem; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; color: var(--accent); white-space: nowrap; }
+#page-play.play-active .play-half { flex: 1 1 0; min-height: 0; overflow: hidden; }
+#page-play.play-active .play-divider { flex: 0 0 auto; margin: 0; }
+
+/* Play v65 — board-fit repair (the v64 scroll regression). ROOT
+   CAUSE, measured from the shipped v64 CSS: v64 added 46px of
+   fixed chrome (the .play-divider band ≈22px + the two .play-half
+   panels' padding/borders ≈24px) and its fit model only ever
+   proved the FIXED zones fit — it budgeted the actions box at a
+   fictitious 60px (its shipped cap was 22dvh = 163px at a 740px
+   viewport) and treated the two battlefields as infinitely
+   compressible ("fields take whatever remains, >= 0"). A field's
+   real content — a creature row + a lands row at the shipped
+   clamp sizes with up-to-3-line labels — needs ~200–240px, so at
+   real sizes the fields were crushed into scroll pockets: drags
+   nudged their scroll position a few px at a time, the board
+   content appeared to shift up, the top row of a field clipped,
+   and the log pocket scrolled. v65 compresses the chrome until
+   the WHOLE board — fixed zones at their real shipped sizes plus
+   both fields' full two-row content — fits 100dvh with headroom
+   at 540×1170 AND 360×740 (proved by the v65 harness fit model,
+   which parses these constants): log strip 40px fixed → 22px
+   shrinkable, actions cap 22dvh → 12dvh, hand cap 30dvh → 15dvh,
+   bars/zones/divider/halves thinned, tile labels capped at
+   ~3 lines (1.62rem) so the model's label allowance is a
+   guarantee, battlefield tiles re-clamped (28px floor, 4.5dvh,
+   76px max — big screens get BIGGER cards than v64, small
+   screens compress), the half panels clip (overflow: hidden)
+   instead of ever spilling a row, and the touch guard now names
+   the panels/divider explicitly. The min-height: 0 chain runs
+   unbroken: html/body (locked) → #page-play (fixed, inset 0,
+   overflow hidden) → #play-game → .play-half → the fields, and
+   every other zone (hand, look, actions, log) is min-height: 0
+   with its own cap. */
 #page-play.play-active #play-half-ai .play-tile-art::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(to bottom, transparent 65%, rgba(0, 0, 0, .22)); }
 #page-play.play-active #play-half-you .play-tile-art::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(to top, transparent 65%, rgba(0, 0, 0, .22)); }
