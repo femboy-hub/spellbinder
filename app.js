@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v81'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v82'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -11680,6 +11680,36 @@ function playNormalizeCard(raw) {
     norm.faces = raw.card_faces.map(f => playNormalizeCard(f));
     norm.name = raw.card_faces[0].name || norm.name;
   }
+  /* v82: disturb — a transform card whose FRONT face prints a
+     plain-mana disturb cost and whose BACK face is an Aura can
+     be cast transformed from the graveyard (see
+     playParseGraveModes). It rides on its own field, NOT on
+     norm.faces: the face model's consumers are all keyed to
+     split / MDFC / adventure / battle shapes, and a disturb
+     card must keep playing as its front face everywhere else
+     (the v78 guard). Only the plain shape is claimed: a
+     non-Aura back face, or a disturb cost carrying anything
+     but mana symbols, leaves disturb null and the keyword
+     manual. */
+  norm.disturb = null;
+  if (raw && raw.layout === 'transform' && Array.isArray(raw.card_faces) && raw.card_faces.length >= 2) {
+    const backRaw = raw.card_faces[1];
+    /* NB: newlines must survive — the ^ anchor is what keeps
+       "disturb" honest as the keyword line, and collapsing all
+       whitespace to single spaces would leave it mid-line. */
+    const frontClean = String(face.oracle_text || '').replace(/\([^)]*\)/g, ' ');
+    const dm = frontClean.match(/^disturb (\{[^}]*\}(?:\{[^}]*\})*)/im);
+    if (dm && backRaw && /\bAura\b/.test(backRaw.type_line || '')) {
+      const toks = dm[1].match(/\{[^}]*\}/g) || [];
+      const dc = playParseManaCost(dm[1]);
+      /* symbol count: the generic NUMBER is one symbol,
+         however large — {1}{W}{U} is three symbols. */
+      const parsed = (dc.generic > 0 ? 1 : 0) + dc.pips.length + (dc.x > 0 ? 1 : 0);
+      if (toks.length && parsed === toks.length && dc.x === 0) {
+        norm.disturb = { costText: dm[1].replace(/\s+/g, ''), cost: dc, back: playNormalizeCard(backRaw) };
+      }
+    }
+  }
   return norm;
 }
 
@@ -12210,7 +12240,7 @@ function playParseEffect(card) {
      rider treatment proliferate / investigate get. v80: a
      surveil clause can be a spell's whole job too (Consider),
      with the same draw rider ("Surveil 1. Draw a card."). */
-  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate')) {
+  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate' || clauseEff.kind === 'sacrifice-each' || clauseEff.kind === 'sacrifice-pick' || clauseEff.kind === 'discard')) {
     const restTxt = text.slice(first.length).trim();
     const drawM = (clauseEff.kind === 'divided' || clauseEff.kind === 'surveil') ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
     if (drawM) clauseEff.after = [{ kind: 'draw', n: playNumWord(drawM[1]) || 1 }];
@@ -12815,6 +12845,23 @@ function playParseTriggerEffectText(clause) {
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'discard', n: n, who: 'controller', random: !!m[2] }); }
   m = s.match(/^sacrifice (this creature|it|this permanent)$/i);
   if (m) take(m, { kind: 'sacrifice-self' });
+  /* v82 additions (batch 17) — the sacrifice family completes:
+     "each player sacrifices a [type]" / "each opponent
+     sacrifices a [type]" edicts, and the controller's own
+     disjunctive pick ("sacrifice a creature or planeswalker").
+     The noun phrase goes through the strict target-spec parser
+     (playParseSacSpecPhrase), so any qualifier — "with the
+     highest mana value", "of their choice" is fine (choice is
+     the whole point), "unless..." — leaves the clause unclaimed
+     rather than half-run. These ARE real sacrifices: the
+     resolver routes every pick through playSacrifice, so v80's
+     sacrifice watchers fire for them. */
+  m = s.match(/^each player sacrifices an? (.+)$/i);
+  if (m) { const spec = playParseSacSpecPhrase(m[1]); if (spec) take(m, { kind: 'sacrifice-each', who: 'each', spec: spec }); }
+  m = s.match(/^each opponent sacrifices an? (.+)$/i);
+  if (m) { const spec = playParseSacSpecPhrase(m[1]); if (spec) take(m, { kind: 'sacrifice-each', who: 'opponents', spec: spec }); }
+  m = s.match(/^sacrifice an? (.+)$/i);
+  if (m) { const spec = playParseSacSpecPhrase(m[1]); if (spec) take(m, { kind: 'sacrifice-pick', spec: spec }); }
   /* v69 additions (batch 5) — the removal family joins the shared
      vocabulary, so spell-shaped ETBs and event/step triggers use
      the same target specs as spells. The spec parser is strict:
@@ -13972,6 +14019,9 @@ function playDescribeEffect(e) {
   if (e.kind === 'pumpall') return 'creatures you control get +' + e.p + '/+' + e.t + ' until end of turn';
   if (e.kind === 'counters-minus') return 'put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + (e.target === 'creature' ? ' on a creature' : '');
   if (e.kind === 'sacrifice-self') return 'sacrifice this permanent';
+  /* v82: the edict family and the controller's own sacrifice pick. */
+  if (e.kind === 'sacrifice-each') return (e.who === 'each' ? 'each player sacrifices ' : 'each opponent sacrifices ') + playSpecNoun(e.spec);
+  if (e.kind === 'sacrifice-pick') return 'sacrifice ' + playSpecNoun(e.spec);
   if (e.kind === 'discard') return (e.who === 'opponent' ? 'an opponent discards ' : e.who === 'each' ? 'each player discards ' : 'discard ') + e.n + ' card' + (e.n > 1 ? 's' : '') + (e.random ? ' at random' : '');
   /* v69 effect kinds */
   if (e.kind === 'destroy') return 'destroy ' + playSpecNoun(e.spec);
@@ -15375,6 +15425,39 @@ function playResolveTriggerEffects(G, item) {
       } else {
         playLog(G, item.label + ': the sacrifice could not happen — ' + item.sourceName + ' is already gone.');
       }
+    } else if (e.kind === 'sacrifice-each' || e.kind === 'sacrifice-pick') {
+      /* v82: the edict family — every affected player actually
+         sacrifices. "Each player" goes in APNAP order (the
+         turn player first). The HUMAN picks their own permanent
+         (the drain pauses on G.pendingSacrifice and the panel
+         collects the tap); the AI sacrifices its least valuable
+         matching permanent (lowest mana value, then lowest
+         effective power — a stated heuristic). Every pick goes
+         through playSacrifice, so v80's sacrifice watchers fire
+         for edicts exactly as they do for costs. A second human
+         edict in the same resolution queues behind the first
+         pick and is re-offered when it settles. */
+      const foe82 = item.who === 'you' ? 'ai' : 'you';
+      const victims82 = e.kind === 'sacrifice-pick' ? [item.who] :
+        (e.who === 'each' ? [G.active, G.active === 'you' ? 'ai' : 'you'] : [foe82]);
+      victims82.forEach(v => {
+        const cands = G.players[v].battlefield.filter(pm => playSpecMatchesPm(e.spec, pm));
+        if (!cands.length) {
+          playLog(G, item.label + ': ' + G.players[v].name + ' has no ' + playSpecNoun(e.spec).replace(/^an? /, '') + ' to sacrifice.');
+          return;
+        }
+        if (v === 'you' && !G.pendingSacrifice) {
+          G.pendingSacrifice = { player: 'you', spec: e.spec, label: item.label, sourceName: item.sourceName };
+          playLog(G, item.label + ': choose ' + playSpecNoun(e.spec) + ' of yours to sacrifice (tap it on your battlefield).');
+        } else if (v === 'you') {
+          if (!G._sacrificeQueue) G._sacrificeQueue = [];
+          G._sacrificeQueue.push({ spec: e.spec, label: item.label, sourceName: item.sourceName });
+        } else {
+          const pick = cands.slice().sort((a, b) => ((a.card.cmc || 0) - (b.card.cmc || 0)) || (playEffPower(a) - playEffPower(b)))[0];
+          playSacrifice(G, v, pick);
+          playLog(G, item.label + ': ' + G.players[v].name + ' sacrificed ' + pick.card.name + ' (its least valuable match).');
+        }
+      });
     } else if (e.kind === 'discard') {
       /* v68: the AI (and random discards) use the engine's
          discard heuristic; a human choosing discards pauses on
@@ -15642,6 +15725,18 @@ function playResolveStackItem(G, item) {
        which is what later leaves to the graveyard / exile /
        hand (playRemovePerm honours pm.wholeCard). */
     if (item.wholeCard) enteredPm.wholeCard = item.wholeCard;
+    /* v82: a permanent cast from the graveyard with ESCAPE
+       enters with its printed +1/+1 counters (the modes whose
+       text says "enters with N +1/+1 counters on it if it
+       escaped" — playParseGraveModes counted them); a
+       permanent cast with DISTURB is exiled instead of buried
+       when it later leaves (pm.disturbExile, read by
+       playRemovePerm). */
+    if (item.escaped && item.escapeCounters > 0) {
+      enteredPm.counters = (enteredPm.counters || 0) + item.escapeCounters;
+      playLog(G, card.name + ' entered with ' + item.escapeCounters + ' +1/+1 counter' + (item.escapeCounters > 1 ? 's' : '') + ' because it escaped.');
+    }
+    if (item.disturb) enteredPm.disturbExile = true;
     /* v79: a Room entering from a cast tracks its LOCKED door
        (the face that was not cast) on the permanent, and the
        cast door's unlock trigger fires — casting a door counts
@@ -15697,6 +15792,16 @@ function playResolveStackItem(G, item) {
          pause defers the landing: playFinishSearch consults
          the adventure flag when it places the spell card. */
       if (!deferred) playAdventureToExile(G, who, item);
+    } else if (item.exileAfter) {
+      /* v82: a spell cast from the graveyard with flashback,
+         jump-start or aftermath is EXILED as it resolves —
+         never the graveyard. A search pause defers even this:
+         playFinishSearch consults the exileAfter flag when it
+         places the spell card. */
+      if (!deferred) {
+        P.exile.push(item.wholeCard || card);
+        playLog(G, card.name + ' was exiled after resolving (its ' + (item.graveMode || 'graveyard') + ' cast).');
+      }
     } else if (!deferred) P.graveyard.push(item.wholeCard || card); /* v70: a cast split half buries the whole card */
   }
   playSweepDeaths(G);
@@ -15767,6 +15872,12 @@ function playFinishSearch(G, who, effect, picks, spellCard, sourceName) {
     if (G._advSearch && G._advSearch.card === spellCard) {
       playAdventureToExile(G, who, { card: { name: G._advSearch.name }, wholeCard: spellCard, omen: G._advSearch.omen });
       G._advSearch = null;
+    } else if (G._graveSearch && G._graveSearch.card === spellCard) {
+      /* v82: an exile-after graveyard cast (flashback and kin)
+         whose search paused still lands in exile. */
+      P.exile.push(spellCard);
+      playLog(G, spellCard.name + ' was exiled after resolving (its ' + (G._graveSearch.mode || 'graveyard') + ' cast).');
+      G._graveSearch = null;
     } else P.graveyard.push(spellCard);
   }
   playProcessEvents(G);
@@ -15922,6 +16033,10 @@ function playResolveSpellEffect(G, who, card, item) {
        land in exile / the library when the search finishes,
        not the graveyard — the flag rides to playFinishSearch. */
     if (item.adventure) G._advSearch = { who: who, card: item.wholeCard || card, omen: !!item.omen, name: card.name };
+    /* v82: a search spell cast from the graveyard with an
+       exile-after mode lands in exile when the search finishes,
+       not the graveyard (playFinishSearch consults this). */
+    if (item.exileAfter) G._graveSearch = { card: item.wholeCard || card, mode: item.graveMode };
     return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : (item.wholeCard || card)); /* v70: wholeCard, as in playResolveStackItem */
   }
   /* v73: an X spell — its clauses resolve through the shared
@@ -15934,7 +16049,7 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate'].indexOf(effect.kind) >= 0) {
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate', 'sacrifice-each', 'sacrifice-pick'].indexOf(effect.kind) >= 0) {
     /* v77: fight / bite / connive / divided resolve through the
        shared resolver like every other effect kind. A LINKED
        spell (multi) resolves its two halves in printed order
@@ -16050,6 +16165,13 @@ function playResolveStack(G) {
     if (G.pendingCounter) return 'counter'; /* v69 */
   }
   if (G.winner) { G.stack.length = 0; G.pendingStackTarget = null; }
+  /* v82: the edict pick is answered only once the stack itself
+     is empty — the sacrifices happened DURING a spell's
+     resolution, and the triggers they raised (a Mayhem Devil
+     watching) are answered first, the order the drain gives
+     every other pause. Checking it inside the loop stranded
+     those triggers behind the pick. */
+  if (G.pendingSacrifice) return 'sacrifice';
   return 'done';
 }
 
@@ -16146,7 +16268,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread || G.pendingSacrifice);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -16155,7 +16277,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread || G.pendingSacrifice);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -16200,7 +16322,7 @@ function playDrawStep(G, who) {
        itself) and drain with them. */
     playProcessEvents(G);
     playFireStepTriggers(G, 'draw');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { G.beginPaused = 'main1'; return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { G.beginPaused = 'main1'; return; }
   }
   G.beginPaused = null;
   if (!G.winner) {
@@ -16224,7 +16346,7 @@ function playDrawStep(G, who) {
    playContinueBeginTurn picks it back up. */
 function playPrecombatPaused(G) {
   return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch ||
-    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread);
+    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice);
 }
 function playFirePrecombatMain(G, who) {
   if (G.winner) return;
@@ -16514,26 +16636,54 @@ function playApplyDread(G, binIdx) {
    stay exactly as they were, and NO enters-the-battlefield
    ability triggers (it never left). A card with X in its cost
    is not auto-run (X would have to be chosen, and the printed
-   rule for turning face up does not choose one here). */
+   rule for turning face up does not choose one here).
+   v82: a permanent cast face down by its own MORPH or
+   DISGUISE cost flips for THAT cost (pm.faceUpCost), not the
+   card's mana cost — the printed morph rule — and a
+   megamorph flip adds its +1/+1 counter. Either way, the
+   creature's printed "when this creature is turned face up"
+   triggers now fire on the flip (playFireFaceUpTriggers),
+   on every flip path — morph, disguise, manifest, cloak. */
 function playTurnFaceUp(G, who, permId) {
   const P = G.players[who];
   const pm = P.battlefield.find(x => x.id === permId);
   if (!pm || !pm.faceDown || !pm.faceDownCard) return { ok: false, reason: 'That permanent is not face down.' };
   const real = pm.faceDownCard;
-  if (!real.isCreature) return { ok: false, reason: 'The card underneath is ' + real.name + ' — not a creature card, so it cannot be turned face up. It stays face down.' };
-  if (real.cost && real.cost.x > 0) return { ok: false, reason: real.name + ' has X in its mana cost — turning it face up is not auto-run; resolve it manually from the card text.' };
+  /* a MANIFESTED or CLOAKED non-creature can never be turned
+     face up (the manifest rule — only creature cards flip).
+     A card CAST face down with morph / disguise is different:
+     it flips whatever it is — a land (Zoetic Cavern) or an
+     enchantment (Lumithread Field) included — because the
+     morph cost printed on it is exactly the price of flipping. */
+  if (!real.isCreature && !pm.morphCast) return { ok: false, reason: 'The card underneath is ' + real.name + ' — not a creature card, so it cannot be turned face up. It stays face down.' };
+  const flipCost = pm.faceUpCost || real.cost;
+  const flipCostText = pm.faceUpCostText || real.manaCost || '{0}';
+  if (flipCost && flipCost.x > 0) return { ok: false, reason: real.name + ' has X in the cost to turn it face up — that is not auto-run; resolve it manually from the card text.' };
   /* the payment kind is 'other': turning face up is neither
      casting a spell nor activating an ability, so restricted
      mana (v76) can never pay for it. */
-  const pay = playPayCost(G, who, real.cost, { payFor: { kind: 'other', card: real } });
-  if (!pay) return { ok: false, reason: 'Not enough mana to turn ' + real.name + ' face up — it costs ' + (real.manaCost || '{0}') + '.' };
+  const pay = playPayCost(G, who, flipCost, { payFor: { kind: 'other', card: real } });
+  if (!pay) return { ok: false, reason: 'Not enough mana to turn ' + real.name + ' face up — it costs ' + flipCostText + '.' };
+  const wasMega = !!pm.megaMorph;
   pm.card = real;
   pm.faceDown = false;
   pm.faceDownCard = null;
   pm.cloaked = false;
-  playLog(G, P.name + ' turned a face-down creature face up — it was ' + real.name + ' all along (' + pay.desc + '). Turning face up does not use the stack and does not trigger enters-the-battlefield abilities.');
+  pm.faceUpCost = null;
+  pm.faceUpCostText = null;
+  pm.megaMorph = false;
+  pm.morphCast = false;
+  if (wasMega) {
+    pm.counters = (pm.counters || 0) + 1;
+    playLog(G, P.name + ' turned a face-down creature face up — it was ' + real.name + ' all along (' + pay.desc + '), and megamorph puts a +1/+1 counter on it (' + pm.counters + ' total). Turning face up does not use the stack and does not trigger enters-the-battlefield abilities.');
+  } else {
+    playLog(G, P.name + ' turned a face-down creature face up — it was ' + real.name + ' all along (' + pay.desc + '). Turning face up does not use the stack and does not trigger enters-the-battlefield abilities.');
+  }
   playRefreshEquip(G);
   playRefreshStatics(G);
+  /* v82: the flip's own triggers go on the stack and drain
+     (a targeted one pauses for its controller, as usual). */
+  if (playFireFaceUpTriggers(G, who, pm)) playResolveStack(G);
   return { ok: true };
 }
 
@@ -16571,6 +16721,491 @@ function playWardCheck(G, item) {
     return false;
   }
   return true;
+}
+
+/* ================= v82 (Play abilities batch 17) =================
+   Morph + disguise (the other half of v81's face-down state),
+   graveyard casting (the flashback family), and the sacrifice
+   family's completion (edicts + disjunctive nouns). */
+
+/* The noun phrase of a sacrifice effect ("a creature", "a
+   creature or planeswalker", "a nonland permanent") read
+   through the strict target-spec parser: any qualifier the
+   spec parser cannot read exactly leaves the whole clause
+   unclaimed, exactly as everywhere else in the engine. */
+function playParseSacSpecPhrase(phrase) {
+  const p = String(phrase || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '').trim().toLowerCase()
+    .replace(/\s+or an?\s+/g, ' or ').replace(/^an? /, '');
+  if (!p) return null;
+  return playParseTargetSpec(p);
+}
+
+/* A card's morph / megamorph / disguise cost, read from the
+   keyword line itself (reminder text stripped first). Only
+   the plain shape is claimed: the line must be exactly
+   "Morph {…}" / "Megamorph {…}" / "Disguise {…}" with a cost
+   made only of mana symbols playParseManaCost reads exactly
+   (no X — an X flip cost could not be chosen by the face-up
+   action, so it stays manual rather than silently flipping
+   for X = 0). Split / MDFC / adventure cards are read per
+   face elsewhere and never claim a whole-card morph here. */
+function playParseMorphCost(card) {
+  if (!card || card.isSplit || card.isMdfc || card.isAdventure || !card.oracleText) return null;
+  const lines = String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n');
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li].replace(/\s+/g, ' ').trim();
+    const m = line.match(/^(morph|megamorph|disguise) (\{[^}]*\}(?:\{[^}]*\})*)$/i);
+    if (!m) continue;
+    const costText = m[2].replace(/\s+/g, '');
+    const toks = costText.match(/\{[^}]*\}/g) || [];
+    const cost = playParseManaCost(costText);
+    /* symbol count: the generic NUMBER is one symbol, however
+       large — {3}{G} is two symbols, not four. */
+    const syms = (cost.generic > 0 ? 1 : 0) + cost.pips.length + (cost.x > 0 ? 1 : 0);
+    if (!toks.length || cost.x > 0 || syms !== toks.length) return null;
+    return { cost: cost, costText: costText, mega: /^megamorph$/i.test(m[1]), disguise: /^disguise$/i.test(m[1]) };
+  }
+  return null;
+}
+
+/* "When(ever) this creature is turned face up, …" — the
+   SELF face-up triggers (morph / disguise creatures carry
+   them; a manifested or cloaked creature with one printed
+   fires it too when it is turned face up — that is the real
+   rule, and it closes v81's deferred face-up-trigger note
+   for every flip path). Watchers for OTHER permanents being
+   turned face up stay manual, named in "How it plays".
+   Returns descriptors { effects, partial, optional, sentence }
+   in printed order; an optional ("you may") trigger is
+   reported, never auto-run. */
+function playParseFaceUpTriggers(card) {
+  if (!card || !card.oracleText || card.isSplit) return [];
+  const nameFull = String(card.name || '').split(' // ')[0];
+  const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const SELF = '(?:this (?:creature|permanent)|it|' + esc(nameFull) + '|' + esc(nameFull.split(',')[0]) + ')';
+  const out = [];
+  String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n').forEach(line => {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    (clean.match(/[^.]+\./g) || [clean]).forEach(rawS => {
+      const s = rawS.trim().replace(/\.$/, '');
+      const m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' is turned face up,\\s*(.+)$', 'i'));
+      if (!m) return;
+      const d = { effects: [], partial: false, optional: false, sentence: rawS.trim() };
+      let clause = m[1].trim();
+      if (/^you may\b/i.test(clause)) { d.optional = true; out.push(d); return; }
+      let guard = 0;
+      while (clause && guard++ < 3) {
+        const parsed = playParseTriggerEffectText(clause);
+        if (!parsed) break;
+        d.effects.push(parsed.effect);
+        clause = parsed.rest.replace(/^[\s,]+/, '').replace(/^(and|then)\s+/i, '').trim();
+      }
+      if (d.effects.length) {
+        let leftover = clause;
+        [nameFull, nameFull.split(',')[0]].forEach(nm => { if (nm) leftover = leftover.replace(new RegExp(esc(nm), 'gi'), ' '); });
+        const filler = leftover.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards|creature|player|opponent|each|deals)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
+        if (filler.length > 3) d.partial = true;
+      } else d.partial = true;
+      out.push(d);
+    });
+  });
+  return out;
+}
+
+/* Fire a permanent's turned-face-up triggers onto the stack
+   (called by playTurnFaceUp after the flip). Optional or
+   unreadable triggers resolve as a named manual note, the
+   house rule everywhere; readable ones go on the stack like
+   any trigger (a targeted one pauses for its controller's
+   tap, or is filled by the AI, through the normal drain). */
+function playFireFaceUpTriggers(G, who, pm) {
+  const card = pm.card;
+  let pushed = 0;
+  playParseFaceUpTriggers(card).forEach(d => {
+    if (d.optional || !d.effects.length) {
+      playLog(G, card.name + '’s turned-face-up trigger is not auto-run — resolve it manually from the card text: ' + d.sentence);
+      return;
+    }
+    const item = { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: pm.id,
+      label: card.name + '’s turned-face-up trigger', effects: d.effects, partial: !!d.partial, sentence: d.sentence,
+      needsTarget: d.effects.some(playEffectNeedsTarget) };
+    G.stack.push(item);
+    pushed++;
+    playLog(G, item.label + ' went on the stack.');
+  });
+  return pushed;
+}
+
+/* Cast a morph / disguise card FACE DOWN for {3}: it enters
+   as the nameless 2/2 (the v81 synthetic card), the real card
+   rides underneath, and the flip later costs the printed
+   morph / disguise cost (pm.faceUpCost), not the mana cost.
+   A disguise card's face-down creature has ward {2} — the
+   cloaked flag playWardCheck reads carries it. The cast is a
+   real cast: cast watchers see a face-down creature spell,
+   and enters watchers fire as it lands. */
+function playCastFaceDown(G, who, handIdx) {
+  const P = G.players[who];
+  const card = P.hand[handIdx];
+  if (!card) return { ok: false, reason: 'That card is no longer in your hand.' };
+  const mc = playParseMorphCost(card);
+  if (!mc) return { ok: false, reason: card.name + ' has no morph or disguise cost the game can pay.' };
+  const pay = playPayCost(G, who, { generic: 3, pips: [], x: 0 }, { payFor: { kind: 'spell', card: card } });
+  if (!pay) return { ok: false, reason: 'Not enough mana — casting a card face down costs {3}.' };
+  P.hand.splice(handIdx, 1);
+  const fdCard = playMakeFaceDownCard(mc.disguise);
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: fdCard }, playEventWatchers(G)));
+  const pm = playNewPerm(G, playMakeFaceDownCard(mc.disguise));
+  pm.faceDown = true;
+  pm.faceDownCard = card;
+  pm.cloaked = !!mc.disguise;
+  pm.morphCast = true;
+  pm.faceUpCost = mc.cost;
+  pm.faceUpCostText = mc.costText;
+  pm.megaMorph = !!mc.mega;
+  P.battlefield.push(pm);
+  playLog(G, P.name + ' cast a card face down for {3}' + (mc.disguise ? ' — with disguise, so it has ward {2} while face down.' : '.'));
+  playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: who, card: pm.card, pm: pm }, playEventWatchers(G)));
+  playRefreshStatics(G);
+  return { ok: true };
+}
+
+/* The graveyard casting modes a card offers (the flashback
+   family), read from its own text. Each mode:
+   { kind, label, costText, cost, castCard, wholeCard,
+     exileAfter, discardLand, discardCard, exileOthers,
+     escapeCounters }
+   - flashback: the printed flashback cost (plain mana only —
+     "Flashback—Sacrifice three creatures" and kin stay
+     manual); the spell is exiled after it resolves.
+   - retrace: the card's own cost + discard a land.
+   - jump-start: the card's own cost + discard a card.
+   - escape: the printed escape cost — a mana part plus
+     "exile N other cards from your graveyard" (any extra
+     part leaves the mode unclaimed); escape permanents enter
+     with their printed +1/+1 counters when the text says so.
+   - aftermath: the RIGHT half of a split card, from the
+     graveyard only, exiled after.
+   - disturb: the back-face Aura (norm.disturb, built in
+     playNormalizeCard), exiled instead of buried when the
+     permanent later leaves.
+   Flashback / retrace / jump-start are claimed only on
+   instants and sorceries — the only cards they are printed
+   on; escape is claimed on anything that prints it. */
+function playParseGraveModes(card) {
+  if (!card) return [];
+  const modes = [];
+  const clean = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
+  const manaOnly = (costText) => {
+    const toks = String(costText).match(/\{[^}]*\}/g) || [];
+    if (!toks.length) return null;
+    const c = playParseManaCost(costText);
+    /* symbol count: the generic NUMBER is one symbol, however
+       large — {4}{R} is two symbols, not five. */
+    const syms = (c.generic > 0 ? 1 : 0) + c.pips.length + (c.x > 0 ? 1 : 0);
+    if (syms !== toks.length) return null;
+    return c;
+  };
+  if (card.disturb) {
+    modes.push({ kind: 'disturb', label: 'Disturb', costText: card.disturb.costText, cost: card.disturb.cost,
+      castCard: card.disturb.back, wholeCard: card, exileAfter: false, discardLand: 0, discardCard: 0, exileOthers: 0, escapeCounters: 0 });
+  }
+  if (card.isSplit && card.faces && card.faces.length >= 2) {
+    const right = card.faces[1];
+    if (/^aftermath\b/im.test(String(right.oracleText || '').replace(/\([^)]*\)/g, ' '))) {
+      modes.push({ kind: 'aftermath', label: 'Aftermath', costText: right.manaCost || '', cost: right.cost,
+        castCard: right, wholeCard: card, exileAfter: true, discardLand: 0, discardCard: 0, exileOthers: 0, escapeCounters: 0 });
+    }
+    return modes;
+  }
+  let m = clean.match(/^flashback (\{[^}]*\}(?:\{[^}]*\})*)[.\s]*$/im);
+  if (m && (card.isInstant || card.isSorcery)) {
+    const c = manaOnly(m[1]);
+    if (c) modes.push({ kind: 'flashback', label: 'Flashback', costText: m[1].replace(/\s+/g, ''), cost: c,
+      castCard: card, wholeCard: card, exileAfter: true, discardLand: 0, discardCard: 0, exileOthers: 0, escapeCounters: 0 });
+  }
+  if (/^retrace\b/im.test(clean) && (card.isInstant || card.isSorcery)) {
+    modes.push({ kind: 'retrace', label: 'Retrace', costText: card.manaCost || '', cost: card.cost,
+      castCard: card, wholeCard: card, exileAfter: false, discardLand: 1, discardCard: 0, exileOthers: 0, escapeCounters: 0 });
+  }
+  if (/^jump-start\b/im.test(clean) && (card.isInstant || card.isSorcery)) {
+    modes.push({ kind: 'jumpstart', label: 'Jump-start', costText: card.manaCost || '', cost: card.cost,
+      castCard: card, wholeCard: card, exileAfter: true, discardLand: 0, discardCard: 1, exileOthers: 0, escapeCounters: 0 });
+  }
+  m = clean.replace(/\s+/g, ' ').match(/escape—(.+?)(?:\.|$)/i);
+  if (m) {
+    const parts = m[1].split(',').map(x => x.trim()).filter(Boolean);
+    let manaPart = null, exileN = 0, okParts = true;
+    parts.forEach(part => {
+      const ex = part.match(/^exile (a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+) (other )?cards? from your graveyard$/i);
+      if (ex) { exileN = playNumWord(ex[1]) || parseInt(ex[1], 10) || 0; return; }
+      if (/^\{[^}]*\}(\{[^}]*\})*$/.test(part.replace(/\s+/g, ''))) { manaPart = part.replace(/\s+/g, ''); return; }
+      okParts = false;
+    });
+    const c = (okParts && manaPart && exileN > 0) ? manaOnly(manaPart) : null;
+    if (c) {
+      /* the printed counter wordings: "<Name> escapes with a
+         +1/+1 counter on it" (Woe Strider, Polukranos) or
+         "enters with N +1/+1 counters on it if it escaped" —
+         either is followed exactly; a plain unconditional
+         enters-with-counters line is NOT escape counters. */
+      const escText = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
+      const escCountersM = escText.match(/escapes with (\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten) \+1\/\+1 counters? on it/i) ||
+        escText.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten) \+1\/\+1 counters? on it if it escaped/i);
+      modes.push({ kind: 'escape', label: 'Escape', costText: manaPart, cost: c,
+        castCard: card, wholeCard: card, exileAfter: false, discardLand: 0, discardCard: 0, exileOthers: exileN,
+        escapeCounters: escCountersM ? (playNumWord(escCountersM[1]) || parseInt(escCountersM[1], 10) || 0) : 0 });
+    }
+  }
+  return modes;
+}
+
+/* Can `who` cast `card` from their graveyard by `mode` right
+   now — and if not, why not, in plain words (the v71 rule:
+   the panel shows the reason on the button). Checks mana
+   (through the real planner, reducers included), the
+   additional-cost supplies (a land in hand for retrace, a
+   card for jump-start, enough OTHER graveyard cards for
+   escape), and X affordability at X = 0. Pays nothing. */
+function playGraveModeCheck(G, who, card, mode) {
+  const P = G.players[who];
+  if (!mode) return { ok: false, reason: 'That graveyard cast is not one the game can run.' };
+  if (mode.discardLand && !P.hand.some(c => c.isLand)) return { ok: false, reason: mode.label + ' needs a land card in your hand to discard — you have none.' };
+  if (mode.discardCard && !P.hand.length) return { ok: false, reason: mode.label + ' needs a card in your hand to discard — your hand is empty.' };
+  if (mode.exileOthers && P.graveyard.filter(c => c !== card).length < mode.exileOthers) {
+    return { ok: false, reason: 'Escape needs ' + mode.exileOthers + ' other cards in your graveyard to exile — you have ' + P.graveyard.filter(c => c !== card).length + '.' };
+  }
+  const base = { generic: mode.cost.generic, pips: mode.cost.pips, x: 0 };
+  if (!playTryPayCard(G, who, mode.castCard, base, { kind: 'spell', card: mode.castCard })) {
+    return { ok: false, reason: 'Not enough mana for the ' + mode.label.toLowerCase() + ' cost ' + (mode.costText || '') + ' right now.' };
+  }
+  return { ok: true };
+}
+
+/* Cast a card from a graveyard by one of its printed modes
+   (playParseGraveModes). EVERYTHING is validated before
+   anything is paid — the mode, the target, the additional
+   costs' supplies, then the mana last; a refused cast pays
+   nothing and says why. opts: { target, target2, modeEffect,
+   xValue, discardIdx, exileIdxs } — the UI collects the
+   additional-cost choices (which land to discard, which
+   graveyard cards to exile) BEFORE calling, and the engine
+   re-checks them here. The spell goes on the stack with its
+   grave-mode flags; playResolveStackItem routes the
+   exile-after (flashback / jump-start / aftermath) and the
+   escape counters, and disturb rides its own flag. */
+function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
+  opts = opts || {};
+  const P = G.players[who];
+  const card = P.graveyard[graveIdx];
+  if (!card) return { ok: false, reason: 'That card is no longer in the graveyard.' };
+  const mode = playParseGraveModes(card).find(mm => mm.kind === modeKind);
+  if (!mode) return { ok: false, reason: card.name + ' cannot be cast from the graveyard that way.' };
+  const castCard = mode.castCard;
+  const isPerm = !!(castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker || castCard.isBattle);
+  let effect = opts.modeEffect ? opts.modeEffect : (isPerm ? { kind: 'none' } : playParseEffect(castCard));
+  /* a modal graveyard spell with no mode supplied (the
+     headless / AI path) falls back to its first resolvable
+     mode, exactly like playCast; the human UI always supplies
+     the chosen mode (one button per mode in the panel). */
+  if (!opts.modeEffect && effect.kind === 'modal') {
+    const pick = effect.modes.find(m2 => m2.effect);
+    opts = Object.assign({}, opts, { modeText: pick ? pick.text : effect.modes[0].text });
+    effect = pick ? pick.effect : { kind: 'manual', text: opts.modeText };
+  }
+  if (!isPerm && effect.kind === 'counter') return { ok: false, reason: 'counter-window' };
+  /* the target, collected before anything is paid */
+  let target = opts.target || null;
+  const auraSpec = (modeKind === 'disturb' && castCard.isAura) ? (castCard.auraTarget || playParseAuraTarget(castCard)) : null;
+  if (auraSpec) {
+    if (!target) return { ok: false, reason: 'needs-target' };
+    if (!playAuraHost(G, auraSpec, who, target)) return { ok: false, reason: 'That is not a legal host for ' + castCard.name + ' — it enchants ' + auraSpec.text.toLowerCase() + '.' };
+    const la = target.kind === 'perm' ? playTargetLegal(G, who, castCard, target.player, G.players[target.player].battlefield.find(x => x.id === target.permId)) : { ok: true };
+    if (!la.ok) return { ok: false, reason: la.reason };
+  } else if (!isPerm && playSpellNeedsTarget(effect)) {
+    if (!target) return { ok: false, reason: 'needs-target' };
+    if (target.kind === 'perm') {
+      const tpm = G.players[target.player].battlefield.find(x => x.id === target.permId);
+      const te = effect.kind === 'multi' ? (effect.effects || []).find(playEffectNeedsTarget) : effect;
+      if (te && te.spec && !(tpm && playSpecMatchesPm(te.spec, tpm))) return { ok: false, reason: 'That spell needs ' + playSpecNoun(te.spec) + '.' };
+      if (tpm) { const lt = playTargetLegal(G, who, castCard, target.player, tpm); if (!lt.ok) return { ok: false, reason: lt.reason }; }
+      if (playTwoTargetEffect(effect) && !opts.target2) return { ok: false, reason: 'needs-target' };
+      if (opts.target2 && opts.target2.kind === 'perm') {
+        const t2 = G.players[opts.target2.player].battlefield.find(x => x.id === opts.target2.permId);
+        if (t2) { const lt2 = playTargetLegal(G, who, castCard, opts.target2.player, t2); if (!lt2.ok) return { ok: false, reason: lt2.reason }; }
+      }
+    }
+  } else if (isPerm) {
+    const etbT = playEtbTargetEffect(castCard);
+    if (etbT && !target) return { ok: false, reason: 'needs-target' };
+    if (etbT && target && target.kind === 'perm') {
+      const tpm = G.players[target.player].battlefield.find(x => x.id === target.permId);
+      if (tpm) { const lt = playTargetLegal(G, who, castCard, target.player, tpm); if (!lt.ok) return { ok: false, reason: lt.reason }; }
+    }
+  }
+  /* the additional costs' supplies, re-checked */
+  if (mode.discardLand) {
+    const dc = P.hand[opts.discardIdx];
+    if (!dc || !dc.isLand) return { ok: false, reason: 'Retrace needs you to choose a land card in your hand to discard.' };
+  }
+  if (mode.discardCard) {
+    if (!P.hand[opts.discardIdx]) return { ok: false, reason: 'Jump-start needs you to choose a card in your hand to discard.' };
+  }
+  let exileCards = [];
+  if (mode.exileOthers) {
+    const idxs = (opts.exileIdxs || []).slice();
+    if (idxs.length !== mode.exileOthers) return { ok: false, reason: 'Escape needs exactly ' + mode.exileOthers + ' other graveyard cards chosen to exile.' };
+    const seen = {};
+    for (let ii = 0; ii < idxs.length; ii++) {
+      if (idxs[ii] === graveIdx || seen[idxs[ii]] || !P.graveyard[idxs[ii]]) return { ok: false, reason: 'Those escape exile picks are not legal any more.' };
+      seen[idxs[ii]] = true;
+      exileCards.push(P.graveyard[idxs[ii]]);
+    }
+  }
+  /* X, then the mana (paid only now that everything checks out) */
+  const xValue = mode.cost.x > 0 ? Math.max(0, Math.min(opts.xValue != null ? opts.xValue : 0, playMaxX(G, who, castCard, mode.cost))) : 0;
+  const paid = playPayCost(G, who, mode.cost, { payFor: { kind: 'spell', card: castCard }, xValue: xValue });
+  if (!paid) return { ok: false, reason: 'Not enough mana for the ' + mode.label.toLowerCase() + ' cost ' + (mode.costText || '') + '.' };
+  /* pay the additional costs */
+  P.graveyard.splice(P.graveyard.indexOf(card), 1);
+  if (mode.discardLand || mode.discardCard) {
+    playDiscard(G, who, opts.discardIdx, ' to pay for ' + card.name + '’s ' + mode.label.toLowerCase() + '.');
+    playFlushDiscardEvents(G);
+  }
+  if (exileCards.length) {
+    exileCards.forEach(c => {
+      const ix = P.graveyard.indexOf(c);
+      if (ix >= 0) { P.graveyard.splice(ix, 1); P.exile.push(c); }
+    });
+    playLog(G, P.name + ' exiled ' + exileCards.length + ' card' + (exileCards.length > 1 ? 's' : '') + ' from their graveyard to pay ' + card.name + '’s escape cost.');
+  }
+  const item = { kind: 'spell', who: who, card: castCard, wholeCard: (castCard === card ? null : card),
+    label: castCard.name + ' (' + mode.label.toLowerCase() + ')', effect: effect, target: target, target2: opts.target2 || null,
+    modeText: opts.modeText || null, isPerm: isPerm,
+    xValue: xValue, graveMode: mode.kind, exileAfter: !!mode.exileAfter,
+    escaped: mode.kind === 'escape', escapeCounters: mode.escapeCounters || 0, disturb: mode.kind === 'disturb' };
+  if (!isPerm && playSpellNeedsTarget(effect)) { item.needsTarget = true; item.effects = [effect]; }
+  G.stack.push(item);
+  playLog(G, P.name + ' cast ' + castCard.name + ' from the graveyard (' + mode.label + ' ' + (mode.costText || '') + ').');
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: castCard }, playEventWatchers(G)));
+  playResolveStack(G);
+  return { ok: true };
+}
+
+/* The human's pick for a paused edict (G.pendingSacrifice):
+   sacrifice the tapped permanent of theirs, then keep
+   draining — and if a second edict queued behind this one,
+   offer its pick next. */
+function playApplySacrificePick(G, permId) {
+  const pend = G.pendingSacrifice;
+  if (!pend) return { ok: false, reason: 'No sacrifice is waiting for your pick.' };
+  const pm = G.players.you.battlefield.find(x => x.id === permId);
+  if (!pm) return { ok: false, reason: 'That permanent is no longer on your battlefield.' };
+  if (!playSpecMatchesPm(pend.spec, pm)) return { ok: false, reason: 'That edict needs ' + playSpecNoun(pend.spec) + ' — ' + pm.card.name + ' does not match.' };
+  G.pendingSacrifice = null;
+  playSacrifice(G, 'you', pm);
+  playLog(G, pend.label + ': you sacrificed ' + pm.card.name + '.');
+  if (G._sacrificeQueue && G._sacrificeQueue.length) {
+    const nxt = G._sacrificeQueue.shift();
+    const cands = G.players.you.battlefield.filter(x => playSpecMatchesPm(nxt.spec, x));
+    if (cands.length) {
+      G.pendingSacrifice = { player: 'you', spec: nxt.spec, label: nxt.label, sourceName: nxt.sourceName };
+      playLog(G, nxt.label + ': choose ' + playSpecNoun(nxt.spec) + ' of yours to sacrifice (tap it on your battlefield).');
+      return { ok: true };
+    }
+    playLog(G, nxt.label + ': you have no ' + playSpecNoun(nxt.spec).replace(/^an? /, '') + ' to sacrifice.');
+  }
+  playProcessEvents(G);
+  playSweepDeaths(G);
+  playCheckEnd(G);
+  playResolveStack(G);
+  return { ok: true };
+}
+
+/* Would the AI cast this graveyard card by this mode, and at
+   what? A stated, conservative heuristic: a permanent comes
+   back whenever the AI can pay; a spell comes back only when
+   it parses to a real effect the AI already knows how to aim
+   (the same judgements as its hand spells — draw / life /
+   tokens / an edict are simply good; removal and damage need
+   a victim worth hitting); retrace and jump-start
+   additionally need a hand the AI can spare a card from. */
+function playAiGraveWants(G, who, card, mode) {
+  const P = G.players[who];
+  const foe = who === 'you' ? 'ai' : 'you';
+  if (!playGraveModeCheck(G, who, card, mode).ok) return null;
+  const out = { target: null, target2: null, modeEffect: null, xValue: 0, discardIdx: null, exileIdxs: null };
+  if (mode.discardLand) {
+    /* retrace is conservative: a land is spared only when the
+       hand holds another one, or the battlefield is already
+       land-rich (four or more). */
+    const li = P.hand.findIndex(c => c.isLand);
+    const handLands = P.hand.filter(c => c.isLand).length;
+    const bfLands = P.battlefield.filter(pm => pm.card.isLand).length;
+    if (li < 0 || (handLands < 2 && bfLands < 4)) return null;
+    out.discardIdx = li;
+  }
+  if (mode.discardCard) {
+    if (P.hand.length < 3) return null;
+    let worst = 0;
+    P.hand.forEach((c, i) => { if ((c.cmc || 0) < (P.hand[worst].cmc || 0)) worst = i; });
+    out.discardIdx = worst;
+  }
+  if (mode.exileOthers) {
+    const others = P.graveyard.map((c, i) => ({ c: c, i: i })).filter(x => x.c !== card)
+      .sort((a, b) => (a.c.cmc || 0) - (b.c.cmc || 0));
+    if (others.length < mode.exileOthers + 1) return null; /* conservative: keep a spare */
+    out.exileIdxs = others.slice(0, mode.exileOthers).map(x => x.i);
+  }
+  if (mode.cost.x > 0) out.xValue = playMaxX(G, who, mode.castCard, mode.cost);
+  const castCard = mode.castCard;
+  const isPerm = !!(castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker || castCard.isBattle);
+  if (mode.kind === 'disturb') {
+    const spec = castCard.auraTarget || playParseAuraTarget(castCard);
+    const host = spec ? playAiAuraTarget(G, who, Object.assign({}, castCard, { auraTarget: spec })) : null;
+    if (!host) return null;
+    out.target = host;
+    return out;
+  }
+  if (isPerm) { out.target = playAiEtbTarget(G, who, castCard); return out; }
+  let eff = playParseEffect(castCard);
+  if (eff.kind === 'modal') {
+    const pick = eff.modes.find(mm => mm.effect);
+    if (!pick) return null;
+    out.modeEffect = pick.effect;
+    eff = pick.effect;
+  }
+  if (eff.kind === 'counter' || eff.kind === 'none' || eff.kind === 'manual') return null;
+  if (eff.kind === 'sacrifice-pick') return null; /* the AI does not spend a card to sacrifice its own permanent */
+  if (eff.kind === 'damage' || eff.kind === 'destroy' || eff.kind === 'exile' || eff.kind === 'bounce') {
+    if (eff.spec) {
+      const victims = G.players[foe].battlefield.filter(pm => playSpecMatchesPm(eff.spec, pm) &&
+        !(eff.kind === 'destroy' && playHasKw(pm, 'indestructible')) && playTargetLegal(G, who, castCard, foe, pm).ok)
+        .sort((a, b) => (b.card.cmc - a.card.cmc) || (playEffPower(b) - playEffPower(a)));
+      if (!victims.length) return null;
+      if (eff.kind === 'damage' && playEffToughness(victims[0]) > eff.amount) return null;
+      out.target = { kind: 'perm', player: foe, permId: victims[0].id };
+      return out;
+    }
+    if (eff.target === 'any' || eff.target === 'creature' || eff.target === 'player') {
+      const victims = G.players[foe].battlefield.filter(pm => pm.card.isCreature && !playHasKw(pm, 'indestructible') &&
+        playTargetLegal(G, who, castCard, foe, pm).ok).sort((a, b) => playEffPower(b) - playEffPower(a));
+      if (victims.length && (eff.kind !== 'damage' || playEffToughness(victims[0]) <= eff.amount)) {
+        out.target = { kind: 'perm', player: foe, permId: victims[0].id };
+        return out;
+      }
+      if (eff.kind === 'damage' && (eff.target === 'any' || eff.target === 'player')) { out.target = { kind: 'player', player: foe }; return out; }
+      return null;
+    }
+  }
+  if (eff.kind === 'fight' || eff.kind === 'bite') {
+    const ft = playAiFightTargets(G, { who: who, sourceCard: castCard, sourcePermId: null, effects: [eff] }, eff);
+    if (!ft || !ft.kill) return null;
+    out.target = ft.target; out.target2 = ft.target2 || null;
+    return out;
+  }
+  return out;
 }
 
 /* v81: forage cost helpers. To forage is to exile three
@@ -16732,7 +17367,7 @@ function playParseActivatedCost(costText) {
       if (!eCount) out.parts.push('Pay ' + manaChunk);
       continue;
     }
-    if ((m = c.match(/^sacrifice (this [a-z]+|another [a-z]+|an? [a-z]+|two [a-z]+s|three [a-z]+s)$/i))) {
+    if ((m = c.match(/^sacrifice (this [a-z]+|another [a-z]+|an? [a-z]+(?: or [a-z]+)?|two [a-z]+s|three [a-z]+s)$/i))) {
       const phrase = m[1].toLowerCase();
       if (/^(two|three) /.test(phrase)) return null; // multi-sacrifice costs stay manual (the choice flow picks ONE victim)
       const isSelf = phrase.indexOf('this ') === 0;
@@ -16744,6 +17379,20 @@ function playParseActivatedCost(costText) {
       if (noun === 'token' && isSelf) {
         out.sacrifice = { scope: 'self', types: null };
         out.parts.push('Sacrifice this token');
+        continue;
+      }
+      /* v82: a DISJUNCTIVE noun ("Sacrifice a creature or
+         planeswalker", "a creature or artifact") — the choice
+         is the player's: the victim spec carries BOTH types
+         and playSacMatches (and the UI's victim tap) already
+         accept either. Each noun must be a plain type the
+         single-noun form accepts, and "permanent" may not be
+         one of a pair (it would swallow the other). */
+      if (!isSelf && noun.indexOf(' or ') >= 0) {
+        const nouns = noun.split(' or ').map(x => x.replace(/^(a|an) /, '').trim());
+        if (nouns.length !== 2 || nouns.some(n => !(n in PLAY_SAC_NOUNS)) || nouns.indexOf('permanent') >= 0) return null;
+        out.sacrifice = { scope: isAnother ? 'another' : 'any', types: nouns };
+        out.parts.push('Sacrifice ' + (isAnother ? 'another ' : 'a ') + nouns.join(' or '));
         continue;
       }
       if (!(noun in PLAY_SAC_NOUNS)) return null; // "Sacrifice a Treasure", "Sacrifice a Food"… stay manual
@@ -17355,7 +18004,7 @@ function playFireRadTrigger(G, who) {
   G.stack.push(item);
   playLog(G, 'On the stack: ' + item.label + ' (' + rad + ' rad counter' + (rad === 1 ? '' : 's') + ' — mill ' + rad + ', then lose 1 life and remove a rad counter for each nonland card milled).');
   playResolveStack(G);
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) {
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) {
     G.beginPaused = 'rad';
   }
 }
@@ -17395,6 +18044,8 @@ function playNewGame(youCards, aiCards, opts) {
        and a manifest dread waiting on the human's choice of
        which of the top two cards goes to the graveyard. */
     pendingManifest: null, pendingDread: null,
+    /* v82: the human's own edict pick (see playResolveTriggerEffects). */
+    pendingSacrifice: null,
     /* v75: Adventure cards waiting in exile — { who, card }
        entries; the card itself sits in that player's exile. */
     adventures: []
@@ -17455,7 +18106,7 @@ function playStartTurn(G, who) {
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { G.beginPaused = 'draw'; return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { G.beginPaused = 'draw'; return; }
   playDrawStep(G, who);
 }
 
@@ -17528,7 +18179,16 @@ function playNewPerm(G, card) {
        manifested one does not). regenShields counts the
        regeneration shields on the permanent (each replaces
        ONE destruction; all are removed at cleanup). */
-    faceDown: false, faceDownCard: null, cloaked: false, regenShields: 0
+    faceDown: false, faceDownCard: null, cloaked: false, regenShields: 0,
+    /* v82: a permanent cast face down BY ITS OWN morph /
+       disguise cost flips for that cost, not the card's mana
+       cost (faceUpCost / faceUpCostText; a manifested or
+       cloaked card leaves them null and flips for its mana
+       cost, as v81 had it). megaMorph adds a +1/+1 counter on
+       the flip. disturbExile: a permanent cast with disturb is
+       exiled instead of going to the graveyard when it leaves
+       the battlefield (the printed disturb rule). */
+    faceUpCost: null, faceUpCostText: null, megaMorph: false, morphCast: false, disturbExile: false
   };
 }
 
@@ -17716,6 +18376,13 @@ function playRemovePerm(G, who, pm, dest) {
        never reaches a graveyard or exile. */
   } else if (dest === 'exile') {
     P.exile.push(pm.wholeCard || pm.card); /* v70: a split face leaves as the whole card */
+  } else if (dest !== 'hand' && pm.disturbExile) {
+    /* v82: a permanent cast with disturb is exiled instead of
+       going to the graveyard when it would be put there (the
+       printed disturb rule). A bounce to hand is unaffected —
+       disturb's replacement covers the graveyard only. */
+    P.exile.push(pm.wholeCard || pm.card);
+    playLog(G, pm.card.name + ' was exiled instead of going to the graveyard (it was cast with disturb).');
   } else if (dest === 'hand') {
     /* v69: bounce. Commanders and tokens never reach this branch —
        the commander rule above already sent a commander to the
@@ -18307,6 +18974,13 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
       if (fi < 0) fi = 0;
     }
     castCard = card.faces[fi];
+  }
+  /* v82: an AFTERMATH half is cast only from the graveyard —
+     from hand it simply is not a legal cast (the same test
+     playParseGraveModes uses to offer the mode). */
+  if (card.isSplit && castCard !== card &&
+      /^aftermath\b/im.test(String(castCard.oracleText || '').replace(/\([^)]*\)/g, ' '))) {
+    return { ok: false, reason: castCard.name + ' has aftermath — it can only be cast from your graveyard.' };
   }
   /* v74: the land refusal judges the CHOSEN face — a land-front
      MDFC can still cast its spell back face, and a land face
@@ -19500,7 +20174,7 @@ function playAiMain(G, who) {
      staged turn flow resumes it when the stack settles — it never
      plays on through a pending human decision. */
   const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice ||
-    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread); /* v69 pauses join the list; v72 adds the grave pick */
+    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice); /* v69 pauses join the list; v72 adds the grave pick */
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
@@ -19520,14 +20194,63 @@ function playAiMain(G, who) {
      can pay and the real creature is worth more face-up than
      a vanilla 2/2 — printed power + toughness of 5 or more, or
      any printed keyword (a stated heuristic). Turning face up
-     does not use the stack, so it simply happens here. */
+     does not use the stack, so it simply happens here.
+     v82: a morph / disguise cast flips for its MORPH cost —
+     the guard prices the flip by pm.faceUpCost when the
+     permanent carries one. */
   P.battlefield.filter(pm => pm.faceDown && pm.faceDownCard).forEach(pm => {
     if (G.winner || paused()) return;
     const real = pm.faceDownCard;
-    if (!real.isCreature || (real.cost && real.cost.x > 0)) return;
+    const flipCost = pm.faceUpCost || real.cost;
+    if (!real.isCreature || (flipCost && flipCost.x > 0)) return;
     const worth = (parseInt(real.power, 10) || 0) + (parseInt(real.toughness, 10) || 0);
     if (worth >= 5 || (real.keywords || []).length > 0) playTurnFaceUp(G, who, pm.id);
   });
+  if (paused()) return;
+  /* v82: the AI casts a morph / disguise card FACE DOWN for
+     {3} when it cannot afford the card's real cost — a 2/2
+     now beats a dead card in hand — or when the card carries
+     a turned-face-up trigger and the AI can also afford the
+     flip (the combat-trick shape: the 2/2 blocks, then flips
+     into its trigger). A stated heuristic, deliberately
+     narrow. */
+  P.hand.map((c, i) => ({ c: c, i: i })).filter(x => !!playParseMorphCost(x.c)).forEach(x => {
+    if (G.winner || paused()) return;
+    if (!playTryPayCard(G, who, x.c, { generic: 3, pips: [], x: 0 }, { kind: 'spell', card: x.c })) return; /* {3} not payable either */
+    const affordReal = !!playTryPayCard(G, who, x.c, x.c.cost, { kind: 'spell', card: x.c });
+    const mc = playParseMorphCost(x.c);
+    const futs = playParseFaceUpTriggers(x.c);
+    const trick = futs.length > 0 && futs.every(d => !d.optional && d.effects.length > 0) &&
+      !!playTryPayCard(G, who, x.c, mc.cost, { kind: 'spell', card: x.c });
+    if (!affordReal || trick) {
+      const curIdx = P.hand.indexOf(x.c); /* an earlier face-down cast this pass may have shifted the hand */
+      if (curIdx < 0) return;
+      const res = playCastFaceDown(G, who, curIdx);
+      if (res.ok) { playProcessEvents(G); playResolveStack(G); }
+    }
+  });
+  if (paused()) return;
+  /* v82: the AI casts from its GRAVEYARD by the printed modes
+     (playAiGraveWants carries the stated heuristic: flashback
+     when the spell is worth it and payable, escape / retrace
+     conservatively). A bounded loop, like the hand cast loop. */
+  {
+    let graveGuard = 0;
+    while (graveGuard++ < 4 && !G.winner && !paused()) {
+      let actedGrave = false;
+      for (let gi = 0; gi < P.graveyard.length && !actedGrave; gi++) {
+        const gc = P.graveyard[gi];
+        const gModes = playParseGraveModes(gc);
+        for (let mi = 0; mi < gModes.length && !actedGrave; mi++) {
+          const wants = playAiGraveWants(G, who, gc, gModes[mi]);
+          if (!wants) continue;
+          const res = playCastFromGraveyard(G, who, gi, gModes[mi].kind, wants);
+          if (res.ok) { actedGrave = true; playResolveStack(G); }
+        }
+      }
+      if (!actedGrave) break;
+    }
+  }
   if (paused()) return;
   let guard = 0;
   while (guard++ < 24 && !G.winner && !paused()) {
@@ -19835,7 +20558,7 @@ function playAiRunTurn(G) {
     playAiMain(G, 'ai');
     if (G.winner) { G.aiStage = null; return 'done'; }
     /* v68: the AI's main can pause on a human event trigger now. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) return 'paused';
     if (playBeginCombat(G)) return 'paused';
     G.aiStage = 'attack';
   }
@@ -19868,7 +20591,7 @@ function playAiFinishTurn(G) {
     playAiMain(G, 'ai');
     /* v68: the second main can pause on a human event trigger;
        resuming re-enters here and goes straight to the end step. */
-    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread)) { G.aiMain2Paused = true; return 'paused'; }
+    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice)) { G.aiMain2Paused = true; return 'paused'; }
     if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   } else if (!G.winner && G.aiMain2Paused) {
     G.aiMain2Paused = false;
@@ -19958,7 +20681,15 @@ const playUI = {
   /* v66: what to do once a paused stack fully settles
      ('attackers' after begin-combat triggers, 'end-turn' after
      end-step triggers, 'after-blocks' / 'to-main2' after combat). */
-  afterStack: null
+  afterStack: null,
+  /* v82: graveView = your graveyard panel is open (in the
+     look-panel slot); graveCast = a graveyard cast being
+     collected ({ graveIdx, modeKind, mode, card, castCard,
+     effect, stage, discardIdx, exileIdxs, x, max, target,
+     target2, modeEffect }) — the additional-cost choices are
+     collected BEFORE anything is paid, exactly like an
+     activated ability's. */
+  graveView: false, graveCast: null
 };
 
 /* v66: plain-language names for the game's steps, shown in the
@@ -20506,6 +21237,10 @@ function renderPlayLook() {
   if (G && G.pendingSiege) { box.hidden = false; renderPlaySiege(box); return; } /* v78 */
   if (G && G.pendingDiscover) { box.hidden = false; renderPlayDiscover(box); return; } /* v79 */
   if (G && G.pendingDread) { box.hidden = false; renderPlayDread(box); return; } /* v81 */
+  /* v82: your graveyard panel (view + cast from it) — it
+     yields to every engine pause above, and to a look/search
+     panel below, exactly like the other viewers. */
+  if (G && playUI.graveView && !G.pendingLook) { box.hidden = false; renderPlayGravePanel(box); return; }
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
   /* v79: the explore choice — the revealed nonland card is on
      top of the library and its creature already has its
@@ -20600,6 +21335,147 @@ function renderPlayGravePick(box) {
       '<span class="play-tile-label">' + esc(cand.card.name) + (cand.player === 'ai' ? ' · Practice AI’s graveyard' : '') + '</span></button>'
     ).join('') + '</div>';
   box.hidden = false;
+}
+
+/* v82: your graveyard panel — every card in it (most recent
+   first), and under each card the graveyard casts it offers
+   (playParseGraveModes: flashback, retrace, jump-start,
+   escape, aftermath, disturb), each as its own button with
+   the FULL cost written on it (the mode's cost plus its
+   additional cost). A mode you cannot pay for right now is
+   disabled WITH its reason beside it (the v71 rule), judged
+   by the engine (playGraveModeCheck). A modal spell offers
+   one button per mode — the mode is chosen here, never for
+   you. While an escape cast is collecting its exiles, the
+   panel switches to pick mode: tiles toggle, and the
+   escaping card itself is shown but never tappable. */
+function renderPlayGravePanel(box) {
+  const G = playUI.game;
+  const you = G.players.you;
+  const gc = playUI.graveCast;
+  if (gc && gc.stage === 'exile') {
+    box.innerHTML = '<p><strong>' + esc(gc.card.name) + '</strong> — escape: tap ' + gc.mode.exileOthers +
+      ' OTHER cards in your graveyard to exile as part of its cost (' + gc.exileIdxs.length + ' of ' + gc.mode.exileOthers +
+      ' picked). Nothing is paid until you confirm in the panel below your hand.</p>' +
+      '<div class="play-row">' + you.graveyard.map((c, i) => {
+        if (c === gc.card) return '<div class="play-tile play-hand-tile">' + playTileArt(c) +
+          '<span class="play-tile-label">' + esc(c.name) + '<br><span class="muted small">the escaping card itself</span></span></div>';
+        const on = gc.exileIdxs.indexOf(i) >= 0;
+        return '<button type="button" class="play-tile play-hand-tile' + (on ? ' sel' : '') + '" data-pact="grave-exile" data-idx="' + i + '">' +
+          playTileArt(c) + '<span class="play-tile-label">' + esc(c.name) + (on ? ' · exile' : '') + '</span></button>';
+      }).join('') + '</div>';
+    box.hidden = false;
+    return;
+  }
+  if (!you.graveyard.length) {
+    box.innerHTML = '<p><strong>Your graveyard</strong> is empty.</p>';
+    box.hidden = false;
+    return;
+  }
+  let html = '<p><strong>Your graveyard</strong> — ' + you.graveyard.length + ' card' + (you.graveyard.length > 1 ? 's' : '') +
+    '. A card with a graveyard cast shows its button under it, with the full cost written on the button; the extra choices (which land to discard, which cards to exile) are asked for before anything is paid.</p>';
+  you.graveyard.map((c, i) => ({ c: c, i: i })).reverse().forEach(x => {
+    const modes = playParseGraveModes(x.c);
+    html += '<div class="row wrap gap" style="align-items:flex-start;margin-top:6px;">' +
+      '<div class="play-tile play-hand-tile">' + playTileArt(x.c) + '<span class="play-tile-label">' + esc(x.c.name) + '</span></div>' +
+      '<div>' + (modes.length ? modes.map(mode => {
+        const chk = playGraveModeCheck(G, 'you', x.c, mode);
+        const extra = mode.discardLand ? ' + discard a land' : mode.discardCard ? ' + discard a card' : mode.exileOthers ? ' + exile ' + mode.exileOthers + ' other graveyard cards' : '';
+        const eff = (!mode.castCard.isCreature && !mode.castCard.isArtifact && !mode.castCard.isEnchantment && !mode.castCard.isPlaneswalker && !mode.castCard.isBattle && !mode.castCard.isAura) ? playParseEffect(mode.castCard) : { kind: 'none' };
+        let btns = '';
+        if (eff.kind === 'modal') {
+          btns = eff.modes.map((mm, mi2) =>
+            '<button type="button" class="btn btn-accent" data-pact="btn" data-act="grave-cast" data-midx="' + x.i + '" data-pid="' + mode.kind + '" data-aidx="' + mi2 + '"' + (chk.ok ? '' : ' disabled') + '>' +
+            'Cast — ' + esc(mode.label) + ' ' + esc(mode.costText || '') + esc(extra) + ': ' + esc(mm.text) + (mm.effect ? '' : ' (manual)') + '</button>').join('');
+        } else {
+          btns = '<button type="button" class="btn btn-accent" data-pact="btn" data-act="grave-cast" data-midx="' + x.i + '" data-pid="' + mode.kind + '" data-aidx="-1"' + (chk.ok ? '' : ' disabled') + '>' +
+            'Cast — ' + esc(mode.label) + ' ' + esc(mode.costText || '') + esc(extra) + '</button>';
+        }
+        return '<div class="row wrap gap">' + btns + (chk.ok ? '' : '<span class="muted small">' + esc(chk.reason) + '</span>') + '</div>';
+      }).join('') : '<span class="muted small">No graveyard cast.</span>') + '</div></div>';
+  });
+  box.innerHTML = html;
+  box.hidden = false;
+}
+
+/* v82: begin collecting a graveyard cast from the panel.
+   Stages, in the printed order of a cast: the additional
+   costs' choices (discard / exiles), then X, then the mode
+   (already chosen — one button per mode), then the target.
+   The engine re-validates everything at the end, so a cast
+   that became unpayable mid-collection pays nothing and says
+   why. */
+function playBeginGraveCast(graveIdx, modeKind, modeIdx) {
+  const G = playUI.game;
+  if (!G) return;
+  const you = G.players.you;
+  const card = you.graveyard[graveIdx];
+  if (!card) { renderPlay(); return; }
+  const mode = playParseGraveModes(card).find(mm => mm.kind === modeKind);
+  if (!mode) { showNotice('That graveyard cast is not one the game can run.', 4000); renderPlay(); return; }
+  const chk = playGraveModeCheck(G, 'you', card, mode);
+  if (!chk.ok) { showNotice(chk.reason, 4500); renderPlay(); return; }
+  const castCard = mode.castCard;
+  const isPerm = !!(castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker || castCard.isBattle);
+  let effect = isPerm ? { kind: 'none' } : playParseEffect(castCard);
+  let modeEffect = null, modeText = null;
+  if (effect.kind === 'modal') {
+    const mm = effect.modes[modeIdx];
+    if (!mm) { renderPlay(); return; }
+    modeText = mm.text;
+    modeEffect = mm.effect || { kind: 'manual', text: mm.text };
+    effect = modeEffect;
+  }
+  const aura = (modeKind === 'disturb' && castCard.isAura && (castCard.auraTarget || playParseAuraTarget(castCard))) ?
+    { kind: 'aura', auraSpec: castCard.auraTarget || playParseAuraTarget(castCard) } : null;
+  const gc = { graveIdx: graveIdx, modeKind: modeKind, mode: mode, card: card, castCard: castCard,
+    effect: aura || effect, modeEffect: modeEffect, modeText: modeText, aura: !!aura,
+    stage: null, discardIdx: null, exileIdxs: [], x: 0, max: 0, target: null, target2: null, target1: null };
+  if (mode.discardLand || mode.discardCard) gc.stage = 'discard';
+  else if (mode.exileOthers) gc.stage = 'exile';
+  else if (mode.cost.x > 0) { gc.stage = 'x'; gc.max = playMaxX(G, 'you', castCard, mode.cost); }
+  else if (gc.aura || playSpellNeedsTarget(effect) || (isPerm && !!playEtbTargetEffect(castCard))) {
+    gc.stage = 'target';
+    if (isPerm && !gc.aura) gc.effect = playEtbTargetEffect(castCard);
+  }
+  playUI.graveCast = gc;
+  playUI.graveView = true;
+  if (!gc.stage) { playFinishGraveCast(); return; }
+  renderPlay();
+}
+
+/* v82: the collected choices are complete — hand them to the
+   engine, which validates and pays everything at once. */
+function playFinishGraveCast() {
+  const G = playUI.game;
+  const gc = playUI.graveCast;
+  if (!G || !gc) return;
+  playUI.graveCast = null;
+  const res = playCastFromGraveyard(G, 'you', gc.graveIdx, gc.modeKind, {
+    target: gc.target, target2: gc.target2, modeEffect: gc.modeEffect, modeText: gc.modeText,
+    xValue: gc.x, discardIdx: gc.discardIdx, exileIdxs: gc.exileIdxs
+  });
+  if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4500);
+  if (G.pendingLook) playUI.lookBottom = new Set();
+  playAfterStack();
+}
+
+/* v82: move a collecting graveyard cast to its next stage
+   (after a discard / exile / X choice lands). */
+function playAdvanceGraveCast() {
+  const G = playUI.game;
+  const gc = playUI.graveCast;
+  if (!G || !gc) return;
+  const isPerm = !!(gc.castCard.isCreature || gc.castCard.isArtifact || gc.castCard.isEnchantment || gc.castCard.isPlaneswalker || gc.castCard.isBattle);
+  if (gc.stage === 'discard' || gc.stage === 'exile') {
+    if (gc.mode.cost.x > 0) { gc.stage = 'x'; gc.max = playMaxX(G, 'you', gc.castCard, gc.mode.cost); renderPlay(); return; }
+  }
+  if (gc.stage === 'discard' || gc.stage === 'exile' || gc.stage === 'x') {
+    if (gc.aura) { gc.stage = 'target'; renderPlay(); return; }
+    if (playSpellNeedsTarget(gc.effect)) { gc.stage = 'target'; renderPlay(); return; }
+    if (isPerm && playEtbTargetEffect(gc.castCard)) { gc.effect = playEtbTargetEffect(gc.castCard); gc.stage = 'target'; renderPlay(); return; }
+  }
+  playFinishGraveCast();
 }
 
 /* v73: the proliferate chooser — every counter-bearing object
@@ -20902,6 +21778,33 @@ function renderPlayActions() {
        hand. This outranks every panel except a stack target. */
     html = '<p><strong>' + esc(G.pendingDiscard.label || 'A trigger') + '</strong> — tap ' + G.pendingDiscard.n +
       ' card' + (G.pendingDiscard.n > 1 ? 's' : '') + ' in your hand to discard.</p>';
+  } else if (G.pendingSacrifice) {
+    /* v82: an edict is making YOU sacrifice — tap one of your
+       own permanents that matches. The pick is a real
+       sacrifice (watchers fire), and nothing else can be
+       tapped for anything else while it stands. */
+    html = '<p><strong>' + esc(G.pendingSacrifice.label || 'An edict') + '</strong> — tap ' + playSpecNoun(G.pendingSacrifice.spec) +
+      ' of yours on your battlefield to sacrifice it.</p>';
+  } else if (playUI.graveCast) {
+    /* v82: collecting a graveyard cast — the additional-cost
+       choices first (a discard from hand, or the escape
+       exiles in the graveyard panel above), then X, then the
+       target. NOTHING is paid until every choice is in and
+       playCastFromGraveyard validates the whole cast. */
+    const gc = playUI.graveCast;
+    const gcStage = gc.stage === 'discard' ? (gc.mode.discardLand ? 'tap a LAND card in your hand to discard for it. Nothing is paid yet.' : 'tap a card in your hand to discard for it. Nothing is paid yet.') :
+      gc.stage === 'exile' ? 'tap ' + gc.mode.exileOthers + ' other cards in your graveyard (in the panel above) to exile for its escape cost — ' + gc.exileIdxs.length + ' of ' + gc.mode.exileOthers + ' picked. Nothing is paid yet.' :
+      gc.stage === 'x' ? 'choose X for it below. Nothing is paid yet.' :
+      gc.target1 ? 'now tap the creature it fights or bites. Nothing is paid yet.' :
+      gc.aura ? 'tap the ' + gc.effect.auraSpec.text.replace(/^Enchant\s+/i, '') + ' it enchants (a name bar for a player). Nothing is paid yet.' :
+      'tap its target' + (gc.effect && gc.effect.spec ? ' — ' + playSpecNoun(gc.effect.spec) + ' on either battlefield.' : gc.effect && gc.effect.kind === 'rad' ? ' — a player (tap a name bar).' : ' — a creature on either battlefield, or a player’s life total (tap a name bar).') + ' Nothing is paid yet.';
+    html = '<p>Casting <strong>' + esc(gc.castCard.name) + '</strong> from your graveyard (' + esc(gc.mode.label) + ' ' + esc(gc.mode.costText || '') + ') — ' + gcStage + '</p>' +
+      (gc.stage === 'x' ? '<div class="row wrap gap"><span>X = <strong>' + gc.x + '</strong></span>' +
+        '<button type="button" class="btn" data-pact="btn" data-act="grave-x-minus">−</button>' +
+        '<button type="button" class="btn" data-pact="btn" data-act="grave-x-plus">+</button>' +
+        '<button type="button" class="btn btn-accent" data-pact="btn" data-act="grave-x-done">Set X</button></div>' : '') +
+      (gc.stage === 'exile' ? '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="grave-exile-done"' + (gc.exileIdxs.length === gc.mode.exileOthers ? '' : ' disabled') + '>Exile those ' + gc.mode.exileOthers + ' and continue</button></div>' : '') +
+      '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="grave-cast-cancel">Cancel</button></div>';
   } else if (playUI.pendingAbility) {
     /* v70: collecting the choices of an activated ability whose
        cost or effect needs taps (a sacrifice victim, discards, a
@@ -21109,6 +22012,18 @@ function renderPlayActions() {
             const whyNot = (sel.isSplit || sel.isMdfc || sel.isAdventure) ? null : playUnpayableReason(G, 'you', sel, sel.cost, { kind: 'spell', card: sel });
             html += '<span class="muted small">' + esc(whyNot || 'Not enough mana yet.') + '</span>';
           }
+          /* v82: a morph / disguise card can be cast FACE DOWN
+             for {3} instead — the note names the flip cost it
+             will carry, and an unpayable {3} says why (the
+             v71 rule again). */
+          const morphInfo = playParseMorphCost(sel);
+          if (morphInfo) {
+            const affordFd = !!playTryPayCard(G, 'you', sel, { generic: 3, pips: [], x: 0 }, { kind: 'spell', card: sel });
+            html += '<button type="button" class="btn" data-pact="btn" data-act="cast-facedown"' + (affordFd ? '' : ' disabled') + '>Cast face down for {3}' + (morphInfo.disguise ? ' (disguise)' : '') + '</button>';
+            html += '<span class="muted small">' + (affordFd ?
+              'It enters as a face-down 2/2 with no name' + (morphInfo.disguise ? ' and ward {2}' : '') + '; turn it face up later for its ' + (morphInfo.disguise ? 'disguise' : morphInfo.mega ? 'megamorph' : 'morph') + ' cost ' + esc(morphInfo.costText) + '.' :
+              'Not enough mana to cast it face down — that costs {3}.') + '</span>';
+          }
           if (sel.isSplit) html += '<span class="muted small">A split card — you cast ONE half at that half’s own cost; the other half does not happen.</span>';
           if (sel.isMdfc) html += '<span class="muted small">A modal double-faced card — you play ONE face at that face’s own cost (a land face is played as a land); the other face does not happen.</span>';
           if (sel.isAdventure && !sel.isOmen) html += '<span class="muted small">An Adventure card — Cast opens both halves: the creature itself, or the Adventure spell first. After the spell resolves the card waits in exile “on an adventure” and the creature can be cast from there later.</span>';
@@ -21179,10 +22094,16 @@ function renderPlayActions() {
            the button (the v71 no-silent-dead-button rule). */
         const faceUpBtn = (selPm.faceDown && selPm.faceDownCard) ? (() => {
           const real = selPm.faceDownCard;
+          /* v82: a morph / disguise cast flips for its printed
+             morph cost (selPm.faceUpCost), not the mana cost —
+             the button names that cost; a manifested or cloaked
+             card flips for its mana cost, as v81 had it. */
+          const flipCost = selPm.faceUpCost || real.cost;
+          const flipText = selPm.faceUpCostText || real.manaCost;
           if (!real.isCreature) return '<span class="muted small">Face down — the card underneath is ' + esc(real.name) + ', not a creature, so it can never be turned face up. (Only you can see this.)</span>';
-          if (real.cost && real.cost.x > 0) return '<span class="muted small">Face down — it is ' + esc(real.name) + ' underneath, but cards with X in their cost are not turned face up automatically. (Only you can see this.)</span>';
-          const affordF = !!playTryPay(you, real.cost, { G: G, who: 'you', payFor: { kind: 'other', card: real } });
-          return '<button type="button" class="btn btn-accent" data-pact="btn" data-act="faceup" data-pid="' + selPm.id + '"' + (affordF ? '' : ' disabled') + '>Turn face up — ' + esc(real.name) + (real.manaCost ? ' (' + esc(real.manaCost) + ')' : '') + '</button>' +
+          if (flipCost && flipCost.x > 0) return '<span class="muted small">Face down — it is ' + esc(real.name) + ' underneath, but cards with X in their flip cost are not turned face up automatically. (Only you can see this.)</span>';
+          const affordF = !!playTryPay(you, flipCost, { G: G, who: 'you', payFor: { kind: 'other', card: real } });
+          return '<button type="button" class="btn btn-accent" data-pact="btn" data-act="faceup" data-pid="' + selPm.id + '"' + (affordF ? '' : ' disabled') + '>Turn face up — ' + esc(real.name) + (flipText ? ' (' + esc(flipText) + ')' : '') + '</button>' +
             (affordF ? '' : '<span class="muted small">Not enough mana to turn it face up yet.</span>');
         })() : '';
         html = '<p><strong>' + esc(selPm.card.name) + '</strong>' + (hosts.length ? ' — carrying ' + esc(hosts.join(', ')) : '') + '</p>' +
@@ -21210,6 +22131,11 @@ function renderPlayActions() {
           '🧭 Cast ' + esc(creature.name) + ' from exile — on an adventure (' + esc(creature.manaCost || 'no cost') + ')</button>' +
           (affordA ? '' : '<span class="muted small">Not enough mana yet.</span>') + '</div>';
       });
+      /* v82: your graveyard — view it, and cast from it by the
+         printed modes (flashback and kin ride on the cards
+         themselves in the panel). */
+      html += '<div class="row wrap gap" style="margin-top:8px;">' +
+        '<button type="button" class="btn" data-pact="btn" data-act="grave-view">' + (playUI.graveView ? '✕ Close graveyard' : '🪦 Graveyard (' + you.graveyard.length + ') — view / cast from it') + '</button></div>';
       html += '<div class="row wrap gap" style="margin-top:8px;">' +
         (G.step === 'main1' ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="go-combat">⚔ Go to combat</button>' : '') +
         '<button type="button" class="btn" data-pact="btn" data-act="end-turn">End turn →</button></div>';
@@ -21293,7 +22219,7 @@ function playAfterStack() {
   if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
@@ -21418,6 +22344,7 @@ function playHandlePermTap(side, pid) {
     else renderPlay();
     return;
   }
+
   /* v66: a paused stack trigger of yours outranks everything —
      a creature tap is its target. */
   if (G.pendingStackTarget) {
@@ -21487,6 +22414,19 @@ function playHandlePermTap(side, pid) {
     }
     return;
   }
+  /* v82: a paused edict takes your battlefield taps — the tap
+     IS your sacrifice pick (a real sacrifice; watchers fire).
+     It sits AFTER the stack-target branch on purpose: the
+     engine's own drain answers a waiting stack target first.
+     A tap that does not match the edict says why. */
+  if (G.pendingSacrifice) {
+    if (side !== 'you' || !pm) { showNotice('Tap one of YOUR permanents to sacrifice for the edict.', 3500); return; }
+    const r = playApplySacrificePick(G, pid);
+    if (!r.ok) showNotice(r.reason, 4000);
+    if (!G.pendingSacrifice) playAfterStack();
+    else renderPlay();
+    return;
+  }
   if (playUI.pendingAbility) {
     /* v70: a tap is a choice for the ability being collected —
        the sacrifice victim, or its target. */
@@ -21494,7 +22434,8 @@ function playHandlePermTap(side, pid) {
     if (pa.stage === 'sac') {
       if (side !== 'you' || !pm) { showNotice('Tap one of your own permanents to sacrifice.', 3500); return; }
       if (!playSacMatches(pa.sacSpec, pm) || (pa.sacSpec.scope === 'another' && pm.id === pa.permId)) {
-        showNotice('That ability needs ' + (pa.sacSpec.types ? 'a ' + pa.sacSpec.types[0] : 'a permanent') + ' to sacrifice.', 3500);
+        /* v82: a disjunctive cost names both types it accepts. */
+        showNotice('That ability needs ' + (pa.sacSpec.types ? 'a ' + pa.sacSpec.types.join(' or ') : 'a permanent') + ' to sacrifice.', 3500);
         return;
       }
       pa.sacPermId = pid;
@@ -21643,6 +22584,61 @@ function playHandlePermTap(side, pid) {
     }
     return;
   }
+  /* v82: a graveyard cast collecting its target — the tap is
+     the target (an aura's host, a two-target fight's two
+     picks, a spec removal's permanent, or a plain creature /
+     any-target pick), validated exactly like a hand cast's. */
+  if (playUI.graveCast && playUI.graveCast.stage === 'target') {
+    const gc = playUI.graveCast;
+    if (gc.aura) {
+      const spec = gc.effect.auraSpec;
+      if (spec.kind === 'player') { showNotice('That aura enchants a player — tap a name bar.', 3500); return; }
+      if (!pm) { showNotice('That needs a target on the battlefield.'); return; }
+      if (!playAuraHost(G, spec, 'you', { kind: 'perm', player: side, permId: pid })) { showNotice('That aura needs ' + spec.text.toLowerCase() + '.', 3500); return; }
+      const legalA = playTargetLegal(G, 'you', gc.castCard, side, pm);
+      if (!legalA.ok) { showNotice(legalA.reason, 4000); return; }
+      gc.target = { kind: 'perm', player: side, permId: pid };
+      playFinishGraveCast();
+      return;
+    }
+    const eff = gc.effect;
+    const inner = eff && eff.kind === 'multi' ? (eff.effects || []).find(playEffectNeedsTarget) : eff;
+    if (inner && (inner.kind === 'fight' || inner.kind === 'bite')) {
+      if (inner.self === false && !gc.target1) {
+        if (!pm || side !== 'you' || !pm.card.isCreature) { showNotice('Tap one of YOUR creatures first — it does the ' + (inner.kind === 'fight' ? 'fighting' : 'biting') + '.', 3500); return; }
+        const l1 = playTargetLegal(G, 'you', gc.castCard, side, pm);
+        if (!l1.ok) { showNotice(l1.reason, 4000); return; }
+        gc.target1 = { kind: 'perm', player: side, permId: pid };
+        gc.target = gc.target1;
+        renderPlay();
+        return;
+      }
+      if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.', 3500); return; }
+      if (gc.target1 && gc.target1.permId === pid) { showNotice('A creature cannot ' + (inner.kind === 'fight' ? 'fight' : 'bite') + ' itself — tap a different creature.', 3500); return; }
+      const l2 = playTargetLegal(G, 'you', gc.castCard, side, pm);
+      if (!l2.ok) { showNotice(l2.reason, 4000); return; }
+      gc.target2 = { kind: 'perm', player: side, permId: pid };
+      playFinishGraveCast();
+      return;
+    }
+    if (eff && eff.spec) {
+      if (!pm) { showNotice('That needs a target on the battlefield.'); return; }
+      if (!playSpecMatchesPm(eff.spec, pm)) { showNotice('That spell needs ' + playSpecNoun(eff.spec) + '.', 3500); return; }
+      const legal = playTargetLegal(G, 'you', gc.castCard, side, pm);
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+      gc.target = { kind: 'perm', player: side, permId: pid };
+      playFinishGraveCast();
+      return;
+    }
+    if (!pm || (!pm.card.isCreature && !(eff && eff.kind === 'damage' && eff.target === 'any' && (pm.card.isPlaneswalker || pm.card.isBattle)))) { showNotice('That needs a creature target.'); return; }
+    if (eff && (eff.kind === 'pump' || eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any')) {
+      const legal = playTargetLegal(G, 'you', gc.castCard, side, pm);
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+      gc.target = { kind: 'perm', player: side, permId: pid };
+      playFinishGraveCast();
+    }
+    return;
+  }
   if (playUI.pendingEquip != null && (G.step === 'main1' || G.step === 'main2')) {
     if (side === 'you' && pm && pid === playUI.pendingEquip) { playUI.pendingEquip = null; renderPlay(); return; }
     if (side === 'you' && pm && pm.card.isCreature) {
@@ -21784,6 +22780,24 @@ function playHandlePlayerTap(side) {
     }
     return;
   }
+  /* v82: a graveyard cast collecting its target takes a name
+     bar for its player-shaped targets (and for an
+     enchant-player disturb aura). */
+  if (playUI.graveCast && playUI.graveCast.stage === 'target') {
+    const gc = playUI.graveCast;
+    if (gc.aura) {
+      if (gc.effect.auraSpec.kind === 'player') { gc.target = { kind: 'player', player: side }; playFinishGraveCast(); }
+      else showNotice('That aura enchants a permanent — tap the permanent it should attach to.', 3500);
+      return;
+    }
+    const eff = gc.effect;
+    const playerOk = eff && ((eff.kind === 'damage' && (eff.target === 'any' || eff.target === 'player')) || eff.kind === 'rad' ||
+      (eff.kind === 'xspell' && (eff.effects || []).some(e2 => playEffectNeedsTarget(e2) && (e2.target === 'any' || e2.target === 'player'))));
+    if (!playerOk) { showNotice('That can’t target a player.', 3500); return; }
+    gc.target = { kind: 'player', player: side };
+    playFinishGraveCast();
+    return;
+  }
   if (!playUI.pendingCast) return;
   const eff = playUI.pendingCast.effect;
   /* v73: rad spells and X spells with a player/any-target
@@ -21840,6 +22854,19 @@ function playHandleHandTap(idx) {
     playFinishPendingAbility();
     return;
   }
+  /* v82: a hand tap can be the DISCARD choice of a graveyard
+     cast being collected (retrace's land, jump-start's card)
+     — chosen now, actually discarded only when the cast is
+     finished and paid. */
+  if (playUI.graveCast && playUI.graveCast.stage === 'discard') {
+    const gc = playUI.graveCast;
+    const hc = you.hand[idx];
+    if (!hc) return;
+    if (gc.mode.discardLand && !hc.isLand) { showNotice('Retrace discards a LAND card — tap a land in your hand.', 3500); return; }
+    gc.discardIdx = idx;
+    playAdvanceGraveCast();
+    return;
+  }
   if (G.step === 'discard') {
     playDiscard(G, 'you', idx);
     if (you.hand.length <= 7) playFinishHumanTurn(); else renderPlay();
@@ -21875,7 +22902,7 @@ function playFinishYourCombat() {
   playUI.attackTargets = {}; /* v74 */
   if (G.winner) { renderPlay(); return; }
   /* an end-of-combat trigger of yours may be waiting on a target */
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
   G.step = 'main2';
   playLog(G, 'Second main phase.');
   renderPlay();
@@ -22200,7 +23227,62 @@ function playHandleButton(act, midx, pid, aidx) {
   if (act === 'faceup') {
     const r = playTurnFaceUp(G, 'you', Number(pid));
     if (!r.ok) showNotice(r.reason, 4500);
+    /* v82: a flip can pause on its own turned-face-up
+       trigger's target — renderPlay shows the prompt and the
+       tap handlers continue from there (playAfterStack). */
     renderPlay();
+    return;
+  }
+  /* v82: cast the selected hand card FACE DOWN for {3}
+     (morph / disguise). The engine validates and pays; a
+     refusal says why. Enters triggers and cast watchers
+     settle through the usual event sweep. */
+  if (act === 'cast-facedown') {
+    const idx = playUI.selHand;
+    const res = playCastFaceDown(G, 'you', idx);
+    if (!res.ok) { showNotice(res.reason, 4500); renderPlay(); return; }
+    playUI.selHand = -1;
+    playProcessEvents(G);
+    playAfterStack();
+    return;
+  }
+  /* v82: the graveyard panel toggle, and the graveyard-cast
+     flow (begin / cancel / the escape confirm / the X
+     stepper). The mode kind rides data-pid and the modal
+     mode index data-aidx, through the standard button
+     signature. */
+  if (act === 'grave-view') {
+    playUI.graveView = !playUI.graveView;
+    if (!playUI.graveView) playUI.graveCast = null;
+    renderPlay();
+    return;
+  }
+  if (act === 'grave-cast') {
+    playBeginGraveCast(Number(midx), pid, Number(aidx));
+    return;
+  }
+  if (act === 'grave-cast-cancel') {
+    playUI.graveCast = null;
+    renderPlay();
+    return;
+  }
+  if (act === 'grave-exile-done') {
+    const gc3 = playUI.graveCast;
+    if (gc3 && gc3.stage === 'exile' && gc3.exileIdxs.length === gc3.mode.exileOthers) playAdvanceGraveCast();
+    else { showNotice('Pick exactly ' + (gc3 ? gc3.mode.exileOthers : 0) + ' other graveyard cards to exile first.', 4000); renderPlay(); }
+    return;
+  }
+  if (act === 'grave-x-minus' || act === 'grave-x-plus') {
+    const gc4 = playUI.graveCast;
+    if (gc4 && gc4.stage === 'x') {
+      gc4.x = Math.max(0, Math.min(gc4.max, gc4.x + (act === 'grave-x-plus' ? 1 : -1)));
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'grave-x-done') {
+    const gc5 = playUI.graveCast;
+    if (gc5 && gc5.stage === 'x') playAdvanceGraveCast();
     return;
   }
   /* v81: the manifest dread choice — tap the card that goes
@@ -22323,7 +23405,7 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
     playFinishYourCombat();
     return;
   }
@@ -22345,7 +23427,7 @@ function playHandleButton(act, midx, pid, aidx) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
@@ -22407,6 +23489,22 @@ function initPlay() {
     else if (kind === 'prolif') {
       /* v73: a proliferate chooser tile toggles that object. */
       if (playUI.game) playProliferateToggle(playUI.game, el.getAttribute('data-key'));
+      renderPlay();
+    }
+    else if (kind === 'grave-exile') {
+      /* v82: an escape cast's exile pick tile — toggles that
+         graveyard card in or out of the exile choices (never
+         more than the printed number; the confirm button in
+         the actions panel stays disabled until exactly the
+         printed number is picked). */
+      const gc2 = playUI.graveCast;
+      if (gc2 && gc2.stage === 'exile') {
+        const gi = Number(el.getAttribute('data-idx'));
+        const at = gc2.exileIdxs.indexOf(gi);
+        if (at >= 0) gc2.exileIdxs.splice(at, 1);
+        else if (gc2.exileIdxs.length < gc2.mode.exileOthers) gc2.exileIdxs.push(gi);
+        else showNotice('Escape exiles exactly ' + gc2.mode.exileOthers + ' other cards — untap one of your picks first.', 3500);
+      }
       renderPlay();
     }
     else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'), el.getAttribute('data-midx'), el.getAttribute('data-pid'), el.getAttribute('data-aidx'));
