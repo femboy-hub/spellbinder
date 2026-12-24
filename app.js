@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v85'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v86'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -10091,7 +10091,7 @@ function playTransformClaimed(card) {
    as playParseKeywordInfo. Applied by playRefreshEquip only while
    the Equipment is attached; conditional grants are not claimed. */
 function playParseEquipGrants(card) {
-  const out = { keywords: [], protection: [] };
+  const out = { keywords: [], protection: [], toxicN: 0 };
   if (!card || !card.isEquipment) return out;
   const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
   const push = k => { if (out.keywords.indexOf(k) < 0) out.keywords.push(k); };
@@ -10108,6 +10108,16 @@ function playParseEquipGrants(card) {
     if (/\bcan'?t be blocked\b/i.test(obj)) {
       push('unblockable');
       obj = obj.replace(/\s*,?\s*and\s+can'?t be blocked/i, '').replace(/can'?t be blocked/i, '').trim();
+    }
+    /* v86: a TOXIC grant rides out as a NUMBER (out.toxicN),
+       not a keyword — the term parser below refuses any term
+       with a parameter, so "toxic 2" is lifted out first and
+       the rest of the list parses as before. playRefreshEquip
+       sums it into the host's pm.grantedToxic. */
+    const toxM = obj.match(/\btoxic\s+(\d+)\b/i);
+    if (toxM) {
+      out.toxicN = Math.max(out.toxicN || 0, parseInt(toxM[1], 10));
+      obj = obj.replace(/\s*,?\s*and\s+toxic\s+\d+\b/i, ' ').replace(/\btoxic\s+\d+\b/i, ' ').replace(/\s+/g, ' ').trim().replace(/^,|,$/g, '').trim();
     }
     if (!obj) return;
     const parts = obj.replace(/\s+and\s+/gi, ',').split(',').map(x => x.trim()).filter(Boolean);
@@ -10191,7 +10201,7 @@ function playAuraHost(G, spec, casterWho, target) {
    claimed shape (a conditional or scaling grant is never
    guessed). Applied by playRefreshEquip while attached. */
 function playParseAuraGrants(card) {
-  const out = { p: 0, t: 0, keywords: [], protection: [] };
+  const out = { p: 0, t: 0, keywords: [], protection: [], toxicN: 0 };
   if (!card || !card.isAura) return out;
   const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
   const sentences = text.replace(/\s+/g, ' ').match(/[^.]+\./g) || [];
@@ -10199,6 +10209,19 @@ function playParseAuraGrants(card) {
     if (!kw) return;
     (kw.keywords || []).forEach(k => { if (out.keywords.indexOf(k) < 0) out.keywords.push(k); });
     (kw.protection || []).forEach(q => { if (out.protection.indexOf(q) < 0) out.protection.push(q); });
+  };
+  /* v86: absorb a "has …" list that may carry TOXIC — the
+     number is lifted into out.toxicN first (Necrogen
+     Communion: "Enchanted creature has toxic 2"), the rest of
+     the list parses as keywords exactly as before. */
+  const absorbText = txt => {
+    let rest = String(txt || '');
+    const toxM = rest.match(/\btoxic\s+(\d+)\b/i);
+    if (toxM) {
+      out.toxicN = Math.max(out.toxicN || 0, parseInt(toxM[1], 10));
+      rest = rest.replace(/\s*,?\s*and\s+toxic\s+\d+\b/i, ' ').replace(/\btoxic\s+\d+\b/i, ' ').replace(/\s+/g, ' ').trim().replace(/^,|,$/g, '').trim();
+    }
+    if (rest) absorb(playParseKwList(rest));
   };
   sentences.forEach(rawS => {
     const s = rawS.trim().replace(/\.$/, '');
@@ -10231,11 +10254,11 @@ function playParseAuraGrants(card) {
     if (m) {
       out.p += parseInt(m[1], 10);
       out.t += parseInt(m[2], 10);
-      if (m[3] != null) absorb(playParseKwList(m[3]));
+      if (m[3] != null) absorbText(m[3]);
       return;
     }
     m = s.match(/enchanted creature has (.+)$/i);
-    if (m) absorb(playParseKwList(m[1]));
+    if (m) absorbText(m[1]);
   });
   return out;
 }
@@ -11321,6 +11344,31 @@ function playParseStatics(card) {
       }
       return;
     }
+    /* v86: a TOXIC grant — "<group> have toxic N" (Karumonix,
+       the Rat King: "Other Rats you control have toxic 1") and
+       the conditional self form. Toxic carries a NUMBER, so
+       the keyword-list branch below can never claim it
+       (playParseKwList refuses any term with a parameter); the
+       value rides the static layer as its own descriptor kind
+       and playRefreshStatics sums it into pm.staticToxic,
+       which playEffToxic reads alongside printed toxic. An
+       UNCONDITIONAL self form is the keyword parser's claim
+       (it lands in card.toxicN at normalise), exactly like the
+       selfgrant discipline below — only the conditional self
+       form is claimed here. */
+    {
+      const tm = body.match(/^(.+?)\s+(?:have|has)\s+toxic\s+(\d+)$/i);
+      if (tm) {
+        if (condBad) return;
+        const grpT = playParseGroupPhrase(tm[1]);
+        if (grpT) { out.push({ kind: 'toxicgrant', group: grpT, n: parseInt(tm[2], 10), cond: cond, sentence: sRaw }); return; }
+        if (playIsSelfSubject(tm[1], card, nameFirst)) {
+          if (cond) out.push({ kind: 'selftoxic', n: parseInt(tm[2], 10), cond: cond, sentence: sRaw });
+          return;
+        }
+        return;
+      }
+    }
     m = body.match(/^(.+?)\s+(?:have|has)\s+(.+)$/i);
     if (m) {
       if (condBad) return;
@@ -11358,6 +11406,8 @@ function playRefreshStatics(G) {
     if (!P) return;
     P.battlefield.forEach(pm => {
       pm.staticP = 0; pm.staticT = 0; pm.staticKw = []; pm.staticProt = [];
+      /* v86: granted toxic is recomputed here too (playEffToxic) */
+      pm.staticToxic = 0;
       /* v76: the layered base values are recomputed here too */
       pm.cdaP = null; pm.cdaT = null; pm.baseSetP = null; pm.baseSetT = null;
     });
@@ -11371,6 +11421,9 @@ function playRefreshStatics(G) {
         if (d.cond && !playEvalStaticCond(G, srcWho, d.cond, src)) return;
         if (d.kind === 'selfbuff') { if (src.card.isCreature) { src.staticP += d.p; src.staticT += d.t; } return; }
         if (d.kind === 'selfgrant') { if (src.card.isCreature) addKw(src, d); return; }
+        /* v86: a conditional SELF toxic ("has toxic N as long
+           as …") — the unconditional form is printed toxic. */
+        if (d.kind === 'selftoxic') { if (src.card.isCreature) src.staticToxic = (src.staticToxic || 0) + d.n; return; }
         /* v76: a characteristic-defining ability sets the
            SOURCE's own base value from a live count (Serra
            Avatar and kin). It applies to the permanent itself
@@ -11410,6 +11463,9 @@ function playRefreshStatics(G) {
                battlefield order wins (the game's stated
                approximation of the timestamp rule). */
             if (d.kind === 'baseset') { tgt.baseSetP = d.p; tgt.baseSetT = d.t; }
+            /* v86: a group TOXIC grant sums into the target's
+               static toxic (playEffToxic reads it). */
+            if (d.kind === 'toxicgrant') { tgt.staticToxic = (tgt.staticToxic || 0) + d.n; }
             if (d.keywords) addKw(tgt, d);
           });
         });
@@ -11547,6 +11603,23 @@ function playKwOf(pm) {
 }
 function playHasKw(pm, kw) { return !!pm && playKwOf(pm).indexOf(kw) >= 0; }
 function playCardHasKw(card, kw) { return !!card && (card.keywords || []).indexOf(kw) >= 0; }
+
+/* v86: a permanent's EFFECTIVE toxic value — its printed toxic
+   (card.toxicN, read at normalise) plus every GRANT that feeds
+   the same poison maths: the static layer's toxic grants
+   (pm.staticToxic — Karumonix, the Rat King's "Other Rats you
+   control have toxic 1"), attached Equipment / Aura grants
+   (pm.grantedToxic — Necrogen Communion's "Enchanted creature
+   has toxic 2"), and any temporary grant (pm.tempToxic).
+   Multiple toxic instances SUM: in the real rules each is a
+   separate triggered ability, so a creature with toxic 1
+   granted toxic 2 gives three poison counters. Every poison
+   read (the combat step, the AI's poison maths) goes through
+   here, never through card.toxicN directly. */
+function playEffToxic(pm) {
+  if (!pm || !pm.card) return 0;
+  return (pm.card.toxicN || 0) + (pm.staticToxic || 0) + (pm.grantedToxic || 0) + (pm.tempToxic || 0);
+}
 function playProtList(pm) { return (pm.card.protection || []).concat(pm.grantedProt || []).concat(pm.staticProt || []); }
 function playHasProtFrom(pm, srcCard) { return playProtList(pm).some(q => playProtMatches(srcCard, q)); }
 
@@ -11757,7 +11830,7 @@ function playNormalizeCard(raw) {
   norm.auraTarget = (norm.isSplit || !norm.isAura) ? null : playParseAuraTarget(norm);
   const auraGr = (norm.isSplit || !norm.isAura) ? { p: 0, t: 0, keywords: [], protection: [] } : playParseAuraGrants(norm);
   norm.auraBonus = { p: auraGr.p, t: auraGr.t };
-  norm.auraGrants = { keywords: auraGr.keywords, protection: auraGr.protection };
+  norm.auraGrants = { keywords: auraGr.keywords, protection: auraGr.protection, toxicN: auraGr.toxicN || 0 };
   norm.totemArmor = !!norm.isAura && /\btotem armor\b/i.test(oracle);
   norm.doubleStrike = kwInfo.keywords.indexOf('double strike') >= 0;
   norm.firstStrike = kwInfo.keywords.indexOf('first strike') >= 0;
@@ -12452,7 +12525,7 @@ function playParseEffect(card) {
      rider treatment proliferate / investigate get. v80: a
      surveil clause can be a spell's whole job too (Consider),
      with the same draw rider ("Surveil 1. Draw a card."). */
-  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'eachdamage' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate' || clauseEff.kind === 'sacrifice-each' || clauseEff.kind === 'sacrifice-pick' || clauseEff.kind === 'discard')) {
+  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'eachdamage' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate' || clauseEff.kind === 'sacrifice-each' || clauseEff.kind === 'sacrifice-pick' || clauseEff.kind === 'discard' || clauseEff.kind === 'transform')) {
     const restTxt = text.slice(first.length).trim();
     const drawM = (clauseEff.kind === 'divided' || clauseEff.kind === 'surveil') ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
     if (drawM) clauseEff.after = [{ kind: 'draw', n: playNumWord(drawM[1]) || 1 }];
@@ -13047,12 +13120,39 @@ function playParseTriggerEffectText(clause) {
      that IS what the rules do with it. */
   m = s.match(/\btransform (this (?:creature|permanent|land|artifact|enchantment|planeswalker)|it)\b/i);
   if (m) take(m, { kind: 'transform', target: 'self' });
+  /* v86: TARGETED transforms join the self form — "transform
+     target creature" and the subtype form Waxing Moon prints
+     ("Transform up to one target Werewolf you control"). The
+     target flips in place via playTransformPerm; a target with
+     no other face fizzles with a log note at resolution,
+     exactly like the self form. The subtype rides the effect
+     and is enforced AT RESOLUTION (the target collection has
+     no subtype filter — a non-Werewolf pick fizzles honestly
+     rather than transforming). An Incubator-token target
+     transforms the token's own way (see the resolver). The
+     mass form ("Transform all Humans" — Moonmist) is NOT a
+     target and stays manual, named in "How it plays". */
+  m = s.match(/\btransform (up to one )?target creature\b/i);
+  if (m) take(m, { kind: 'transform', target: 'creature', upTo: !!m[1] });
+  m = s.match(/\btransform (up to one )?target ([a-z]+)( token)? you control\b/i);
+  if (m) take(m, { kind: 'transform', target: 'creature', subtype: m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase(), upTo: !!m[1], ownOnly: true });
   m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'draw', n: n }); }
   m = s.match(/gain (\d+) life/i);
   if (m) take(m, { kind: 'gainlife', amount: parseInt(m[1], 10) });
   m = s.match(/deals (\d+) damage to (any target|target creature|target player|target opponent)/i);
   if (m) { const t = m[2].toLowerCase(); take(m, { kind: 'damage', amount: parseInt(m[1], 10), target: t === 'any target' ? 'any' : (t === 'target creature' ? 'creature' : 'player') }); }
+  /* v86: the REFLEXIVE damage form — "it deals that much
+     damage to any target" (Boros Reckoner's enrage bite). The
+     amount is the damage the triggering event just dealt,
+     baked at collection from the dealt-damage event
+     (amountFrom 'damage'), exactly like the rad form below.
+     Only the single-target shapes are claimed; the Arcbond
+     shape ("…to each other creature and each player") is a
+     granted ability with two sweeps and stays manual, named
+     in "How it plays". */
+  m = s.match(/^(?:it|this creature) deals that much damage to (any target|target creature|target player|target opponent)\b/i);
+  if (m) { const t = m[1].toLowerCase(); take(m, { kind: 'damage', amountFrom: 'damage', target: t === 'any target' ? 'any' : (t === 'target creature' ? 'creature' : 'player') }); }
   m = s.match(/create (\d+|a|an|one|two|three|four|five) (\d+)\/(\d+) ([a-z ]*?)creature tokens?/i);
   if (m && !/for each/i.test(m[4])) {
     const n = playNumWord(m[1]);
@@ -13084,8 +13184,16 @@ function playParseTriggerEffectText(clause) {
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'draw', n: n, who: 'opponent' }); }
   m = s.match(/each player gains (\d+) life/i);
   if (m) take(m, { kind: 'gainlife', amount: parseInt(m[1], 10), who: 'each' });
-  m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
-  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
+  /* v86: "the watched creature" is the EVENT parser's rewrite
+     of "that creature" (see playParseEventSentence's clause0)
+     — the triggering event's subject, resolved through
+     item.subjectPermId. The phrase never appears in real
+     oracle text, so no other parser can produce a 'subject'
+     target by accident: in an activated ability or a step
+     trigger, a printed "that creature" names some earlier
+     target this engine does not track, and stays unclaimed. */
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|the watched creature|it)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : (m[2].toLowerCase() === 'the watched creature' ? 'subject' : 'self') }); }
   /* v81: group counters join the shared vocabulary (the ETB
      parser has claimed them since v72 and the resolver runs
      them for any item; the gap was only here — it is what
@@ -13099,8 +13207,8 @@ function playParseTriggerEffectText(clause) {
      of turn, lose life, mill, sacrifice-this, discard. */
   m = s.match(/deals (\d+) damage to each (opponent|player)/i);
   if (m) take(m, { kind: 'damage', amount: parseInt(m[1], 10), target: m[2].toLowerCase() === 'opponent' ? 'eachOpponent' : 'eachPlayer' });
-  m = s.match(/put (\d+|a|an|one|two|three|four|five) -1\/-1 counters? on (target creature|this creature|it)\b/i);
-  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'counters-minus', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) -1\/-1 counters? on (target creature|this creature|the watched creature|it)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'counters-minus', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : (m[2].toLowerCase() === 'the watched creature' ? 'subject' : 'self') }); }
   m = s.match(/creatures you control get \+(\d+)\/([+-]?\d+) until end of turn/i);
   if (m) take(m, { kind: 'pumpall', p: parseInt(m[1], 10), t: parseInt(m[2], 10) });
   m = s.match(/(this creature|it) gets \+(\d+)\/([+-]?\d+) until end of turn/i);
@@ -13187,6 +13295,37 @@ function playParseTriggerEffectText(clause) {
      rather than half-run. These ARE real sacrifices: the
      resolver routes every pick through playSacrifice, so v80's
      sacrifice watchers fire for them. */
+  /* v86: the QUALIFIED edict — "each opponent sacrifices a
+     creature or planeswalker with the greatest mana value
+     among creatures and planeswalkers they control" (Soul
+     Shatter, Flare of Malice) and its greatest-power /
+     greatest-toughness siblings. Claimed only when the
+     sacrificed phrase and the "among" phrase read as the SAME
+     spec through the strict spec parser — a mismatch leaves
+     the clause unclaimed rather than half-run, and an
+     "unless they pay…" tail (Tariff) never matches this
+     anchored shape at all. The qualifier rides the effect;
+     the resolver keeps only the tied-for-greatest matches and
+     the affected player chooses among the ties. */
+  m = s.match(/^each (player|opponent) sacrifices an? (.+?) with the (greatest|highest) (mana value|power|toughness)(?: among (.+))?$/i);
+  if (m) {
+    const specQ = playParseSacSpecPhrase(m[2]);
+    /* the "among" phrase is printed in the plural with "and"
+       and a trailing "they control" ("among creatures and
+       planeswalkers they control") — normalised to the
+       sacrifice phrase's own grammar before the strict parser
+       reads it, so the equality check compares like with like. */
+    const normAmong86 = p => String(p || '').toLowerCase()
+      .replace(/\s+(they|you) control$/, '')
+      .replace(/\bcreatures\b/g, 'creature').replace(/\bplaneswalkers\b/g, 'planeswalker')
+      .replace(/\bartifacts\b/g, 'artifact').replace(/\benchantments\b/g, 'enchantment')
+      .replace(/\blands\b/g, 'land').replace(/\bpermanents\b/g, 'permanent')
+      .replace(/\s+and\s+/g, ' or ');
+    const specAmong = m[5] ? playParseSacSpecPhrase(normAmong86(m[5])) : specQ;
+    if (specQ && specAmong && JSON.stringify(specQ) === JSON.stringify(specAmong)) {
+      take(m, { kind: 'sacrifice-each', who: m[1].toLowerCase() === 'player' ? 'each' : 'opponents', spec: specQ, qualifier: m[4].toLowerCase() === 'mana value' ? 'cmc' : m[4].toLowerCase() });
+    }
+  }
   m = s.match(/^each player sacrifices an? (.+)$/i);
   if (m) { const spec = playParseSacSpecPhrase(m[1]); if (spec) take(m, { kind: 'sacrifice-each', who: 'each', spec: spec }); }
   m = s.match(/^each opponent sacrifices an? (.+)$/i);
@@ -13290,6 +13429,19 @@ function playParseTriggerEffectText(clause) {
   if (m) take(m, { kind: 'connive', n: m[3] ? parseInt(m[3], 10) : 1, target: 'creature' });
   m = s.match(/^target [a-z]+ you control connives\b/i);
   if (m) take(m, { kind: 'connive', n: 1, target: 'creature' });
+  /* v86: Mask of the Schemer's connive — "it connives X,
+     where X is the amount of damage it dealt to that player",
+     printed as the whole effect of a combat-damage trigger
+     whose subject is the EQUIPPED creature. The where-clause
+     is consumed whole (it DEFINES X, like the rad forms), and
+     the amount is baked at collection from the combat-damage
+     event (amountFrom 'damage'). Claimed BEFORE the plain
+     self-connive pattern below, which would otherwise read
+     the X as 1 and leave the clause as a partial leftover.
+     The conniver is the event's SUBJECT (the host), not the
+     trigger's source — playResolveConnive's subject rule. */
+  m = s.match(/^(this creature|it|he|she) connives X, where X is the amount of damage (?:it|this creature) dealt(?: to that player)?/i);
+  if (m) take(m, { kind: 'connive', n: 1, amountFrom: 'damage', self: true });
   m = s.match(/^(this creature|it|he|she) connives\b(?: (\d+|X))?/i);
   if (m) take(m, { kind: 'connive', n: m[2] && /^\d+$/.test(m[2]) ? parseInt(m[2], 10) : 1, self: true });
   /* v79: GRANTED KEYWORDS until end of turn — "target Villain
@@ -13300,6 +13452,15 @@ function playParseTriggerEffectText(clause) {
      the type words must parse as a target spec and the gained
      words must parse as a clean keyword list, or the sentence
      stays unclaimed. */
+  /* v86: the UNBLOCKABLE grant — "target (attacking) creature
+     can't be blocked this turn" (Kamiz, Obscura Oculus's first
+     sentence). "Can't be blocked" is not a keyword-list term
+     (playParseKwList reads it only as a bare line), so the
+     shape gets its own pattern producing the same grantkw
+     effect the equip parser produces for the printed words;
+     playCanBlock already honours 'unblockable'. */
+  m = s.match(/\btarget (attacking )?creature can'?t be blocked this turn\b/i);
+  if (m) take(m, { kind: 'grantkw', kws: ['unblockable'], target: 'creature' });
   m = s.match(/\btarget ([a-z ]+?) you control gains ([a-z ]+?) until end of turn\b/i);
   if (m) { const gt = playParseGrantTarget(m[1]); const kw = gt ? playParseKwList(m[2]) : null; if (gt && kw) take(m, { kind: 'grantkw', kws: kw.keywords, subtype: gt.subtype, target: 'creature', ownOnly: true }); }
   m = s.match(/\btarget ([a-z ]+?) gains ([a-z ]+?) until end of turn\b/i);
@@ -13503,6 +13664,19 @@ function playParseStepTrigger(card) {
     let condM = clause.match(/^if no spells were cast last turn,\s*/i);
     if (condM) { cond = 'noSpellsLastTurn'; clause = clause.slice(condM[0].length); }
     else { condM = clause.match(/^if a player cast two or more spells last turn,\s*/i); if (condM) { cond = 'twoSpellsLastTurn'; clause = clause.slice(condM[0].length); } }
+    /* v86: a self-transform printed with the card's own NAME
+       ("…transform Ulrich of the Krallenhorde", "…transform
+       Ulrich" on the back face) reads as the pronoun form the
+       shared vocabulary claims. Only a transform VERB is
+       rewritten, and only at the clause's head; any other use
+       of the name stays exactly as printed. */
+    {
+      const nm86 = String(card.name || '').split(' // ')[0];
+      const esc86 = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      [nm86, nm86.split(',')[0], nm86.split(' the ')[0], nm86.split(' ')[0]].forEach(nm => {
+        if (nm) clause = clause.replace(new RegExp('^transform ' + esc86(nm) + '\\b', 'i'), 'transform it');
+      });
+    }
     const parts = [];
     const addSentence = (sent, clauseText) => {
       if (/^you may\b/i.test(clauseText) || /\byou may\b/i.test(sent) && parts.length === 0) {
@@ -13707,7 +13881,10 @@ const PLAY_EVENT_LABELS = {
   /* v80: discarding and sacrificing. */
   discard: 'discard', sacrifice: 'sacrifice',
   /* v84: cycling (and the combined cycle-or-discard watcher). */
-  cycle: 'cycle', cycleOrDiscard: 'cycle-or-discard'
+  cycle: 'cycle', cycleOrDiscard: 'cycle-or-discard',
+  /* v86: conniving, being dealt damage (the enrage family),
+     and being turned face up — the watchers batch. */
+  connive: 'connive', dealtDamage: 'dealt-damage', faceup: 'turned-face-up'
 };
 
 function playEventSubtypeHit(card, subtype) {
@@ -13802,6 +13979,36 @@ function playParseEventSentence(card, s) {
   else if ((m = s.match(/^when(?:ever)? (.+?) deals combat damage to (a player|an opponent|you)\b/i))) {
     const a = playEventSubject(m[1], card); if (!a) return null;
     d = Object.assign({ event: 'combatDamage', destYou: /^you$/i.test(m[2]) }, a);
+  }
+  /* v86: "is dealt damage" watchers — the enrage family
+     (Boros Reckoner, Ripjaw Raptor). The SELF form is claimed
+     first, then the subject grammar (a creature you control /
+     another creature / a subtype / the enchanted creature).
+     The event carries the amount actually dealt, baked into
+     amountFrom effects at collection ("it deals that much
+     damage…"). */
+  else if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' is dealt damage\\b', 'i')))) d = { event: 'dealtDamage', selfOnly: true };
+  else if ((m = s.match(/^when(?:ever)? (.+?) is dealt damage\b/i))) { if (playSubjCrossesClause(m[1], nameFull)) return null; const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'dealtDamage' }, a); }
+  /* v86: CONNIVE watchers (Glorious Purpose, Iron Monger).
+     The subject grammar is the conniving side: "you connive",
+     "a creature you control connives", the opponent and bare
+     forms. The event's subject is the conniving creature
+     itself, so "put a counter on that creature" resolves
+     against it (the vocabulary's 'subject' target). */
+  else if ((m = s.match(/^when(?:ever)? (you|a creature you control|one or more creatures you control|a creature an opponent controls|a creature) connives?\b/i))) {
+    const subjC = m[1].toLowerCase();
+    d = { event: 'connive', scope: subjC === 'you' || /you control/.test(subjC) ? 'yours' : (subjC.indexOf('opponent') >= 0 ? 'opponents' : 'any') };
+  }
+  /* v86: TURNED-FACE-UP watchers (Secret Plans, Salt Road
+     Ambushers, Trail of Mystery). A SELF subject is refused
+     here on purpose: "when THIS creature is turned face up"
+     is the flip's own trigger, owned by
+     playParseFaceUpTriggers since v82 — claiming it here too
+     would double-fire it. */
+  else if ((m = s.match(/^when(?:ever)? (.+?) is turned face up\b/i))) {
+    if (playSubjCrossesClause(m[1], nameFull)) return null;
+    if (new RegExp('^' + SELF + '$', 'i').test(m[1].trim())) return null; /* its own flip trigger — playParseFaceUpTriggers owns it */
+    const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'faceup' }, a);
   }
   else if ((m = s.match(/^when(?:ever)? (you cast|an opponent casts|a player casts) ([^,]+)/i))) {
     const restLow = m[2].toLowerCase();
@@ -13966,7 +14173,20 @@ function playParseEventSentence(card, s) {
        ("Baron Zemo connives", "Ultron connives") reads as the
        pronoun form the vocabulary claims. */
     .replace(new RegExp('^' + esc(nameFull) + ' connives\\b', 'i'), 'it connives')
-    .replace(new RegExp('^' + esc(nameFull.split(',')[0]) + ' connives\\b', 'i'), 'it connives');
+    .replace(new RegExp('^' + esc(nameFull.split(',')[0]) + ' connives\\b', 'i'), 'it connives')
+    /* v86: in an EVENT trigger's effect clause, "that
+       creature" is the event's own subject (the conniving
+       creature, the entering creature) — rewritten to the
+       vocabulary's subject marker so the counters patterns
+       resolve it through item.subjectPermId. Only the event
+       parser performs this rewrite (see the vocabulary note). */
+    .replace(/ on that creature\b/gi, ' on the watched creature')
+    /* v86: a self-transform printed with the card's own name
+       ("transform Ulrich of the Krallenhorde") reads as the
+       pronoun form the vocabulary claims. */
+    .replace(new RegExp('^transform ' + esc(nameFull) + '\\b', 'i'), 'transform it')
+    .replace(new RegExp('^transform ' + esc(nameFull.split(',')[0]) + '\\b', 'i'), 'transform it')
+    .replace(new RegExp('^transform ' + esc(nameFull.split(' ')[0]) + '\\b', 'i'), 'transform it');
   let clause = clause0, guard = 0;
   /* v73: The Wise Mothman's mill effect — "put a +1/+1 counter
      on each of up to X target creatures, where X is the number
@@ -14005,6 +14225,22 @@ function playParseEventSentence(card, s) {
      classifier must not claim more than that. v84: the cycle
      watchers join the same honesty rule. */
   if ((d.event === 'discard' || d.event === 'sacrifice' || d.event === 'cycle' || d.event === 'cycleOrDiscard') && !d.effects.length && !d.optional) d.partial = true;
+  /* v86: the connive / dealt-damage / face-up watchers join
+     the same honesty rule — a watcher sentence whose effect
+     the vocabulary cannot run at all is partial, never auto. */
+  if ((d.event === 'connive' || d.event === 'dealtDamage' || d.event === 'faceup') && !d.effects.length && !d.optional) d.partial = true;
+  /* v86: in a TURNED-FACE-UP watcher sentence, the printed
+     "it" of the effect clause is the FLIPPED permanent, not
+     the watcher (Secret Plans is an enchantment; Salt Road
+     Ambushers' "put two +1/+1 counters on it" lands on the
+     creature that flipped). Self-shaped counter / pump
+     effects are remapped onto the event's subject; the
+     resolver reads them off item.subjectPermId. */
+  if (d.event === 'faceup') {
+    d.effects.forEach(e => {
+      if ((e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump') && e.target === 'self') e.target = 'subject';
+    });
+  }
   d.sentence = s;
   return d;
 }
@@ -14020,13 +14256,38 @@ function playParseEventTriggers(card) {
   String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n').forEach(line => {
     const clean = line.replace(/\s+/g, ' ').trim();
     if (!clean) return;
-    (clean.match(/[^.]+\./g) || [clean]).forEach(rawS => {
-      let s = rawS.trim();
+    const sents86 = clean.match(/[^.]+\./g) || [clean];
+    for (let si86 = 0; si86 < sents86.length; si86++) {
+      let s = sents86[si86].trim();
       s = s.replace(/^[A-Z][A-Za-z' -]*? — /, ''); /* ability-word prefix: "Landfall — …" */
-      if (!/^when/i.test(s)) return;
+      if (!/^when/i.test(s)) continue;
       const d = playParseEventSentence(card, s);
-      if (d) out.push(d);
-    });
+      if (d) {
+        /* v86: a DETACHED connive sentence — "It connives."
+           printed as its own sentence right after the trigger
+           sentence (Kamiz, Obscura Oculus: "target attacking
+           creature can't be blocked this turn. It connives.").
+           The pronoun is the first sentence's TARGET, so the
+           connive joins this descriptor in its targeted form —
+           the step parser's v79 rewrite, applied to event
+           triggers. A further sentence the merge does not
+           consume is a real effect this descriptor does not
+           run, so the descriptor is marked partial rather than
+           letting it vanish (Kamiz's double-strike sentence);
+           a following TRIGGER sentence is its own descriptor
+           and does not count. An optional ("you may")
+           descriptor is never extended — it stays a manual
+           note, as always. */
+        if (!d.optional && si86 + 1 < sents86.length &&
+            /^(it|that creature) connives$/i.test(sents86[si86 + 1].trim().replace(/\.$/, '').trim())) {
+          d.effects = (d.effects || []).concat([{ kind: 'connive', n: 1, target: 'creature' }]);
+          si86++; /* the connive sentence is consumed */
+          const after86 = si86 + 1 < sents86.length ? sents86[si86 + 1].trim() : '';
+          if (after86 && !/^(when|whenever|at)\b/i.test(after86)) d.partial = true;
+        }
+        out.push(d);
+      }
+    }
   });
   return out;
 }
@@ -14137,6 +14398,35 @@ function playEventMatches(d, C, W, evt) {
       if (d.subtype && !playEventSubtypeHit(evt.card, d.subtype)) return false;
       return true;
     }
+    /* v86: a connive watcher matches the CONNIVING player
+       (evt.who is the conniving creature's controller); the
+       conniving creature itself rides the event as its
+       subject, for "that creature" effects. */
+    case 'connive': return scopeHit(d.scope);
+    /* v86: a dealt-damage watcher (the enrage family) matches
+       like a dies watcher — self, host, another, subtype,
+       scope — against the creature that was dealt the damage
+       (evt.pm / evt.card); evt.who is that creature's
+       controller and evt.amount the damage that landed. */
+    case 'dealtDamage': {
+      if (d.hostSubject) return W.pm.attachedTo != null && evt.pm && W.pm.attachedTo === evt.pm.id;
+      if (d.selfOnly) return evt.pm && W.pm.id === evt.pm.id;
+      if (d.selfPlus && evt.pm && W.pm.id === evt.pm.id) return true;
+      if (d.anotherOnly && evt.pm && W.pm.id === evt.pm.id) return false;
+      if (d.subtype && !playEventSubtypeHit(evt.card, d.subtype)) return false;
+      return scopeHit(d.scope);
+    }
+    /* v86: a turned-face-up watcher matches the FLIPPED
+       permanent (evt.pm, already face up as evt.card); "another
+       permanent" excludes the watcher itself, exactly like
+       dies. The watcher's own flip never reaches here as a
+       self match — the parser refuses a self subject. */
+    case 'faceup': {
+      if (d.hostSubject) return false;
+      if (d.anotherOnly && evt.pm && W.pm.id === evt.pm.id) return false;
+      if (d.subtype && !playEventSubtypeHit(evt.card, d.subtype)) return false;
+      return scopeHit(d.scope);
+    }
   }
   return false;
 }
@@ -14171,7 +14461,12 @@ function playCollectEventItems(G, evt, watchers) {
          plain count. The mill's nonland count and the damaged
          player ride along on the record for the same reason. */
       const baked = (d.effects || []).map(e => {
-        if (e.amountFrom === 'damage' && evt.amount != null) { const c = Object.assign({}, e); delete c.amountFrom; c.n = evt.amount; return c; }
+        /* v86: a DAMAGE effect scaled by the event ("it deals
+           that much damage…") reads e.amount at resolution, so
+           the baked copy carries the amount in BOTH fields —
+           the count-shaped consumers (rad, investigate) read
+           e.n exactly as before. */
+        if (e.amountFrom === 'damage' && evt.amount != null) { const c = Object.assign({}, e); delete c.amountFrom; c.n = evt.amount; if (c.kind === 'damage') c.amount = evt.amount; return c; }
         if (e.amountFrom === 'power' && evt.power != null) { const c = Object.assign({}, e); delete c.amountFrom; c.n = evt.power; return c; }
         /* v77: Raffine's connive X — X is the number of
            attacking creatures in the declaration that caused
@@ -14202,6 +14497,10 @@ function playCollectEventItems(G, evt, watchers) {
       });
       const rec = {
         who: W.who, sourceName: W.pm.card.name, sourceCard: W.pm.card, sourcePermId: W.pm.id,
+        /* v86: the event kind rides the record so the resolver
+           can apply the reflexive-bite loop guard to items born
+           from a dealt-damage trigger. */
+        eventType: evt.type,
         labelWord: PLAY_EVENT_LABELS[d.event] || 'event', effects: baked, partial: !!d.partial,
         optional: !!d.optional, once: !!d.once, sentence: d.sentence,
         millNonland: evt.type === 'mill' ? (evt.nonland || 0) : null,
@@ -14267,6 +14566,8 @@ function playProcessEvents(G) {
     const item = {
       kind: 'trigger', who: r.who, sourceName: r.sourceName, sourceCard: r.sourceCard, sourcePermId: r.sourcePermId,
       label: r.sourceName + '’s ' + r.labelWord + ' trigger',
+      /* v86: the originating event kind (the reflexive guard). */
+      eventType: r.eventType || null,
       effects: r.effects, target: null, partial: !!r.partial,
       /* v73: the mill context the counters-milled effect and
          the defender-scaled rad effects resolve from. */
@@ -14338,6 +14639,17 @@ function playApplyDiscard(G, handIdx) {
   if (pend.n <= 0) {
     G.pendingDiscard = null;
     (pend.connives || []).forEach(cv => {
+      /* v86: the connive is complete the moment its discard
+         settles — its watchers (Glorious Purpose and kin) are
+         collected NOW, before the counter bookkeeping, and
+         process with everything else below. The conniver is
+         found by id on whichever battlefield holds it (a
+         targeted connive's creature may sit opposite). */
+      if (cv.permId != null) {
+        let cpm86 = null, cwho86 = cv.who;
+        ['you', 'ai'].forEach(w2 => { const p2 = G.players[w2].battlefield.find(x => x.id === cv.permId); if (p2) { cpm86 = p2; cwho86 = w2; } });
+        if (cpm86) playFireConniveEvent(G, cpm86, cwho86);
+      }
       const discarded = (pend.cards || []).slice(cv.from, cv.from + cv.n);
       const nonland = discarded.filter(c => !c.isLand).length;
       /* v81 (item 0): the settle line NAMES the discarded
@@ -14394,6 +14706,10 @@ function playEffectNeedsTarget(e) {
      each-yours forms need no target. Manifest, cloak and
      manifest dread never target. */
   if (e.kind === 'regenerate') return e.target === 'creature';
+  /* v86: a TARGETED transform names its creature at cast /
+     trigger time like any targeted effect; the self form
+     (v83) never does. */
+  if (e.kind === 'transform') return e.target === 'creature';
   if (e.kind === 'multi') return (e.effects || []).some(playEffectNeedsTarget);
   return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump' || e.kind === 'baseset') && e.target === 'creature';
 }
@@ -14423,9 +14739,9 @@ function playDescribeEffect(e) {
   if (e.kind === 'pumpall') return 'creatures you control get +' + e.p + '/+' + e.t + ' until end of turn';
   if (e.kind === 'counters-minus') return 'put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + (e.target === 'creature' ? ' on a creature' : '');
   if (e.kind === 'sacrifice-self') return 'sacrifice this permanent';
-  if (e.kind === 'transform') return 'transform this permanent to its other face'; /* v83 */
+  if (e.kind === 'transform') return e.target === 'creature' ? 'transform ' + (e.upTo ? 'up to one ' : '') + 'target ' + (e.subtype ? e.subtype + ' ' : '') + 'creature' + (e.ownOnly ? ' you control' : '') + ' to its other face' : 'transform this permanent to its other face'; /* v83 self form; v86 targeted form */
   /* v82: the edict family and the controller's own sacrifice pick. */
-  if (e.kind === 'sacrifice-each') return (e.who === 'each' ? 'each player sacrifices ' : 'each opponent sacrifices ') + playSpecNoun(e.spec);
+  if (e.kind === 'sacrifice-each') return (e.who === 'each' ? 'each player sacrifices ' : 'each opponent sacrifices ') + playSpecNoun(e.spec) + (e.qualifier ? ' with the ' + (e.qualifier === 'cmc' ? 'greatest mana value' : 'greatest ' + e.qualifier) : ''); /* v86: the qualified form names its bar */
   if (e.kind === 'sacrifice-pick') return 'sacrifice ' + playSpecNoun(e.spec);
   if (e.kind === 'discard') return (e.who === 'opponent' ? 'an opponent discards ' : e.who === 'each' ? 'each player discards ' : 'discard ') + e.n + ' card' + (e.n > 1 ? 's' : '') + (e.random ? ' at random' : '');
   /* v69 effect kinds */
@@ -14558,6 +14874,17 @@ function playTriggerHasLegalTarget(G, item) {
     return sides.some(w => G.players[w].battlefield.some(pm =>
       playGrantkwMatches(eff, pm) && playTargetLegal(G, item.who, item.sourceCard, w, pm).ok));
   }
+  /* v86: a targeted transform — an "up to one" form can always
+     be declined, so it always reaches its controller; the
+     strict form needs a legal creature (of the printed
+     subtype, when one is named) on a side the text allows. */
+  if (eff.kind === 'transform' && eff.target === 'creature') {
+    if (eff.upTo) return true;
+    const sides = eff.ownOnly ? [item.who] : ['you', 'ai'];
+    return sides.some(w => G.players[w].battlefield.some(pm =>
+      pm.card.isCreature && (!eff.subtype || playSubtypeIn(pm.card.typeLine, eff.subtype.toLowerCase())) &&
+      playTargetLegal(G, item.who, item.sourceCard, w, pm).ok));
+  }
   /* v69: spec-targeted removal — any permanent matching the spec
      that is also a legal target for this source. */
   if (eff.spec) {
@@ -14592,6 +14919,19 @@ function playAiTriggerTarget(G, who, effects, sourceCard) {
       playTargetLegal(G, who, sourceCard, who, pm).ok)
       .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
     return own ? { kind: 'perm', player: who, permId: own.id } : null;
+  }
+  /* v86: a targeted transform — the AI flips its OWN biggest
+     matching creature that actually HAS another face (or is an
+     Incubator token); with none, an "up to one" form is
+     declined ({kind:'none'}) and a strict form has no target. */
+  if (eff.kind === 'transform' && eff.target === 'creature') {
+    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
+      (pm.altFace || pm.card.isIncubator) &&
+      (!eff.subtype || playSubtypeIn(pm.card.typeLine, eff.subtype.toLowerCase())) &&
+      playTargetLegal(G, who, sourceCard, who, pm).ok)
+      .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
+    if (own) return { kind: 'perm', player: who, permId: own.id };
+    return eff.upTo ? { kind: 'none' } : null;
   }
   /* v69: spec-targeted removal — the AI hits the opponent's most
      expensive matching permanent (destroy skips indestructible). */
@@ -15040,6 +15380,24 @@ function playDealDamageFrom(G, who, srcPm, srcCard, target, amount, label) {
     if (dt) pm.dtDamage = (pm.dtDamage || 0) + amount;
     playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + pm.card.name + (dt ? ' (deathtouch — any amount is lethal)' : '') + '.');
   }
+  /* v86: damage that actually landed on a CREATURE is an
+     event — "whenever this creature is dealt damage" watchers
+     (the enrage family) fire from here, so effect damage,
+     fight damage and bite damage all count, exactly like the
+     real rule. (Combat damage has its own two sites in
+     playCombatDamageStep; it never routes through here.)
+     Protection returned 0 above, so prevented damage never
+     fires; planeswalker and battle targets are not creatures
+     and never reach this line. While a reflexive bite from
+     THIS creature is resolving (G._reflexGuard), its own
+     watcher is filtered out of the records — its self-bite
+     ends the chain instead of looping (see
+     playResolveTriggerEffects). */
+  if (pm.card.isCreature) {
+    let recs86 = playCollectEventItems(G, { type: 'dealtDamage', who: target.player, pm: pm, card: pm.card, amount: amount }, playEventWatchers(G));
+    if (G._reflexGuard != null && G._reflexGuard === pm.id) recs86 = recs86.filter(r => r.sourcePermId !== pm.id);
+    playQueueEventItems(G, recs86);
+  }
   if (ll) { playGainLife(G, who, amount); playLog(G, srcName + ' has lifelink — ' + P.name + ' gained ' + amount + ' life (now ' + P.life + ').'); }
   return amount;
 }
@@ -15138,18 +15496,40 @@ function playConnivePickDiscardIdx(P) {
    target is gone does nothing at all (the real rule); an
    untargeted one whose creature left still draws and
    discards — there is just nothing to put the counter on. */
+/* v86: a completed connive is an EVENT — "whenever a creature
+   you control connives" watchers (Glorious Purpose, Iron
+   Monger) fire once per conniving creature, from here and
+   from the human settle in playApplyDiscard (the connive is
+   not complete until the discard lands). The records queue
+   like every event's; the resolver's closing sweep processes
+   them. */
+function playFireConniveEvent(G, conniverPm, conniverWho) {
+  if (!conniverPm) return;
+  playQueueEventItems(G, playCollectEventItems(G,
+    { type: 'connive', who: conniverWho, pm: conniverPm, card: conniverPm.card }, playEventWatchers(G)));
+}
+
 function playResolveConnive(G, item, e) {
   const who = item.who;
   const P = G.players[who];
   let conniver = null;
+  let conniverWho = who;
   if (e.target === 'creature') {
     if (!item.target || item.target.kind !== 'perm') { playLog(G, item.label + ' fizzled — the conniving creature is gone.'); return; }
     conniver = G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) || null;
     if (!conniver) { playLog(G, item.label + ' fizzled — the conniving creature is gone.'); return; }
+    conniverWho = item.target.player;
     const legal = playTargetLegal(G, who, item.sourceCard, item.target.player, conniver);
     if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
   } else {
-    conniver = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId) || null;
+    /* v86: the event's SUBJECT connives when the trigger is
+       ABOUT another permanent (Mask of the Schemer: the
+       EQUIPPED creature connives, not the Equipment) — the
+       same subject rule playResolveBite has used since v77. */
+    if (item.subjectPermId != null && item.subjectPermId !== item.sourcePermId) {
+      ['you', 'ai'].forEach(w2 => { const p2 = G.players[w2].battlefield.find(pm => pm.id === item.subjectPermId); if (p2) { conniver = p2; conniverWho = w2; } });
+    }
+    if (!conniver) conniver = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId) || null;
   }
   const n = Math.max(0, e.n != null ? e.n : 1);
   if (!n) { playLog(G, item.label + ': connive 0 — nothing to draw or discard.'); return; }
@@ -15157,7 +15537,7 @@ function playResolveConnive(G, item, e) {
   playDraw(G, who, n);
   if (who === 'you') {
     const cnt = Math.min(n, P.hand.length);
-    if (!cnt) { playLog(G, item.label + ': your hand is empty — nothing to discard, so no counter.'); return; }
+    if (!cnt) { playLog(G, item.label + ': your hand is empty — nothing to discard, so no counter.'); playFireConniveEvent(G, conniver, conniverWho); return; }
     if (!G.pendingDiscard) G.pendingDiscard = { player: 'you', n: 0, label: item.label, cards: [], connives: [] };
     const pend = G.pendingDiscard;
     pend.cards = pend.cards || []; pend.connives = pend.connives || [];
@@ -15176,11 +15556,15 @@ function playResolveConnive(G, item, e) {
     /* v81 (item 0): name the discarded card(s) and the reason,
        exactly like the human settle — a counter claim must be
        settleable from the log alone. */
-    if (!nonland) { playLog(G, item.label + ': ' + discarded.map(c => c.name).join(', ') + (discarded.length === 1 ? ' was a land' : ' were all lands') + ' — so no +1/+1 counter for ' + (conniver ? conniver.card.name : 'the conniving creature') + '.'); return; }
+    if (!nonland) { playLog(G, item.label + ': ' + discarded.map(c => c.name).join(', ') + (discarded.length === 1 ? ' was a land' : ' were all lands') + ' — so no +1/+1 counter for ' + (conniver ? conniver.card.name : 'the conniving creature') + '.'); playFireConniveEvent(G, conniver, conniverWho); return; }
     const pm = conniver ? P.battlefield.find(x => x.id === conniver.id) : null;
-    if (!pm) { playLog(G, item.label + ': ' + nonland + ' nonland card' + (nonland > 1 ? 's were' : ' was') + ' discarded, but the conniving creature is gone — no counter.'); return; }
+    if (!pm) { playLog(G, item.label + ': ' + nonland + ' nonland card' + (nonland > 1 ? 's were' : ' was') + ' discarded, but the conniving creature is gone — no counter.'); playFireConniveEvent(G, conniver, conniverWho); return; }
     pm.counters += nonland;
     playLog(G, item.label + ': ' + discarded.filter(c => !c.isLand).map(c => c.name).join(', ') + (nonland > 1 ? ' were not lands' : ' was not a land') + ' — so ' + pm.card.name + ' got ' + nonland + ' +1/+1 counter' + (nonland > 1 ? 's' : '') + ' from conniving (' + pm.counters + ' total).');
+    /* v86: the connive is complete — its watchers fire (the
+       conniver is found on ITS controller's battlefield: a
+       subject conniver may sit opposite the trigger's). */
+    playFireConniveEvent(G, G.players[conniverWho].battlefield.find(x => x.id === conniver.id) || conniver, conniverWho);
   }
 }
 
@@ -15662,8 +16046,36 @@ function playResolveEachDamage(G, item, e) {
   playLog(G, item.label + ': pick targets — each one takes ' + e.amount + ' damage. Tap targets to pick them, then deal it from the panel.');
 }
 
+/* v86: the permanent an effect's 'subject' target names — the
+   triggering event's own subject (the conniving creature for
+   Glorious Purpose's "put a counter on that creature", the
+   flipped permanent for the face-up watchers), carried on
+   item.subjectPermId since v77. ONLY event items carry one:
+   the vocabulary produces a 'subject' target solely from the
+   event parser's rewrite, so an item with no subjectPermId
+   has no subject to name and this returns null (the resolver
+   then logs its ordinary fizzle line rather than guessing). */
+function playSubjectPerm(G, item) {
+  if (item.subjectPermId == null) return null;
+  return ['you', 'ai'].map(w => G.players[w].battlefield.find(x => x.id === item.subjectPermId)).find(Boolean) || null;
+}
+
 function playResolveTriggerEffects(G, item) {
   const P = G.players[item.who];
+  /* v86: the REFLEXIVE loop guard. While an item born from a
+     dealt-damage trigger resolves, G._reflexGuard names its
+     source permanent: damage that item deals to its OWN source
+     does not re-fire that source's dealt-damage watcher
+     (playDealDamageFrom filters its records). This is the
+     termination rule for the Boros Reckoner class: in the real
+     game, Reckoner biting itself IS a new damage event and its
+     trigger would fire again — an unbounded loop the table
+     breaks by choice; here the stated simplification is that
+     the self-bite lands and ends the chain (other watchers on
+     other permanents still fire normally). Saved and restored
+     so nested resolutions compose. */
+  const prevReflexGuard86 = G._reflexGuard;
+  if (item.eventType === 'dealtDamage' && item.sourcePermId != null) G._reflexGuard = item.sourcePermId;
   /* v75: a Saga chapter the vocabulary could not read resolves
      as a manual note at exactly the right moment (it still
      went on the stack in the right order). */
@@ -15750,7 +16162,9 @@ function playResolveTriggerEffects(G, item) {
     } else if (e.kind === 'counters') {
       const tgt = e.target === 'self'
         ? P.battlefield.find(x => x.id === item.sourcePermId)
-        : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+        : e.target === 'subject'
+          ? playSubjectPerm(G, item) /* v86: the event's subject (a connive / face-up watcher) */
+          : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
       /* v67: a targeted counter placement obeys the same targeting
          legality as a spell (protection / hexproof / shroud). */
       if (tgt && e.target !== 'self' && item.target) {
@@ -15805,10 +16219,41 @@ function playResolveTriggerEffects(G, item) {
       /* v83: flip the source permanent to its other face, in
          place. A source that has left, or that has no other
          face, fizzles honestly — never a silent no-op. */
-      let spm = null, spmWho = item.who;
-      ['you', 'ai'].forEach(w => { const f = G.players[w].battlefield.find(x => x.id === item.sourcePermId); if (f) { spm = f; spmWho = w; } });
-      if (!spm) playLog(G, item.label + ' fizzled — the permanent it would transform is gone.');
-      else if (!playTransformPerm(G, spmWho, spm)) playLog(G, item.label + ': ' + spm.card.name + ' has no other face to transform into — nothing happens.');
+      if (e.target === 'creature') {
+        /* v86: the TARGETED form — the chosen creature flips
+           in place instead. A declined "up to one" choice
+           ({kind:'none'}) resolves as nothing, as the rules
+           have it; a target that fails the printed restriction
+           (not yours, when the text says "you control"; not
+           the printed subtype — target collection has no
+           subtype filter, so it is enforced here) or that has
+           no other face fizzles honestly, with the reason in
+           the log. An Incubator-token target transforms the
+           token's own way, exactly like its printed ability. */
+        if (item.target && item.target.kind === 'none') {
+          playLog(G, item.label + ': no target chosen — nothing transforms.');
+        } else {
+          const tp = (item.target && item.target.kind === 'perm') ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null;
+          if (!tp) playLog(G, item.label + ' fizzled — the permanent it would transform is gone.');
+          else {
+            const legalT = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tp);
+            if (!legalT.ok) playLog(G, item.label + ' fizzled — ' + legalT.reason);
+            else if (e.ownOnly && item.target.player !== item.who) playLog(G, item.label + ' fizzled — ' + tp.card.name + ' is not controlled by ' + P.name + ', and the text says "you control".');
+            else if (e.subtype && !playSubtypeIn(tp.card.typeLine, e.subtype.toLowerCase())) playLog(G, item.label + ' fizzled — ' + tp.card.name + ' is not a ' + e.subtype + '.');
+            else if (tp.card.isIncubator) {
+              tp.card = playMakePhyrexianTokenCard();
+              playLog(G, item.label + ': the Incubator token transforms — it is now a 0/0 Phyrexian artifact creature with ' + (tp.counters || 0) + ' +1/+1 counter' + (tp.counters === 1 ? '' : 's') + ' on it.');
+              playRefreshStatics(G);
+            }
+            else if (!playTransformPerm(G, item.target.player, tp)) playLog(G, item.label + ': ' + tp.card.name + ' has no other face to transform into — nothing happens.');
+          }
+        }
+      } else {
+        let spm = null, spmWho = item.who;
+        ['you', 'ai'].forEach(w => { const f = G.players[w].battlefield.find(x => x.id === item.sourcePermId); if (f) { spm = f; spmWho = w; } });
+        if (!spm) playLog(G, item.label + ' fizzled — the permanent it would transform is gone.');
+        else if (!playTransformPerm(G, spmWho, spm)) playLog(G, item.label + ': ' + spm.card.name + ' has no other face to transform into — nothing happens.');
+      }
     } else if (e.kind === 'radmill') {
       /* v73: the rad phase trigger itself (playFireRadTrigger):
          mill one card per rad counter, then for each nonland
@@ -15911,7 +16356,9 @@ function playResolveTriggerEffects(G, item) {
     } else if (e.kind === 'pump') {
       const tgt = e.target === 'self'
         ? P.battlefield.find(x => x.id === item.sourcePermId)
-        : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+        : e.target === 'subject'
+          ? playSubjectPerm(G, item) /* v86: the event's subject (Trail of Mystery's flipped creature) */
+          : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
       if (tgt && e.target !== 'self' && item.target) {
         const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tgt);
         if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
@@ -15936,7 +16383,9 @@ function playResolveTriggerEffects(G, item) {
     } else if (e.kind === 'counters-minus') {
       const tgt = e.target === 'self'
         ? P.battlefield.find(x => x.id === item.sourcePermId)
-        : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+        : e.target === 'subject'
+          ? playSubjectPerm(G, item) /* v86: the event's subject, as in the counters branch */
+          : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
       if (tgt && e.target !== 'self' && item.target) {
         const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tgt);
         if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
@@ -15973,17 +16422,43 @@ function playResolveTriggerEffects(G, item) {
       const victims82 = e.kind === 'sacrifice-pick' ? [item.who] :
         (e.who === 'each' ? [G.active, G.active === 'you' ? 'ai' : 'you'] : [foe82]);
       victims82.forEach(v => {
-        const cands = G.players[v].battlefield.filter(pm => playSpecMatchesPm(e.spec, pm));
+        let cands = G.players[v].battlefield.filter(pm => playSpecMatchesPm(e.spec, pm));
+        /* v86: a QUALIFIED edict (the Soul Shatter class) —
+           only the permanents TIED for the greatest qualifier
+           value can be chosen. The value is read live off the
+           board: mana value from the card, power / toughness
+           as the board currently counts them (counters, pumps
+           and statics included). The qualifier note names the
+           bar so the human's pick — and any refusal — can be
+           settled from the log alone. */
+        let qualNote86 = '';
+        if (e.qualifier && cands.length) {
+          const qv86 = pm => e.qualifier === 'cmc' ? (pm.card.cmc || 0) : (e.qualifier === 'power' ? playEffPower(pm) : playEffToughness(pm));
+          const best86 = Math.max.apply(null, cands.map(qv86));
+          cands = cands.filter(pm => qv86(pm) === best86);
+          qualNote86 = ' with the ' + (e.qualifier === 'cmc' ? 'greatest mana value' : 'greatest ' + e.qualifier) + ' (' + best86 + ')';
+        }
         if (!cands.length) {
           playLog(G, item.label + ': ' + G.players[v].name + ' has no ' + playSpecNoun(e.spec).replace(/^an? /, '') + ' to sacrifice.');
           return;
         }
         if (v === 'you' && !G.pendingSacrifice) {
-          G.pendingSacrifice = { player: 'you', spec: e.spec, label: item.label, sourceName: item.sourceName };
-          playLog(G, item.label + ': choose ' + playSpecNoun(e.spec) + ' of yours to sacrifice (tap it on your battlefield).');
+          G.pendingSacrifice = { player: 'you', spec: e.spec, label: item.label, sourceName: item.sourceName, onlyIds: e.qualifier ? cands.map(pm => pm.id) : null, qualifierNote: qualNote86 };
+          playLog(G, item.label + ': choose ' + playSpecNoun(e.spec) + ' of yours to sacrifice (tap it on your battlefield)' + (e.qualifier ? ' — the edict takes only one of yours' + qualNote86 + '.' : '.'));
         } else if (v === 'you') {
           if (!G._sacrificeQueue) G._sacrificeQueue = [];
-          G._sacrificeQueue.push({ spec: e.spec, label: item.label, sourceName: item.sourceName });
+          G._sacrificeQueue.push({ spec: e.spec, label: item.label, sourceName: item.sourceName, onlyIds: e.qualifier ? cands.map(pm => pm.id) : null, qualifierNote: qualNote86 });
+        } else if (e.qualifier) {
+          /* v86: the AI, among the tied-for-greatest, gives up
+             its least-preferred by the stated heuristic:
+             lowest effective power (when the qualifier IS
+             power, lowest effective toughness), then lowest
+             mana value. */
+          const pick = cands.slice().sort((a, b) => (e.qualifier === 'power'
+            ? ((playEffToughness(a) - playEffToughness(b)) || ((a.card.cmc || 0) - (b.card.cmc || 0)))
+            : ((playEffPower(a) - playEffPower(b)) || ((a.card.cmc || 0) - (b.card.cmc || 0)))))[0];
+          playSacrifice(G, v, pick);
+          playLog(G, item.label + ': ' + G.players[v].name + ' sacrificed ' + pick.card.name + ' (tied' + qualNote86 + ' — its least preferred of the tied).');
         } else {
           const pick = cands.slice().sort((a, b) => ((a.card.cmc || 0) - (b.card.cmc || 0)) || (playEffPower(a) - playEffPower(b)))[0];
           playSacrifice(G, v, pick);
@@ -16237,6 +16712,7 @@ function playResolveTriggerEffects(G, item) {
     const spm = P.battlefield.find(x => x.id === item.sourcePermId);
     if (spm && spm.lore != null) spm.sagaResolved = Math.max(spm.sagaResolved || 0, item.chapter);
   }
+  G._reflexGuard = prevReflexGuard86; /* v86: the guard covers this item's own effects only */
   playSweepDeaths(G);
   playCheckEnd(G);
 }
@@ -16646,7 +17122,7 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'eachdamage', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate', 'sacrifice-each', 'sacrifice-pick'].indexOf(effect.kind) >= 0) {
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'eachdamage', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate', 'sacrifice-each', 'sacrifice-pick', 'transform'].indexOf(effect.kind) >= 0) {
     /* v77: fight / bite / connive / divided resolve through the
        shared resolver like every other effect kind. A LINKED
        spell (multi) resolves its two halves in printed order
@@ -17384,9 +17860,25 @@ function playTurnFaceUp(G, who, permId) {
   }
   playRefreshEquip(G);
   playRefreshStatics(G);
+  /* v86: OTHER permanents' "turned face up" watchers (Secret
+     Plans, Salt Road Ambushers, Trail of Mystery) join the
+     event framework — every flip path comes through this one
+     function (morph, disguise, manifest and cloak alike), so
+     the event is emitted exactly once per flip, here. The
+     records queue now and process with the flip's own
+     triggers in the drain below; the flipped permanent's OWN
+     face-up triggers stay playParseFaceUpTriggers' business
+     (the event parser refuses a self subject), so nothing
+     double-fires. */
+  const fuRecs86 = playCollectEventItems(G, { type: 'faceup', who: who, pm: pm, card: real }, playEventWatchers(G));
+  playQueueEventItems(G, fuRecs86);
   /* v82: the flip's own triggers go on the stack and drain
      (a targeted one pauses for its controller, as usual). */
   if (playFireFaceUpTriggers(G, who, pm)) playResolveStack(G);
+  /* v86: no self triggers, but a watcher fired — drain for it
+     (with neither, the flip leaves the queues exactly as v82
+     did). */
+  else if (fuRecs86.length) { playProcessEvents(G); playResolveStack(G); }
   return { ok: true };
 }
 
@@ -18133,6 +18625,12 @@ function playApplySacrificePick(G, permId) {
   const pm = G.players.you.battlefield.find(x => x.id === permId);
   if (!pm) return { ok: false, reason: 'That permanent is no longer on your battlefield.' };
   if (!playSpecMatchesPm(pend.spec, pm)) return { ok: false, reason: 'That edict needs ' + playSpecNoun(pend.spec) + ' — ' + pm.card.name + ' does not match.' };
+  /* v86: a QUALIFIED edict (Soul Shatter class) restricts the
+     pick to the tied-for-greatest permanents (pend.onlyIds,
+     computed when the edict resolved). Any other tap is
+     refused with the reason — the pick still waits, nothing
+     is sacrificed. */
+  if (pend.onlyIds && pend.onlyIds.indexOf(permId) < 0) return { ok: false, reason: 'That edict takes only a permanent' + (pend.qualifierNote || '') + ' — ' + pm.card.name + ' does not qualify. Tap one of the tied permanents instead.' };
   G.pendingSacrifice = null;
   playSacrifice(G, 'you', pm);
   playLog(G, pend.label + ': you sacrificed ' + pm.card.name + '.');
@@ -18140,8 +18638,10 @@ function playApplySacrificePick(G, permId) {
     const nxt = G._sacrificeQueue.shift();
     const cands = G.players.you.battlefield.filter(x => playSpecMatchesPm(nxt.spec, x));
     if (cands.length) {
-      G.pendingSacrifice = { player: 'you', spec: nxt.spec, label: nxt.label, sourceName: nxt.sourceName };
-      playLog(G, nxt.label + ': choose ' + playSpecNoun(nxt.spec) + ' of yours to sacrifice (tap it on your battlefield).');
+      /* v86: a queued QUALIFIED edict keeps its tie set and
+         its qualifier note when it is re-offered. */
+      G.pendingSacrifice = { player: 'you', spec: nxt.spec, label: nxt.label, sourceName: nxt.sourceName, onlyIds: nxt.onlyIds || null, qualifierNote: nxt.qualifierNote || '' };
+      playLog(G, nxt.label + ': choose ' + playSpecNoun(nxt.spec) + ' of yours to sacrifice (tap it on your battlefield)' + (nxt.qualifierNote ? ' — the edict takes only one of yours' + nxt.qualifierNote + '.' : '.'));
       return { ok: true };
     }
     playLog(G, nxt.label + ': you have no ' + playSpecNoun(nxt.spec).replace(/^an? /, '') + ' to sacrifice.');
@@ -19296,6 +19796,7 @@ function playRefreshEquip(G) {
       if (!pm.card.isCreature) return;
       let p = 0, t = 0;
       let ebP = null, ebT = null;
+      let tox = 0; /* v86: attached toxic grants sum here */
       const gk = [], gp = [];
       P.battlefield.forEach(eq => {
         if (eq.attachedTo === pm.id) {
@@ -19317,6 +19818,9 @@ function playRefreshEquip(G) {
               if (agr.baseSet) { ebP = agr.baseSet.p; ebT = agr.baseSet.t; }
               (agr.keywords || []).forEach(k => { if (gk.indexOf(k) < 0) gk.push(k); });
               (agr.protection || []).forEach(q => { if (gp.indexOf(q) < 0) gp.push(q); });
+              /* v86: an attached Aura's toxic grant (Necrogen
+                 Communion) sums into the host's granted toxic. */
+              if (agr.toxicN) tox += agr.toxicN;
             }
             return;
           }
@@ -19336,6 +19840,8 @@ function playRefreshEquip(G) {
           if (gr) {
             (gr.keywords || []).forEach(k => { if (gk.indexOf(k) < 0) gk.push(k); });
             (gr.protection || []).forEach(q => { if (gp.indexOf(q) < 0) gp.push(q); });
+            /* v86: an attached Equipment's toxic grant, ditto. */
+            if (gr.toxicN) tox += gr.toxicN;
           }
         }
       });
@@ -19344,6 +19850,9 @@ function playRefreshEquip(G) {
          any (null when no attached card sets a base). */
       pm.equipBaseP = ebP; pm.equipBaseT = ebT;
       pm.grantedKw = gk; pm.grantedProt = gp;
+      /* v86: the host's total attached toxic grant (0 when no
+         attachment grants any) — playEffToxic reads it. */
+      pm.grantedToxic = tox;
     });
   });
   /* v72: statics ride the same refresh points — every caller
@@ -21207,6 +21716,12 @@ function playCombatDamageStep(G, pc, firstStep) {
             dealt += assign; remaining -= assign;
             playLog(G, a.card.name + ' dealt ' + assign + ' damage to ' + b.card.name + (playHasKw(a, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
           }
+          /* v86: combat damage dealt TO a creature is a
+             dealt-damage event for that creature's watchers
+             (the enrage family) — queued with the watchers as
+             they stand mid-step, processed at the step's
+             closing sweep like every combat event. */
+          playQueueEventItems(G, playCollectEventItems(G, { type: 'dealtDamage', who: pc.defender, pm: b, card: b.card, amount: assign }, playEventWatchers(G)));
         }
       });
       if (remaining > 0 && playHasKw(a, 'trample')) {
@@ -21250,9 +21765,13 @@ function playCombatDamageStep(G, pc, firstStep) {
         playLog(G, a.card.name + ' hit ' + D.name + ' for ' + toPlayer + ' (' + D.life + ' life left).');
       }
       dealt += toPlayer;
-      if ((a.card.toxicN || 0) > 0) {
-        playAddPlayerCounter(G, pc.defender, 'poison', a.card.toxicN);
-        playLog(G, a.card.name + ' has toxic ' + a.card.toxicN + ' — ' + D.name + ' get' + (pc.defender === 'you' ? '' : 's') + ' ' + a.card.toxicN + ' poison counter' + (a.card.toxicN === 1 ? '' : 's') + ' (' + playGetPlayerCounter(D, 'poison') + ' total).');
+      /* v86: the attacker's EFFECTIVE toxic (printed + granted
+         — playEffToxic), so a granted toxic number feeds the
+         poison maths exactly like a printed one. */
+      const toxN86 = playEffToxic(a);
+      if (toxN86 > 0) {
+        playAddPlayerCounter(G, pc.defender, 'poison', toxN86);
+        playLog(G, a.card.name + ' has toxic ' + toxN86 + ' — ' + D.name + ' get' + (pc.defender === 'you' ? '' : 's') + ' ' + toxN86 + ' poison counter' + (toxN86 === 1 ? '' : 's') + ' (' + playGetPlayerCounter(D, 'poison') + ' total).');
       }
       /* v68: combat damage to a player is an event — the
          attacker's combat-damage triggers queue here (watchers
@@ -21289,6 +21808,9 @@ function playCombatDamageStep(G, pc, firstStep) {
         if (playHasKw(b, 'deathtouch')) a.dtDamage = (a.dtDamage || 0) + pw;
         playLog(G, b.card.name + ' dealt ' + pw + ' damage back to ' + a.card.name + (playHasKw(b, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
       }
+      /* v86: the blocker's damage back is likewise a
+         dealt-damage event for the ATTACKER's watchers. */
+      playQueueEventItems(G, playCollectEventItems(G, { type: 'dealtDamage', who: pc.attacker, pm: a, card: a.card, amount: pw }, playEventWatchers(G)));
       if (playHasKw(b, 'lifelink')) {
         playGainLife(G, pc.defender, pw);
         playLog(G, b.card.name + ' has lifelink — ' + D.name + ' gained ' + pw + ' life (now ' + D.life + ').');
@@ -21397,7 +21919,7 @@ function playAiBlockAssignments(G) {
        hit, and prefers a blocker that KILLS it over one that
        merely survives (a survivor keeps the -1/-1 counters
        infect leaves behind). Stated heuristic, kept simple. */
-    const poisonHit = (playHasKw(a, 'infect') ? playEffPower(a) : 0) + (a.card.toxicN || 0);
+    const poisonHit = (playHasKw(a, 'infect') ? playEffPower(a) : 0) + playEffToxic(a); /* v86: effective toxic (printed + granted) */
     const poisonDanger = poisonHit > 0 && playGetPlayerCounter(D, 'poison') + poisonHit >= 7;
     let picks = [];
     if (poisonDanger && tradesPick) picks = [tradesPick];
@@ -21882,7 +22404,7 @@ function playAiChooseAttackers(G) {
        clock, not the life total — it attacks into a bad block
        when the poison it would add brings the defender close
        to losing (stated heuristic, deliberately simple). */
-    const poisonHit = (playHasKw(a, 'infect') ? playEffPower(a) : 0) + (a.card.toxicN || 0);
+    const poisonHit = (playHasKw(a, 'infect') ? playEffPower(a) : 0) + playEffToxic(a); /* v86: effective toxic (printed + granted) */
     const poisonClock = poisonHit > 0 && playGetPlayerCounter(D, 'poison') + poisonHit >= 8;
     return trades || D.life <= playEffPower(a) || poisonClock;
   }).map(pm => pm.id);
@@ -23273,7 +23795,12 @@ function renderPlayActions() {
        sacrifice (watchers fire), and nothing else can be
        tapped for anything else while it stands. */
     html = '<p><strong>' + esc(G.pendingSacrifice.label || 'An edict') + '</strong> — tap ' + playSpecNoun(G.pendingSacrifice.spec) +
-      ' of yours on your battlefield to sacrifice it.</p>';
+      ' of yours on your battlefield to sacrifice it.' +
+      /* v86: a QUALIFIED edict (Soul Shatter class) names its
+         bar in the prompt itself — only a tied-for-greatest
+         permanent can be picked, and a tap on any other is
+         refused with the reason (playApplySacrificePick). */
+      (G.pendingSacrifice.qualifierNote ? ' This edict takes only one of yours' + esc(G.pendingSacrifice.qualifierNote) + ' — tapping any other permanent will be refused, with the reason.' : '') + '</p>';
   } else if (playUI.graveCast) {
     /* v82: collecting a graveyard cast — the additional-cost
        choices first (a discard from hand, or the escape
