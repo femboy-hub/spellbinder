@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v67'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v68'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -10099,31 +10099,66 @@ function playEtbTargetEffect(card) {
 function playParseTriggerEffectText(clause) {
   const s = String(clause || '').replace(/\s+/g, ' ').trim();
   if (!s) return null;
+  /* v68: every pattern is tried and the match that appears FIRST
+     in the text wins (ties keep pattern order) — effects resolve
+     in the order they are written on the card ("target player
+     loses 1 life and you gain 1 life" loses first, then gains).
+     Single-effect callers (the step parser) see the same result
+     as the old first-pattern-wins wherever only one pattern
+     matches at all. */
+  let best = null;
+  const take = (m, effect) => {
+    if (m && effect && (!best || m.index < best.idx)) best = { idx: m.index, effect: effect, rest: s.replace(m[0], ' ') };
+  };
   let m = s.match(/look at the top (\d+|a|an|one|two|three|four|five) cards? of your library/i);
-  if (m) { const n = playNumWord(m[1]); if (n) return { effect: { kind: 'look', n: n }, rest: s.replace(m[0], ' ') }; }
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'look', n: n }); }
   m = s.match(/\bscry (\d+|one|two|three|four|five)\b/i);
-  if (m) { const n = playNumWord(m[1]); if (n) return { effect: { kind: 'scry', n: n }, rest: s.replace(m[0], ' ') }; }
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'scry', n: n }); }
   m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
-  if (m) { const n = playNumWord(m[1]); if (n) return { effect: { kind: 'draw', n: n }, rest: s.replace(m[0], ' ') }; }
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'draw', n: n }); }
   m = s.match(/gain (\d+) life/i);
-  if (m) return { effect: { kind: 'gainlife', amount: parseInt(m[1], 10) }, rest: s.replace(m[0], ' ') };
+  if (m) take(m, { kind: 'gainlife', amount: parseInt(m[1], 10) });
   m = s.match(/deals (\d+) damage to (any target|target creature|target player|target opponent)/i);
-  if (m) {
-    const t = m[2].toLowerCase();
-    return { effect: { kind: 'damage', amount: parseInt(m[1], 10), target: t === 'any target' ? 'any' : (t === 'target creature' ? 'creature' : 'player') }, rest: s.replace(m[0], ' ') };
-  }
+  if (m) { const t = m[2].toLowerCase(); take(m, { kind: 'damage', amount: parseInt(m[1], 10), target: t === 'any target' ? 'any' : (t === 'target creature' ? 'creature' : 'player') }); }
   m = s.match(/create (\d+|a|an|one|two|three|four|five) (\d+)\/(\d+) ([a-z ]*?)creature tokens?/i);
   if (m && !/for each/i.test(m[4])) {
     const n = playNumWord(m[1]);
     if (n) {
       const words = m[4].trim().split(/\s+/).filter(Boolean);
       const type = words.length ? words[words.length - 1] : '';
-      return { effect: { kind: 'token', n: n, p: parseInt(m[2], 10), t: parseInt(m[3], 10), tokenName: type ? type.charAt(0).toUpperCase() + type.slice(1) : 'Token' }, rest: s.replace(m[0], ' ') };
+      take(m, { kind: 'token', n: n, p: parseInt(m[2], 10), t: parseInt(m[3], 10), tokenName: type ? type.charAt(0).toUpperCase() + type.slice(1) : 'Token' });
     }
   }
   m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
-  if (m) { const n = playNumWord(m[1]); if (n) return { effect: { kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }, rest: s.replace(m[0], ' ') }; }
-  return null;
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
+  /* v68 additions (batch 4) — the event-trigger framework shares
+     this vocabulary: group damage, -1/-1 counters, pump until end
+     of turn, lose life, mill, sacrifice-this, discard. */
+  m = s.match(/deals (\d+) damage to each (opponent|player)/i);
+  if (m) take(m, { kind: 'damage', amount: parseInt(m[1], 10), target: m[2].toLowerCase() === 'opponent' ? 'eachOpponent' : 'eachPlayer' });
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) -1\/-1 counters? on (target creature|this creature|it)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'counters-minus', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
+  m = s.match(/creatures you control get \+(\d+)\/([+-]?\d+) until end of turn/i);
+  if (m) take(m, { kind: 'pumpall', p: parseInt(m[1], 10), t: parseInt(m[2], 10) });
+  m = s.match(/(this creature|it) gets \+(\d+)\/([+-]?\d+) until end of turn/i);
+  if (m) take(m, { kind: 'pump', p: parseInt(m[2], 10), t: parseInt(m[3], 10), target: 'self' });
+  m = s.match(/target creature gets \+(\d+)\/([+-]?\d+) until end of turn/i);
+  if (m) take(m, { kind: 'pump', p: parseInt(m[1], 10), t: parseInt(m[2], 10), target: 'creature' });
+  m = s.match(/(you lose|target player loses|target opponent loses|each opponent loses|each player loses) (\d+) life/i);
+  if (m) { const w = m[1].toLowerCase(); take(m, { kind: 'loselife', amount: parseInt(m[2], 10), who: w === 'you lose' ? 'controller' : (w === 'each player loses' ? 'each' : 'opponent') }); }
+  m = s.match(/(each opponent mills|target opponent mills|that player mills) (\d+|a|an|one|two|three|four|five|six|seven) cards?/i);
+  if (m) { const n = playNumWord(m[2]); if (n) take(m, { kind: 'mill', n: n, who: 'opponent' }); }
+  m = s.match(/you mill (\d+|a|an|one|two|three|four|five|six|seven) cards?/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'mill', n: n, who: 'controller' }); }
+  m = s.match(/put the top (\d+|a|an|one|two|three|four|five|six|seven) cards? of your library into your graveyard/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'mill', n: n, who: 'controller' }); }
+  m = s.match(/(each opponent discards|that player discards|target player discards|target opponent discards|each player discards|you discard) (\d+|a|an|one|two|three|four) cards?( at random)?/i);
+  if (m) { const n = playNumWord(m[2]); if (n) { const w = m[1].toLowerCase(); take(m, { kind: 'discard', n: n, who: w === 'you discard' ? 'controller' : (w === 'each player discards' ? 'each' : 'opponent'), random: !!m[3] }); } }
+  m = s.match(/^discard (\d+|a|an|one|two|three|four) cards?( at random)?\.?$/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'discard', n: n, who: 'controller', random: !!m[2] }); }
+  m = s.match(/^sacrifice (this creature|it|this permanent)$/i);
+  if (m) take(m, { kind: 'sacrifice-self' });
+  return best ? { effect: best.effect, rest: best.rest } : null;
 }
 
 const PLAY_STEP_TRIGGERS = [
@@ -10179,8 +10214,385 @@ function playParseStepTrigger(card) {
   return out;
 }
 
+/* ================= v68 (Play abilities batch 4): the event-trigger
+   framework =================
+   A general triggered-ability engine on top of the v66 stack.
+   playParseEventTriggers reads "when/whenever [event], [effect]"
+   sentences from oracle text and returns descriptors; the game
+   code calls playCollectEventItems at the moment an event happens
+   (a death inside playRemovePerm, a land drop, a cast, an attack
+   declaration, combat damage, a draw, a life gain) with the
+   battlefield AS IT IS at that moment, so the matching records are
+   pre-matched — a watcher that enters later can never see an event
+   from before it arrived. Records queue on G.evQueue and
+   playProcessEvents turns them into stack items in APNAP order
+   (the active player's triggers are put on first, so the other
+   player's resolve first — the same rule the step triggers use),
+   and playResolveStack drains them through the one pipeline both
+   parsers feed: a sentence is claimed by exactly one parser (the
+   step parser owns "at the beginning of…", this one owns
+   "when/whenever…", playParseEtb owns a card's own "enters"), so
+   nothing can double-fire.
+   House rules, same as the older parsers: "you may" triggers are
+   NEVER auto-run — when one would fire, the log carries a manual
+   note instead; an intervening "if" or an effect tail the simple
+   vocabulary cannot parse makes the trigger partial (the clean
+   parsed effects resolve, the rest is logged as manual); a
+   trigger whose effect is entirely beyond the vocabulary still
+   FIRES a manual note at the right moment, so the table knows it
+   happened. One trigger fires per occurrence (three deaths = three
+   firings) unless the card says "one or more", which is deduped
+   per batch. Tokens dying DO fire dies triggers, then cease to
+   exist (they never reach a graveyard). Documented
+   simplifications: first-strike-step deaths and combat-damage
+   triggers resolve after the regular damage step rather than
+   between steps; life loss from DAMAGE does not fire "whenever
+   you lose life" triggers (only explicit "lose life" effects do,
+   via playLoseLife); enters-watchers collected during a spell's
+   resolution process at the resolver's closing sweep, so a
+   permanent's own ETB resolves before other permanents' enters
+   watchers see it (same-controller outcomes are identical; the
+   order only differs across controllers). */
+
+const PLAY_EVENT_LABELS = {
+  dies: 'dies', leaves: 'leaves-the-battlefield', attacks: 'attacks', declareAttack: 'attacks',
+  combatDamage: 'combat-damage', cast: 'cast-spell', entersCreature: 'enters-the-battlefield',
+  entersLand: 'landfall', draw: 'draw', gainlife: 'gain-life', loselife: 'lose-life'
+};
+
+function playEventSubtypeHit(card, subtype) {
+  if (!subtype || !card) return false;
+  return new RegExp('\\b' + subtype.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b').test(card.typeLine || '');
+}
+
+/* Analyse the subject of a creature-event sentence — "a creature
+   you control", "another Zombie", "equipped creature", "this
+   creature or another creature you control"… Returns null when the
+   subject is not creature-shaped (the sentence then stays
+   manual). */
+function playEventSubject(rawSubj, card) {
+  const out = { scope: 'any', anotherOnly: false, once: false, subtype: null, hostSubject: false, selfPlus: false };
+  let s = String(rawSubj || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!s) return null;
+  /* the ways a card names itself in a subject: the full name, the
+     part before a comma ("Urza, …" → "Urza"), the part before
+     " the " ("Vela the Night-Clad" → "Vela"), or just "this …" */
+  const nm0 = String(card.name || '').split(' // ')[0];
+  const selfNames = ['this creature', 'this permanent', nm0.toLowerCase(), nm0.split(',')[0].toLowerCase(), nm0.split(' the ')[0].toLowerCase(), nm0.split(' ')[0].toLowerCase()];
+  for (let i = 0; i < selfNames.length; i++) {
+    const nm = selfNames[i];
+    if (nm && s.indexOf(nm + ' or another ') === 0) { out.selfPlus = true; s = s.slice(nm.length + 4).trim(); break; }
+  }
+  if (/^equipped creature\b/.test(s)) { out.hostSubject = true; return out; }
+  if (/one or more/.test(s)) out.once = true;
+  if (/an opponent controls|opponent controls/.test(s)) out.scope = 'opponents';
+  else if (/you control/.test(s)) out.scope = 'yours';
+  if (/\banother\b/.test(s)) out.anotherOnly = true;
+  if (s.indexOf('creature') >= 0 || s.indexOf('permanent') >= 0 || /\blands?\b/.test(s)) return out;
+  /* subtype-only subject ("a Goblin", "another Zombie you control") */
+  const rawWords = String(rawSubj || '').replace(/\s+/g, ' ').trim()
+    .replace(/^(a|an|another|one or more|other)\s+/i, '')
+    .replace(/\s+(you control|an opponent controls|opponent controls)$/i, '')
+    .trim();
+  if (/^[A-Z][A-Za-z'-]*$/.test(rawWords)) { out.subtype = rawWords; return out; }
+  return null;
+}
+
+/* Parse ONE "when/whenever…" sentence into an event descriptor,
+   or null when the sentence is not an event trigger this engine
+   claims (the card's own ETB, combined "enters or attacks",
+   counting forms like "your second spell", and anything whose
+   subject is not understood all stay manual). */
+function playParseEventSentence(card, s) {
+  const nameFull = String(card.name || '').split(' // ')[0];
+  const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const SELF = '(?:this (?:creature|permanent|equipment|enchantment|artifact|land)|' + esc(nameFull) + '|' + esc(nameFull.split(',')[0]) + '|' + esc(nameFull.split(' the ')[0]) + ')';
+  let m = null, d = null;
+  if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' dies\\b', 'i')))) d = { event: 'dies', selfOnly: true };
+  else if ((m = s.match(/^when(?:ever)? (.+?) dies\b/i))) { const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'dies' }, a); }
+  else if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' leaves the battlefield\\b', 'i')))) d = { event: 'leaves', selfOnly: true };
+  else if ((m = s.match(/^when(?:ever)? (.+?) leaves the battlefield\b/i))) { const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'leaves' }, a); }
+  else if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' attacks\\b', 'i')))) d = { event: 'attacks', selfOnly: true };
+  else if ((m = s.match(/^when(?:ever)? you attack\b/i))) d = { event: 'declareAttack', scope: 'yours' };
+  else if ((m = s.match(/^when(?:ever)? a creature attacks you\b/i))) d = { event: 'attacks', scope: 'defender' };
+  else if ((m = s.match(/^when(?:ever)? (.+?) attacks?\b/i))) {
+    if (m[1].indexOf(' or ') >= 0) return null; /* "enters or attacks" and friends stay manual */
+    const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'attacks' }, a);
+  }
+  else if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' deals combat damage to (a player|an opponent|you)\\b', 'i')))) d = { event: 'combatDamage', selfOnly: true, destYou: /you$/i.test(m[1]) };
+  else if ((m = s.match(/^when(?:ever)? (.+?) deals combat damage to (a player|an opponent|you)\b/i))) {
+    const a = playEventSubject(m[1], card); if (!a) return null;
+    d = Object.assign({ event: 'combatDamage', destYou: /^you$/i.test(m[2]) }, a);
+  }
+  else if ((m = s.match(/^when(?:ever)? (you cast|an opponent casts|a player casts) ([^,]+)/i))) {
+    const restLow = m[2].toLowerCase();
+    if (!/spell/.test(restLow)) return null;
+    if (/\b(first|second|third)\b/.test(restLow)) return null; /* counting forms stay manual */
+    d = { event: 'cast', scope: m[1].toLowerCase() === 'you cast' ? 'yours' : (m[1].toLowerCase().indexOf('opponent') >= 0 ? 'opponents' : 'any'), typeFilter: null };
+    if (/noncreature/.test(restLow)) d.typeFilter = 'noncreature';
+    else if (/instant or sorcery/.test(restLow)) d.typeFilter = 'instantOrSorcery';
+    else if (/instant/.test(restLow)) d.typeFilter = 'instant';
+    else if (/sorcery/.test(restLow)) d.typeFilter = 'sorcery';
+    else if (/creature/.test(restLow)) d.typeFilter = 'creature';
+    else if (/artifact/.test(restLow)) d.typeFilter = 'artifact';
+    else if (/enchantment/.test(restLow)) d.typeFilter = 'enchantment';
+    else if (/historic/.test(restLow)) d.typeFilter = 'historic';
+    const extra = restLow.replace(/[^a-z ]/g, ' ').split(/\s+/).filter(w => ['a', 'an', 'spell', 'spells', 'instant', 'sorcery', 'creature', 'noncreature', 'artifact', 'enchantment', 'historic', 'or'].indexOf(w) < 0);
+    if (extra.length) d.partial = true; /* a condition the engine cannot check (mana value, colours…) */
+  }
+  else if ((m = s.match(/^when(?:ever)? (.+?) enters(?: the battlefield)?\b/i))) {
+    if (m[1].indexOf(' or ') >= 0) return null;
+    if (new RegExp('^' + SELF + '$', 'i').test(m[1].trim())) return null; /* its own ETB — playParseEtb owns it */
+    const a = playEventSubject(m[1], card); if (!a) return null;
+    d = Object.assign({ event: /\bland\b/i.test(m[1]) ? 'entersLand' : 'entersCreature' }, a);
+  }
+  else if ((m = s.match(/^when(?:ever)? (you draw|an opponent draws|a player draws) a card\b/i))) {
+    d = { event: 'draw', scope: m[1].toLowerCase() === 'you draw' ? 'yours' : (m[1].toLowerCase().indexOf('opponent') >= 0 ? 'opponents' : 'any') };
+  }
+  else if ((m = s.match(/^when(?:ever)? (you gain|a player gains|an opponent gains) life\b/i))) {
+    d = { event: 'gainlife', scope: m[1].toLowerCase() === 'you gain' ? 'yours' : (m[1].toLowerCase().indexOf('opponent') >= 0 ? 'opponents' : 'any') };
+  }
+  else if ((m = s.match(/^when(?:ever)? (you lose|a player loses|an opponent loses) life\b/i))) {
+    d = { event: 'loselife', scope: m[1].toLowerCase() === 'you lose' ? 'yours' : (m[1].toLowerCase().indexOf('opponent') >= 0 ? 'opponents' : 'any') };
+  }
+  else return null;
+  /* the effect clause is whatever follows the event match */
+  const rest0 = s.slice(m[0].length).replace(/^[\s,]+/, '').replace(/\.\s*$/, '').trim();
+  if (/^or\b/i.test(rest0)) return null; /* "dies or is exiled", "enters or attacks" tails */
+  d.optional = /you may/i.test(s);
+  if (d.partial !== true) d.partial = false;
+  d.effects = [];
+  if (d.optional) { d.sentence = s; return d; }
+  if (/^if\b/i.test(rest0)) d.partial = true; /* intervening-if: the parsed clause still resolves, the condition is the table's to check */
+  /* effects that name the card ("put a counter on Elenda",
+     "Vela gets…") read as self-effects */
+  const clause0 = rest0
+    .replace(new RegExp(' on ' + esc(nameFull) + '\\b', 'gi'), ' on this creature')
+    .replace(new RegExp(' on ' + esc(nameFull.split(',')[0]) + '\\b', 'gi'), ' on this creature')
+    .replace(new RegExp('^' + esc(nameFull) + ' gets\\b', 'i'), 'this creature gets')
+    .replace(new RegExp('^' + esc(nameFull.split(',')[0]) + ' gets\\b', 'i'), 'this creature gets');
+  let clause = clause0, guard = 0;
+  while (clause && guard++ < 3) {
+    const parsed = playParseTriggerEffectText(clause);
+    if (!parsed) break;
+    d.effects.push(parsed.effect);
+    clause = parsed.rest.replace(/^[\s,]+/, '').replace(/^(and|then)\s+/i, '').trim();
+  }
+  if (d.effects.length) {
+    /* the leftover may still hold the effect's own SUBJECT
+       ("this Equipment deals…", "Niv-Mizzet deals…") — that is
+       not an unparsed effect, so names and subject words are
+       stripped before judging what is really left over. */
+    let leftover = clause;
+    [nameFull, nameFull.split(',')[0]].forEach(nm => { if (nm) leftover = leftover.replace(new RegExp(esc(nm), 'gi'), ' '); });
+    const filler = leftover.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards|creature|player|opponent|each|equipment|deals)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
+    if (filler.length > 3) d.partial = true;
+  }
+  d.sentence = s;
+  return d;
+}
+
+/* Read a card's event triggers ("when/whenever…"). Returns
+   descriptors [{ event, scope, selfOnly, anotherOnly, selfPlus,
+   once, subtype, hostSubject, typeFilter, destYou, effects,
+   partial, optional, sentence }]. Reminder text (parentheses) is
+   stripped first — a real trigger never lives inside it. */
+function playParseEventTriggers(card) {
+  if (!card || !card.oracleText) return [];
+  const out = [];
+  String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n').forEach(line => {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    (clean.match(/[^.]+\./g) || [clean]).forEach(rawS => {
+      let s = rawS.trim();
+      s = s.replace(/^[A-Z][A-Za-z' -]*? — /, ''); /* ability-word prefix: "Landfall — …" */
+      if (!/^when/i.test(s)) return;
+      const d = playParseEventSentence(card, s);
+      if (d) out.push(d);
+    });
+  });
+  return out;
+}
+
+/* Every permanent currently on a battlefield, in APNAP push
+   order: the ACTIVE player's permanents first (so theirs go on
+   the stack first and resolve last). */
+function playEventWatchers(G) {
+  const other = G.active === 'you' ? 'ai' : 'you';
+  const out = [];
+  [G.active, other].forEach(w => G.players[w].battlefield.forEach(pm => out.push({ who: w, pm: pm })));
+  return out;
+}
+
+function playEventMatches(d, C, W, evt) {
+  const scopeHit = sc => sc === 'any' ? true : sc === 'yours' ? evt.who === C : sc === 'opponents' ? evt.who !== C : false;
+  switch (d.event) {
+    case 'dies': case 'leaves': {
+      if (d.hostSubject) return W.pm.attachedTo != null && evt.pm && W.pm.attachedTo === evt.pm.id;
+      if (d.selfOnly) return evt.pm && W.pm.id === evt.pm.id;
+      if (d.selfPlus && evt.pm && W.pm.id === evt.pm.id) return true;
+      if (d.anotherOnly && evt.pm && W.pm.id === evt.pm.id) return false;
+      if (d.subtype && !playEventSubtypeHit(evt.card, d.subtype)) return false;
+      return scopeHit(d.scope);
+    }
+    case 'attacks': {
+      if (d.hostSubject) return W.pm.attachedTo != null && evt.pm && W.pm.attachedTo === evt.pm.id;
+      if (d.selfOnly) return evt.pm && W.pm.id === evt.pm.id;
+      if (d.scope === 'defender') return evt.defender === C && evt.who !== C;
+      if (d.subtype && !playEventSubtypeHit(evt.card, d.subtype)) return false;
+      return scopeHit(d.scope);
+    }
+    case 'declareAttack': return scopeHit(d.scope || 'yours');
+    case 'combatDamage': {
+      if (d.destYou && evt.defender !== C) return false;
+      if (d.hostSubject) return W.pm.attachedTo != null && evt.pm && W.pm.attachedTo === evt.pm.id;
+      if (d.selfOnly) return evt.pm && W.pm.id === evt.pm.id;
+      if (d.subtype && !playEventSubtypeHit(evt.card, d.subtype)) return false;
+      return scopeHit(d.scope);
+    }
+    case 'cast': {
+      if (!scopeHit(d.scope)) return false;
+      const c = evt.card;
+      switch (d.typeFilter) {
+        case null: return true;
+        case 'instant': return !!c.isInstant;
+        case 'sorcery': return !!c.isSorcery;
+        case 'instantOrSorcery': return !!(c.isInstant || c.isSorcery);
+        case 'creature': return !!c.isCreature;
+        case 'noncreature': return !c.isCreature;
+        case 'artifact': return !!c.isArtifact;
+        case 'enchantment': return !!c.isEnchantment;
+        case 'historic': return !!(c.isLegendary || c.isArtifact || /\bSaga\b/.test(c.typeLine || ''));
+      }
+      return true;
+    }
+    case 'entersCreature': case 'entersLand': {
+      if (evt.pm && W.pm.id === evt.pm.id) return false; /* never its own entry — that is its ETB */
+      if (d.event === 'entersCreature' && !evt.card.isCreature) return false;
+      if (d.event === 'entersLand' && !evt.card.isLand) return false;
+      if (d.subtype && !playEventSubtypeHit(evt.card, d.subtype)) return false;
+      return scopeHit(d.scope);
+    }
+    case 'draw': case 'gainlife': case 'loselife': return scopeHit(d.scope);
+  }
+  return false;
+}
+
+/* Match one event against a watcher list captured at the moment
+   the event happened. evt: { type, who, pm, card, defender } —
+   who is the event's actor (the dying permanent's controller, the
+   attacker, the caster, the drawer…); pm/card are the event's
+   subject permanent/card when there is one. */
+function playCollectEventItems(G, evt, watchers) {
+  const recs = [];
+  (watchers || []).forEach(W => {
+    playParseEventTriggers(W.pm.card).forEach(d => {
+      if (d.event !== evt.type && !(evt.type === 'enters' && (d.event === 'entersCreature' || d.event === 'entersLand'))) return;
+      if (!playEventMatches(d, W.who, W, evt)) return;
+      recs.push({
+        who: W.who, sourceName: W.pm.card.name, sourceCard: W.pm.card, sourcePermId: W.pm.id,
+        labelWord: PLAY_EVENT_LABELS[d.event] || 'event', effects: d.effects, partial: !!d.partial,
+        optional: !!d.optional, once: !!d.once, sentence: d.sentence
+      });
+    });
+  });
+  return recs;
+}
+
+function playQueueEventItems(G, recs) {
+  if (!recs || !recs.length) return;
+  if (!G.evQueue) G.evQueue = [];
+  recs.forEach(r => G.evQueue.push(r));
+}
+
+/* Turn every queued record into a stack item (or a manual note,
+   for "you may" triggers and effects beyond the vocabulary) in
+   APNAP order. Records are re-sorted here because one batch can
+   mix several event sites; the active player's records go on
+   first so the other player's resolve first. */
+function playProcessEvents(G) {
+  if (!G.evQueue || !G.evQueue.length) return;
+  const recs = G.evQueue;
+  G.evQueue = [];
+  const ordered = recs.filter(r => r.who === G.active).concat(recs.filter(r => r.who !== G.active));
+  const seenOnce = {};
+  ordered.forEach(r => {
+    if (r.once) {
+      const key = r.who + '|' + r.sourcePermId + '|' + r.sentence;
+      if (seenOnce[key]) return;
+      seenOnce[key] = true;
+    }
+    if (r.optional || !r.effects || !r.effects.length) {
+      playLog(G, r.sourceName + ' has a ' + r.labelWord + ' trigger the game does not auto-run — resolve it manually from the card text.');
+      return;
+    }
+    const item = {
+      kind: 'trigger', who: r.who, sourceName: r.sourceName, sourceCard: r.sourceCard, sourcePermId: r.sourcePermId,
+      label: r.sourceName + '’s ' + r.labelWord + ' trigger',
+      effects: r.effects, target: null, partial: !!r.partial
+    };
+    item.needsTarget = item.effects.some(playEffectNeedsTarget);
+    if (!G.stack) G.stack = [];
+    G.stack.push(item);
+    playLog(G, 'On the stack: ' + item.label + ' (' + item.effects.map(playDescribeEffect).join(', ') + ').');
+  });
+}
+
+function playFireEventItems(G, recs) {
+  playQueueEventItems(G, recs);
+  playProcessEvents(G);
+}
+
+/* Life gain with its event hook: every engine life gain routes
+   through here so "whenever you gain life" watchers see it.
+   (Direct life SETS and damage are not gains.) */
+function playGainLife(G, who, amount) {
+  G.players[who].life += amount;
+  if (amount > 0) playQueueEventItems(G, playCollectEventItems(G, { type: 'gainlife', who: who }, playEventWatchers(G)));
+}
+
+/* Explicit life loss (an effect that says "lose life") with its
+   event hook. Damage-caused life loss does NOT route through
+   here — that is the documented simplification above. */
+function playLoseLife(G, who, amount) {
+  G.players[who].life -= amount;
+  if (amount > 0) playQueueEventItems(G, playCollectEventItems(G, { type: 'loselife', who: who }, playEventWatchers(G)));
+}
+
+/* The engine's choice when a player must discard without choosing
+   (the AI, or a random discard): lands first, then the most
+   expensive card — the cleanup heuristic. playDiscard logs it. */
+function playAutoDiscard(G, who, random) {
+  const P = G.players[who];
+  if (!P.hand.length) return;
+  let idx;
+  if (random) idx = Math.floor(Math.random() * P.hand.length);
+  else {
+    idx = P.hand.findIndex(c => c.isLand);
+    if (idx < 0) idx = P.hand.reduce((bi, c, i) => (c.cmc > P.hand[bi].cmc ? i : bi), 0);
+  }
+  playDiscard(G, who, idx);
+}
+
+/* The human tapped a hand card to satisfy a pending discard:
+   discard it, and when the count is satisfied, keep draining the
+   stack. Mirrors playResolveStackTarget. */
+function playApplyDiscard(G, handIdx) {
+  const pend = G.pendingDiscard;
+  if (!pend) return false;
+  const P = G.players[pend.player];
+  if (handIdx < 0 || handIdx >= P.hand.length) return false;
+  playDiscard(G, pend.player, handIdx);
+  pend.n -= 1;
+  if (pend.n <= 0) {
+    G.pendingDiscard = null;
+    playResolveStack(G);
+  }
+  return true;
+}
+
 function playEffectNeedsTarget(e) {
-  return !!e && (e.kind === 'damage' || (e.kind === 'counters' && e.target === 'creature'));
+  return !!e && (e.kind === 'damage' || ((e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump') && e.target === 'creature'));
 }
 
 function playDescribeEffect(e) {
@@ -10191,6 +10603,14 @@ function playDescribeEffect(e) {
   if (e.kind === 'token') return 'create ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '');
   if (e.kind === 'counters') return 'put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '');
   if (e.kind === 'look' || e.kind === 'scry') return (e.kind === 'look' ? 'look at' : 'scry') + ' the top ' + e.n;
+  /* v68 effect kinds */
+  if (e.kind === 'loselife') return (e.who === 'opponent' ? 'an opponent loses ' : e.who === 'each' ? 'each player loses ' : 'you lose ') + e.amount + ' life';
+  if (e.kind === 'mill') return (e.who === 'opponent' ? 'an opponent mills ' : 'mill ') + e.n + ' card' + (e.n > 1 ? 's' : '');
+  if (e.kind === 'pump') return (e.target === 'creature' ? 'a target creature' : 'this creature') + ' gets +' + e.p + '/+' + e.t + ' until end of turn';
+  if (e.kind === 'pumpall') return 'creatures you control get +' + e.p + '/+' + e.t + ' until end of turn';
+  if (e.kind === 'counters-minus') return 'put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + (e.target === 'creature' ? ' on a creature' : '');
+  if (e.kind === 'sacrifice-self') return 'sacrifice this permanent';
+  if (e.kind === 'discard') return (e.who === 'opponent' ? 'an opponent discards ' : e.who === 'each' ? 'each player discards ' : 'discard ') + e.n + ' card' + (e.n > 1 ? 's' : '') + (e.random ? ' at random' : '');
   return 'an effect';
 }
 
@@ -10216,11 +10636,19 @@ function playAiTriggerTarget(G, who, effects, sourceCard) {
   const eff = (effects || []).find(playEffectNeedsTarget);
   if (!eff) return null;
   const foeKey = who === 'you' ? 'ai' : 'you';
-  if (eff.kind === 'counters') {
+  if (eff.kind === 'counters' || eff.kind === 'pump') {
     const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
       playTargetLegal(G, who, sourceCard, who, pm).ok)
       .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
     return own ? { kind: 'perm', player: who, permId: own.id } : null;
+  }
+  if (eff.kind === 'counters-minus') {
+    const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature &&
+      playTargetLegal(G, who, sourceCard, foeKey, pm).ok)
+      .sort((a, b) => playEffPower(b) - playEffPower(a));
+    const killable = victims.filter(pm => playEffToughness(pm) <= eff.n);
+    const pick = killable[0] || victims[0];
+    return pick ? { kind: 'perm', player: foeKey, permId: pick.id } : null;
   }
   if (eff.target === 'player') return { kind: 'player', player: foeKey };
   /* v67: only legal targets (protection / hexproof / shroud), and
@@ -10242,12 +10670,29 @@ function playResolveTriggerEffects(G, item) {
       playLog(G, item.label + ': ' + P.name + ' drew ' + e.n + ' card' + (e.n > 1 ? 's' : '') + '.');
       playDraw(G, item.who, e.n);
     } else if (e.kind === 'gainlife') {
-      P.life += e.amount;
+      playGainLife(G, item.who, e.amount);
       playLog(G, item.label + ': ' + P.name + ' gained ' + e.amount + ' life (now ' + P.life + ').');
     } else if (e.kind === 'damage') {
-      playApplyEffect(G, item.who, item.sourceCard, e, item.target);
+      /* v68: "deals N damage to each opponent / each player" fans
+         out through the same apply-effect path, one player at a
+         time. */
+      if (e.target === 'eachOpponent' || e.target === 'eachPlayer') {
+        const foe = item.who === 'you' ? 'ai' : 'you';
+        (e.target === 'eachPlayer' ? [item.who, foe] : [foe]).forEach(v =>
+          playApplyEffect(G, item.who, item.sourceCard, { kind: 'damage', amount: e.amount, target: 'player' }, { kind: 'player', player: v }));
+      } else {
+        playApplyEffect(G, item.who, item.sourceCard, e, item.target);
+      }
     } else if (e.kind === 'token') {
-      for (let i = 0; i < e.n; i++) P.battlefield.push(playNewPerm(G, playMakeTokenCard(e.p, e.t, e.tokenName)));
+      const watchers = playEventWatchers(G);
+      for (let i = 0; i < e.n; i++) {
+        const tpm = playNewPerm(G, playMakeTokenCard(e.p, e.t, e.tokenName));
+        P.battlefield.push(tpm);
+        /* v68: tokens entering fire enters-the-battlefield
+           watchers like any creature (queued; they process at
+           this resolver's closing sweep). */
+        playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: item.who, pm: tpm, card: tpm.card }, watchers));
+      }
       playLog(G, item.label + ' created ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '') + '.');
     } else if (e.kind === 'counters') {
       const tgt = e.target === 'self'
@@ -10265,6 +10710,77 @@ function playResolveTriggerEffects(G, item) {
       } else {
         playLog(G, item.label + ' fizzled — its target was already gone.');
       }
+    } else if (e.kind === 'loselife') {
+      /* v68: explicit "lose life" effects route through
+         playLoseLife so "whenever you lose life" triggers see
+         them (damage-caused life loss never reaches here). */
+      const foe = item.who === 'you' ? 'ai' : 'you';
+      (e.who === 'each' ? [item.who, foe] : [e.who === 'opponent' ? foe : item.who]).forEach(v => {
+        playLog(G, item.label + ': ' + G.players[v].name + ' lost ' + e.amount + ' life (' + (G.players[v].life - e.amount) + ' left).');
+        playLoseLife(G, v, e.amount);
+      });
+    } else if (e.kind === 'mill') {
+      const victim = e.who === 'opponent' ? (item.who === 'you' ? 'ai' : 'you') : item.who;
+      const VP = G.players[victim];
+      let milled = 0;
+      for (let i = 0; i < e.n && VP.library.length; i++) { VP.graveyard.push(VP.library.pop()); milled++; }
+      playLog(G, item.label + ': ' + VP.name + ' milled ' + milled + ' card' + (milled === 1 ? '' : 's') + ' (top of the library into the graveyard — milling is not drawing).');
+    } else if (e.kind === 'pump') {
+      const tgt = e.target === 'self'
+        ? P.battlefield.find(x => x.id === item.sourcePermId)
+        : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+      if (tgt && e.target !== 'self' && item.target) {
+        const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tgt);
+        if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+      }
+      if (tgt) {
+        tgt.pumpP += e.p; tgt.pumpT += e.t;
+        playLog(G, item.label + ': ' + tgt.card.name + ' gets +' + e.p + '/+' + e.t + ' until end of turn.');
+      } else {
+        playLog(G, item.label + ' fizzled — its target was already gone.');
+      }
+    } else if (e.kind === 'pumpall') {
+      P.battlefield.forEach(pm => { if (pm.card.isCreature) { pm.pumpP += e.p; pm.pumpT += e.t; } });
+      playLog(G, item.label + ': creatures ' + P.name + ' controls get +' + e.p + '/+' + e.t + ' until end of turn.');
+    } else if (e.kind === 'counters-minus') {
+      const tgt = e.target === 'self'
+        ? P.battlefield.find(x => x.id === item.sourcePermId)
+        : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+      if (tgt && e.target !== 'self' && item.target) {
+        const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tgt);
+        if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+      }
+      if (tgt) {
+        tgt.minusCounters = (tgt.minusCounters || 0) + e.n;
+        playLog(G, item.label + ' put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + ' on ' + tgt.card.name + '.');
+      } else {
+        playLog(G, item.label + ' fizzled — its target was already gone.');
+      }
+    } else if (e.kind === 'sacrifice-self') {
+      const src = P.battlefield.find(x => x.id === item.sourcePermId);
+      if (src) {
+        playRemovePerm(G, item.who, src, 'graveyard');
+        playLog(G, item.label + ': ' + src.card.name + ' was sacrificed.');
+      } else {
+        playLog(G, item.label + ': the sacrifice could not happen — ' + item.sourceName + ' is already gone.');
+      }
+    } else if (e.kind === 'discard') {
+      /* v68: the AI (and random discards) use the engine's
+         discard heuristic; a human choosing discards pauses on
+         G.pendingDiscard and the stack drain returns 'discard'. */
+      const foe = item.who === 'you' ? 'ai' : 'you';
+      const victims = e.who === 'each' ? [item.who, foe] : [e.who === 'opponent' ? foe : item.who];
+      victims.forEach(v => {
+        for (let i = 0; i < e.n; i++) {
+          if (v === 'you' && !e.random) {
+            if (!G.pendingDiscard) G.pendingDiscard = { player: 'you', n: 0, label: item.label };
+            G.pendingDiscard.n += 1;
+          } else {
+            playAutoDiscard(G, v, !!e.random);
+          }
+        }
+      });
+      if (G.pendingDiscard) playLog(G, item.label + ' — tap ' + G.pendingDiscard.n + ' card' + (G.pendingDiscard.n > 1 ? 's' : '') + ' in your hand to discard.');
     } else if (e.kind === 'look' || e.kind === 'scry') {
       if (item.who === 'you') {
         G.pendingLook = { player: 'you', n: e.n, kind: e.kind, cardName: item.sourceName };
@@ -10335,6 +10851,7 @@ function playResolveStack(G) {
     playResolveStackItem(G, item);
     if (G.pendingStackTarget) return 'target';
     if (G.pendingLook) return 'look';
+    if (G.pendingDiscard) return 'discard'; /* v68 */
   }
   if (G.winner) { G.stack.length = 0; G.pendingStackTarget = null; }
   return 'done';
@@ -10393,7 +10910,9 @@ function playFireStepTriggers(G, when) {
     G.stack.push(item);
     playLog(G, 'On the stack: ' + item.label + ' (' + playDescribeEffect(f.tr.effect) + ').');
   });
-  if (found.length) playResolveStack(G);
+  /* v68: also drain when event records processed earlier in this
+     step left items on the stack. */
+  if (found.length || (G.stack && G.stack.length)) playResolveStack(G);
 }
 
 /* The beginning-of-combat step: its triggers fire BEFORE any
@@ -10403,7 +10922,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -10412,7 +10931,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -10437,8 +10956,12 @@ function playDrawStep(G, who) {
   playLog(G, skipDraw ? 'Draw step — the first player skips the first draw of the game.' : 'Draw step.');
   if (!skipDraw) playDraw(G, who, 1);
   if (!G.winner) {
+    /* v68: "whenever you draw a card" triggers go on the stack
+       BEFORE draw-step triggers (they were caused by the draw
+       itself) and drain with them. */
+    playProcessEvents(G);
     playFireStepTriggers(G, 'draw');
-    if (G.pendingStackTarget || G.pendingLook) { G.beginPaused = 'main1'; return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { G.beginPaused = 'main1'; return; }
   }
   G.beginPaused = null;
   if (!G.winner) { G.step = 'main1'; playLog(G, 'First main phase.'); }
@@ -10520,9 +11043,14 @@ function playNewPlayer(name, cards, life) {
   };
 }
 
-/* The library's TOP is its LAST element (draw = pop). */
+/* The library's TOP is its LAST element (draw = pop). v68: each
+   card drawn queues "whenever you draw a card" records (matched
+   against the battlefield at draw time); callers process them at
+   their next sweep — opening hands are safe, no permanents exist
+   yet. */
 function playDraw(G, who, n) {
   const P = G.players[who];
+  const watchers = playEventWatchers(G);
   for (let i = 0; i < n; i++) {
     if (!P.library.length) {
       P.lost = true;
@@ -10531,6 +11059,7 @@ function playDraw(G, who, n) {
       return;
     }
     P.hand.push(P.library.pop());
+    playQueueEventItems(G, playCollectEventItems(G, { type: 'draw', who: who }, watchers));
   }
 }
 
@@ -10543,7 +11072,9 @@ function playNewGame(youCards, aiCards, opts) {
     players: { you: playNewPlayer('You', youCards, life), ai: playNewPlayer('Practice AI', aiCards, life) },
     log: [], seq: 1, mulliganUsed: false, pendingCombat: null, pendingLook: null,
     /* v66: the stack and the turn-structure pause/resume flags. */
-    stack: [], pendingStackTarget: null, beginPaused: null, aiStage: null, aiEndPaused: false
+    stack: [], pendingStackTarget: null, beginPaused: null, aiStage: null, aiEndPaused: false,
+    /* v68: queued event-trigger records + the pending-discard pause. */
+    evQueue: [], pendingDiscard: null
   };
   if (commander) {
     if (opts.youCommander) G.players.you.commandZone = opts.youCommander;
@@ -10599,7 +11130,7 @@ function playStartTurn(G, who) {
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
-  if (G.pendingStackTarget || G.pendingLook) { G.beginPaused = 'draw'; return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { G.beginPaused = 'draw'; return; }
   playDrawStep(G, who);
 }
 
@@ -10612,12 +11143,18 @@ function playNewPerm(G, card) {
        currently grants (playRefreshEquip keeps these current), and
        a once-per-damage-state flag so an indestructible creature's
        survival is logged once, not on every state check. */
-    dtDamage: 0, grantedKw: [], grantedProt: [], indestructibleNoted: false
+    dtDamage: 0, grantedKw: [], grantedProt: [], indestructibleNoted: false,
+    /* v68: -1/-1 counters (they persist through cleanup, unlike
+       pumps; a creature whose toughness drops to 0 dies in the
+       sweep, and +1/+1 and -1/-1 counters annihilate only in the
+       loose sense that both subtract here — the engine tracks them
+       in separate fields). */
+    minusCounters: 0
   };
 }
 
-function playEffPower(pm) { return (pm.card.power || 0) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.counters || 0); }
-function playEffToughness(pm) { return (pm.card.toughness || 0) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.counters || 0); }
+function playEffPower(pm) { return (pm.card.power || 0) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
+function playEffToughness(pm) { return (pm.card.toughness || 0) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
 
 /* Recompute every creature's equipment bonus from the current
    attachments. Called whenever an attachment changes or a permanent
@@ -10657,6 +11194,21 @@ function playRefreshEquip(G) {
    for a commander. */
 function playRemovePerm(G, who, pm, dest) {
   const P = G.players[who];
+  /* v68: leaving is an event. Watchers are captured BEFORE the
+     permanent goes (a dies watcher still sees its own death and
+     its neighbours'); during a death sweep the caller snapshots
+     the watchers once for the whole batch (G._sweepWatchers), so
+     simultaneous deaths all see each other. Records queue only —
+     they process at the sweep's end. A commander returning to the
+     command zone LEAVES the battlefield but does not DIE (the
+     real rule), so it collects leaves records only. */
+  if (pm.card.isCreature) {
+    const watchers = G._sweepWatchers || playEventWatchers(G);
+    playQueueEventItems(G, playCollectEventItems(G, { type: 'leaves', who: who, pm: pm, card: pm.card }, watchers));
+    if (dest === 'graveyard' && !pm.isCommander) {
+      playQueueEventItems(G, playCollectEventItems(G, { type: 'dies', who: who, pm: pm, card: pm.card }, watchers));
+    }
+  }
   P.battlefield.forEach(x => { if (x.attachedTo === pm.id) x.attachedTo = null; });
   pm.attachedTo = null;
   P.battlefield = P.battlefield.filter(x => x !== pm);
@@ -10664,6 +11216,10 @@ function playRemovePerm(G, who, pm, dest) {
     P.commandZone = pm.card;
     P.commanderPermId = null;
     playLog(G, pm.card.name + ' returned to the command zone instead (commander tax is now +{' + (2 * P.commanderCasts) + '} generic).');
+  } else if (pm.card.isToken) {
+    /* v68: a token that leaves the battlefield ceases to exist —
+       it fires its dies/leaves triggers (collected above) and
+       never reaches a graveyard or exile. */
   } else if (dest === 'exile') {
     P.exile.push(pm.card);
   } else {
@@ -10852,6 +11408,11 @@ function playPlayLand(G, who, handIdx) {
   P.landsPlayed++;
   playLog(G, P.name + ' played ' + card.name + (et.tapped ? ' (it entered tapped, as printed)' : '') + '.');
   if (et.note) playLog(G, et.note);
+  /* v68: landfall — a land entering fires the enters watchers
+     (landfall is the same event family with a land subject);
+     they go on the stack and resolve before play continues. */
+  playFireEventItems(G, playCollectEventItems(G, { type: 'enters', who: who, pm: pm, card: card }, playEventWatchers(G)));
+  playResolveStack(G);
   return { ok: true };
 }
 
@@ -10865,6 +11426,12 @@ function playEnterPermanent(G, who, card, target) {
   const P = G.players[who];
   const pm = playNewPerm(G, card);
   P.battlefield.push(pm);
+  /* v68: other permanents' enters watchers see this entry. The
+     records queue only (matched against the battlefield as it now
+     stands, the new permanent included — it still never matches
+     its own entry); they process at the resolver's closing sweep,
+     so this permanent's own ETB resolves first. */
+  playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: who, pm: pm, card: card }, playEventWatchers(G)));
   const etb = playParseEtb(card);
   /* "Enters with N +1/+1 counters" is not a trigger — it is a
      replacement effect, so it applies as the permanent enters,
@@ -10931,6 +11498,10 @@ function playCast(G, who, handIdx, target) {
     kind: 'spell', who: who, card: card, effect: effect, target: target || null,
     isPerm: isPerm, commander: false, label: card.name
   });
+  /* v68: "whenever you cast a spell" triggers go on the stack ON
+     TOP of the spell, so they resolve before it — the real rule.
+     The drain below handles both. */
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: card }, playEventWatchers(G)));
   playResolveStack(G);
   return { ok: true, effect: effect };
 }
@@ -10938,7 +11509,7 @@ function playCast(G, who, handIdx, target) {
 function playApplyEffect(G, who, card, effect, target) {
   const P = G.players[who];
   if (effect.kind === 'gainlife') {
-    P.life += effect.amount;
+    playGainLife(G, who, effect.amount);
     playLog(G, P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
     return;
   }
@@ -10956,7 +11527,7 @@ function playApplyEffect(G, who, card, effect, target) {
       /* v67: lifelink on the source card — its controller gains
          life equal to the damage dealt. */
       if (playCardHasKw(card, 'lifelink')) {
-        P.life += effect.amount;
+        playGainLife(G, who, effect.amount);
         playLog(G, card.name + ' has lifelink — ' + P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
       }
     }
@@ -10988,7 +11559,7 @@ function playApplyEffect(G, who, card, effect, target) {
     if (dt) pm.dtDamage = (pm.dtDamage || 0) + effect.amount;
     playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + (dt ? ' (deathtouch — any amount is lethal)' : '') + '.');
     if (playCardHasKw(card, 'lifelink')) {
-      P.life += effect.amount;
+      playGainLife(G, who, effect.amount);
       playLog(G, card.name + ' has lifelink — ' + P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
     }
   } else if (effect.kind === 'destroy') {
@@ -11006,6 +11577,12 @@ function playApplyEffect(G, who, card, effect, target) {
 }
 
 function playSweepDeaths(G) {
+  /* v68: one watcher snapshot for the whole sweep — simultaneous
+     deaths all see each other (a dies watcher that is itself
+     dying still fires for the others, and for itself). Queued
+     records from every removal in the sweep process together at
+     the end, in APNAP order. */
+  G._sweepWatchers = playEventWatchers(G);
   ['you', 'ai'].forEach(who => {
     const P = G.players[who];
     P.battlefield.filter(pm => pm.card.isCreature)
@@ -11029,6 +11606,11 @@ function playSweepDeaths(G) {
         playRemovePerm(G, who, pm, 'graveyard');
       });
   });
+  G._sweepWatchers = null;
+  /* v68: every resolver path closes with a sweep, so processing
+     the queue here is what makes event triggers fire from every
+     effect in the game through the one pipeline. */
+  playProcessEvents(G);
 }
 
 /* ---- Commander (Phase 1.5) ---- */
@@ -11056,6 +11638,9 @@ function playCastCommander(G, who, target) {
     kind: 'spell', who: who, card: card, effect: { kind: 'none' }, target: target || null,
     isPerm: true, commander: true, label: card.name
   });
+  /* v68: casting a commander is casting a spell — cast triggers
+     fire on top of it, as for any cast. */
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: card }, playEventWatchers(G)));
   playResolveStack(G);
   return { ok: true };
 }
@@ -11148,6 +11733,18 @@ function playDeclareAttackers(G, who, permIds) {
   chosen.forEach(pm => { pm.attacking = true; if (!playHasKw(pm, 'vigilance')) pm.tapped = true; });
   G.pendingCombat = { attacker: who, defender: who === 'you' ? 'ai' : 'you', attackers: chosen.map(pm => pm.id) };
   playLog(G, P.name + ' ' + playVerb(who, 'attack', 'attacks') + ' with ' + (chosen.length ? chosen.map(pm => pm.card.name).join(', ') : 'nothing') + '.');
+  /* v68: attack triggers fire as attackers are declared — each
+     attacker is its own occurrence, plus one "you attack" event
+     for the declaration itself — and resolve before blockers are
+     chosen. */
+  const watchers = playEventWatchers(G);
+  const atkRecs = [];
+  chosen.forEach(pm => {
+    playCollectEventItems(G, { type: 'attacks', who: who, pm: pm, card: pm.card, defender: G.pendingCombat.defender }, watchers).forEach(r => atkRecs.push(r));
+  });
+  playCollectEventItems(G, { type: 'declareAttack', who: who, defender: G.pendingCombat.defender }, watchers).forEach(r => atkRecs.push(r));
+  playFireEventItems(G, atkRecs);
+  playResolveStack(G);
   return { ok: true };
 }
 
@@ -11228,13 +11825,19 @@ function playCombatDamageStep(G, pc, firstStep) {
     if (toPlayer > 0) {
       D.life -= toPlayer; dealt += toPlayer;
       playLog(G, a.card.name + ' hit ' + D.name + ' for ' + toPlayer + ' (' + D.life + ' life left).');
+      /* v68: combat damage to a player is an event — the
+         attacker's combat-damage triggers queue here (watchers
+         as they stand mid-step) and process at the step's closing
+         sweep. Trample excess counts: the creature dealt combat
+         damage to the player. */
+      playQueueEventItems(G, playCollectEventItems(G, { type: 'combatDamage', who: pc.attacker, pm: a, card: a.card, defender: pc.defender }, playEventWatchers(G)));
       if (a.isCommander && G.mode === 'commander') {
         D.cmdrDmgFrom[pc.attacker] = (D.cmdrDmgFrom[pc.attacker] || 0) + toPlayer;
         playLog(G, 'Commander damage: ' + D.name + ' has taken ' + D.cmdrDmgFrom[pc.attacker] + ' from ' + a.card.name + ' (21 loses the game).');
       }
     }
     if (dealt > 0 && playHasKw(a, 'lifelink')) {
-      A.life += dealt;
+      playGainLife(G, pc.attacker, dealt);
       playLog(G, a.card.name + ' has lifelink — ' + A.name + ' gained ' + dealt + ' life (now ' + A.life + ').');
     }
     alive.forEach(b => {
@@ -11249,7 +11852,7 @@ function playCombatDamageStep(G, pc, firstStep) {
       if (playHasKw(b, 'deathtouch')) a.dtDamage = (a.dtDamage || 0) + pw;
       playLog(G, b.card.name + ' dealt ' + pw + ' damage back to ' + a.card.name + (playHasKw(b, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
       if (playHasKw(b, 'lifelink')) {
-        D.life += pw;
+        playGainLife(G, pc.defender, pw);
         playLog(G, b.card.name + ' has lifelink — ' + D.name + ' gained ' + pw + ' life (now ' + D.life + ').');
       }
     });
@@ -11297,6 +11900,13 @@ function playResolveCombat(G, blocks) {
     playSweepDeaths(G);
   }
   G.pendingCombat = null;
+  /* v68: event triggers raised during the damage steps (deaths,
+     combat damage) were processed by the sweeps; anything still
+     queued or stacked drains explicitly here, before the end of
+     combat step — see the framework note on the first-strike
+     simplification. */
+  playProcessEvents(G);
+  playResolveStack(G);
   if (!G.winner) {
     G.step = 'end-combat';
     playLog(G, 'End of combat step.');
@@ -11397,14 +12007,19 @@ function playAiEtbTarget(G, who, card) {
 function playAiMain(G, who) {
   const P = G.players[who];
   const foeKey = who === 'you' ? 'ai' : 'you';
+  /* v68: a human-controlled event trigger can pause mid-main (a
+     target, a look, a discard choice). The AI stops there and the
+     staged turn flow resumes it when the stack settles — it never
+     plays on through a pending human decision. */
+  const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard);
   const li = P.hand.findIndex(c => c.isLand);
-  if (li >= 0 && P.landsPlayed < 1) playPlayLand(G, who, li);
+  if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
     const cc = playCommanderCost(G, who);
-    if (cc && playTryPay(P, cc)) playCastCommander(G, who, playAiEtbTarget(G, who, P.commandZone));
+    if (cc && playTryPay(P, cc)) { playCastCommander(G, who, playAiEtbTarget(G, who, P.commandZone)); if (paused()) return; }
   }
   let guard = 0;
-  while (guard++ < 24 && !G.winner) {
+  while (guard++ < 24 && !G.winner && !paused()) {
     const creatures = P.hand.map((c, i) => ({ c: c, i: i }))
       .filter(x => x.c.isCreature && playTryPay(P, x.c.cost))
       .sort((a, b) => b.c.cmc - a.c.cmc);
@@ -11478,13 +12093,15 @@ function playAiRunTurn(G) {
   if (G.winner) { G.aiStage = null; return 'done'; }
   if (G.aiStage === 'start') {
     playStartTurn(G, 'ai');
-    if (G.pendingStackTarget || G.pendingLook || G.beginPaused) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.beginPaused) return 'paused';
     if (G.winner) { G.aiStage = null; return 'done'; }
     G.aiStage = 'main1';
   }
   if (G.aiStage === 'main1') {
     playAiMain(G, 'ai');
     if (G.winner) { G.aiStage = null; return 'done'; }
+    /* v68: the AI's main can pause on a human event trigger now. */
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) return 'paused';
     if (playBeginCombat(G)) return 'paused';
     G.aiStage = 'attack';
   }
@@ -11508,11 +12125,17 @@ function playAiRunTurn(G) {
    waiting on its target / a look (G.aiEndPaused; call again once
    the stack settles), otherwise 'done'. */
 function playAiFinishTurn(G) {
-  if (!G.winner && !G.aiEndPaused) {
+  if (!G.winner && !G.aiEndPaused && !G.aiMain2Paused) {
     G.step = 'main2';
     playLog(G, 'Second main phase.');
     playAiMain(G, 'ai');
+    /* v68: the second main can pause on a human event trigger;
+       resuming re-enters here and goes straight to the end step. */
+    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard)) { G.aiMain2Paused = true; return 'paused'; }
     if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
+  } else if (!G.winner && G.aiMain2Paused) {
+    G.aiMain2Paused = false;
+    if (playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   }
   G.aiEndPaused = false;
   if (!G.winner) {
@@ -11937,6 +12560,7 @@ function playTileLabel(pm, P) {
   if (pm.isCommander) s += ' ★';
   if (c.isCreature) s += ' · ' + playEffPower(pm) + '/' + playEffToughness(pm);
   if (pm.counters) s += ' · +' + pm.counters + ' counter' + (pm.counters > 1 ? 's' : '');
+  if (pm.minusCounters) s += ' · -' + pm.minusCounters + ' counter' + (pm.minusCounters > 1 ? 's' : '');
   if (P && pm.attachedTo != null) {
     const host = P.battlefield.find(x => x.id === pm.attachedTo);
     if (host) s += ' · on ' + host.card.name;
@@ -12143,8 +12767,13 @@ function renderPlayActions() {
     const it = G.pendingStackTarget;
     const eff = (it.effects || []).find(playEffectNeedsTarget);
     html = '<p><strong>' + esc(it.label) + '</strong> is on the stack and needs a target — tap ' +
-      (eff && eff.kind === 'counters' ? 'a creature to put the counter' + (eff.n > 1 ? 's' : '') + ' on.' :
+      (eff && (eff.kind === 'counters' || eff.kind === 'counters-minus') ? 'a creature to put the counter' + (eff.n > 1 ? 's' : '') + ' on.' :
         eff && eff.target === 'creature' ? 'a creature.' : 'a creature or a player’s life total (tap a name bar).') + '</p>';
+  } else if (G.pendingDiscard) {
+    /* v68: a trigger is making you discard — tap cards in your
+       hand. This outranks every panel except a stack target. */
+    html = '<p><strong>' + esc(G.pendingDiscard.label || 'A trigger') + '</strong> — tap ' + G.pendingDiscard.n +
+      ' card' + (G.pendingDiscard.n > 1 ? 's' : '') + ' in your hand to discard.</p>';
   } else if (G.step === 'over') {
     html = '<p class="play-result">' + (G.winner === 'you' ? '🏆 You win!' : 'The Practice AI wins this one.') + '</p>' +
       '<button type="button" class="btn btn-accent" data-pact="btn" data-act="again">Back to deck choice</button>';
@@ -12312,19 +12941,23 @@ function playProceedEndTurn() {
 function playAfterStack() {
   const G = playUI.game;
   if (!G) return;
-  if (G.pendingLook || G.pendingStackTarget || (G.stack && G.stack.length)) { renderPlay(); return; }
+  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
     if (G.aiStage === 'start') G.aiStage = 'main1';
   }
+  /* v68: the AI's second main paused on one of your event
+     triggers — resume into its end step. */
+  if (G.aiMain2Paused) { playAiFinishTurn(G); renderPlay(); return; }
   if (G.aiEndPaused) { playAiFinishTurn(G); renderPlay(); return; }
   if (G.aiStage) { playRunAiTurn(); return; }
   const cont = playUI.afterStack;
   playUI.afterStack = null;
+  if (cont === 'your-combat') { playFinishYourCombat(); return; }
   if (cont === 'attackers') {
     G.step = 'attackers';
     playUI.attackers = new Set();
@@ -12488,6 +13121,13 @@ function playHandleHandTap(idx) {
   const G = playUI.game;
   if (!G) return;
   const you = G.players.you;
+  /* v68: a pending trigger-discard takes hand taps before
+     anything else (it can land in any step). */
+  if (G.pendingDiscard) {
+    playApplyDiscard(G, idx);
+    if (!G.pendingDiscard) playAfterStack(); else renderPlay();
+    return;
+  }
   if (G.step === 'discard') {
     playDiscard(G, 'you', idx);
     if (you.hand.length <= 7) playFinishHumanTurn(); else renderPlay();
@@ -12501,6 +13141,31 @@ function playHandleHandTap(idx) {
   }
   const c = you.hand[idx];
   if (c) playZoom(c);
+}
+
+/* v68: the tail of confirming your attack, split out because
+   declaring attackers can now pause on one of your attack
+   triggers (a target, a look, a discard). playAfterStack resumes
+   here ('your-combat') once the stack settles: the AI blocks,
+   combat resolves, and play moves to your second main. */
+function playFinishYourCombat() {
+  const G = playUI.game;
+  if (!G) return;
+  const you = G.players.you;
+  const blocks = playAiBlockAssignments(G);
+  Object.keys(blocks).forEach(bid => {
+    const b = G.players.ai.battlefield.find(pm => pm.id === Number(bid));
+    const a = you.battlefield.find(pm => pm.id === blocks[bid]);
+    if (b && a) playLog(G, 'Practice AI: ' + b.card.name + ' blocks ' + a.card.name + '.');
+  });
+  playResolveCombat(G, blocks);
+  playUI.attackers = new Set();
+  if (G.winner) { renderPlay(); return; }
+  /* an end-of-combat trigger of yours may be waiting on a target */
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+  G.step = 'main2';
+  playLog(G, 'Second main phase.');
+  renderPlay();
 }
 
 function playHandleButton(act) {
@@ -12592,20 +13257,10 @@ function playHandleButton(act) {
   if (act === 'confirm-attack') {
     const res = playDeclareAttackers(G, 'you', Array.from(playUI.attackers));
     if (!res.ok) { showNotice(res.reason, 4000); return; }
-    const blocks = playAiBlockAssignments(G);
-    Object.keys(blocks).forEach(bid => {
-      const b = G.players.ai.battlefield.find(pm => pm.id === Number(bid));
-      const a = you.battlefield.find(pm => pm.id === blocks[bid]);
-      if (b && a) playLog(G, 'Practice AI: ' + b.card.name + ' blocks ' + a.card.name + '.');
-    });
-    playResolveCombat(G, blocks);
-    playUI.attackers = new Set();
-    if (G.winner) { renderPlay(); return; }
-    /* an end-of-combat trigger of yours may be waiting on a target */
-    if (G.pendingStackTarget || G.pendingLook) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
-    G.step = 'main2';
-    playLog(G, 'Second main phase.');
-    renderPlay();
+    /* v68: your attack triggers may be waiting on you — the
+       combat itself resumes through playAfterStack. */
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    playFinishYourCombat();
     return;
   }
   if (act === 'done-block') {
@@ -12626,7 +13281,7 @@ function playHandleButton(act) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
