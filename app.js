@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v71'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v72'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9814,6 +9814,473 @@ function playParseEquipGrants(card) {
   return out;
 }
 
+/* ================= v72 (Play abilities batch 7): STATIC /
+   CONTINUOUS EFFECTS + ETB round 2 =================
+   Audit pattern ② (the biggest remaining family — 151 of
+   Jakson's printings) and pattern ⑧ (complex ETBs, 29).
+
+   Statics are parsed ONCE, at normalize time, into descriptors
+   on card.statics (playParseStatics), and APPLIED by a refresh
+   pass (playRefreshStatics) that recomputes every creature's
+   static P/T and static keyword grants from the CURRENT board —
+   the same recompute discipline as playRefreshEquip, and it
+   rides inside that function's call sites, so a lord dying
+   mid-combat stops buffing before the next death check (the
+   sweep loops until stable for exactly this reason). Only
+   shapes the engine can evaluate EXACTLY are claimed:
+   anthems / lords and keyword grants over a strictly parsed
+   group phrase, self P/T and self keyword grants behind a
+   board-checkable "as long as" condition, and generic-only
+   cost reducers with simply printed filters. Anything with an
+   uncheckable condition, a scaling count ("for each"), a
+   base-P/T setting, or a permission ("play lands from your
+   graveyard") is never claimed — it stays on the manual-note
+   path, named in "How it plays". */
+
+const PLAY_STATIC_COLORS = { white: 'W', blue: 'U', black: 'B', red: 'R', green: 'G' };
+const PLAY_GROUP_KIND_FLAGS = { creature: 'isCreature', creatures: 'isCreature', artifact: 'isArtifact', artifacts: 'isArtifact', enchantment: 'isEnchantment', enchantments: 'isEnchantment', land: 'isLand', lands: 'isLand', planeswalker: 'isPlaneswalker', planeswalkers: 'isPlaneswalker' };
+
+/* Is `sub` (lowercase, singular or plural) one of the words of
+   this type line? Used for creature subtypes and graveyard /
+   reducer subtype filters. Tolerant of a trailing plural s on
+   either side, nothing fancier. */
+function playSubtypeIn(typeLine, sub) {
+  if (!typeLine || !sub) return false;
+  const want = [sub, sub + 's', sub.replace(/s$/, '')];
+  return String(typeLine).toLowerCase().split(/[^a-z]+/).some(w => w && want.indexOf(w) >= 0);
+}
+
+/* A bare keyword list ("flying and lifelink", "protection from
+   red", "can't be blocked") in the exact shapes a grant prints:
+   every part must be a bare implemented keyword (or a
+   protection quality) with no parameters, or the whole list is
+   refused. Returns { keywords, protection } or null. */
+function playParseKwList(rawText) {
+  const out = { keywords: [], protection: [] };
+  const parts = String(rawText || '').replace(/\s+and\s+/gi, ',').split(',').map(x => x.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  for (let i = 0; i < parts.length; i++) {
+    let p = parts[i];
+    if (/^can'?t be blocked$/i.test(p)) { if (out.keywords.indexOf('unblockable') < 0) out.keywords.push('unblockable'); continue; }
+    const t = playKeywordTerm(p.replace(/^from\s+/i, 'protection from '));
+    if (!t) return null;
+    if (t.protection) {
+      t.protection.forEach(q => { if (out.protection.indexOf(q) < 0) out.protection.push(q); });
+      if (out.keywords.indexOf('protection') < 0) out.keywords.push('protection');
+    } else {
+      if (t.param || !PLAY_KEYWORD_INFO[t.name]) return null;
+      if (out.keywords.indexOf(t.name) < 0) out.keywords.push(t.name);
+    }
+  }
+  return (out.keywords.length || out.protection.length) ? out : null;
+}
+
+/* Parse the SUBJECT of a group static — "Other Commander
+   creatures you control", "Attacking creatures you control",
+   "All Slivers", "Creatures your opponents control" — into
+   { scope: 'you'|'opp'|'all', excludeSelf, filters }. Strict:
+   any word that is not a colour, a card kind, legendary /
+   commander / attacking / tapped / token, or a single subtype
+   word refuses the whole phrase (so "Enchanted creatures",
+   "Modified creatures", "Creatures with flying" and friends
+   stay unclaimed). A phrase with neither a control clause nor
+   "all" is refused — it is not a printed static subject. */
+function playParseGroupPhrase(rawPhrase) {
+  let s = ' ' + String(rawPhrase || '').replace(/\s+/g, ' ').trim().toLowerCase() + ' ';
+  let scope = null;
+  if (s.indexOf(' your opponents control ') >= 0) { scope = 'opp'; s = s.replace(' your opponents control ', ' '); }
+  else if (s.indexOf(' an opponent controls ') >= 0) { scope = 'opp'; s = s.replace(' an opponent controls ', ' '); }
+  else if (s.indexOf(' you control ') >= 0) { scope = 'you'; s = s.replace(' you control ', ' '); }
+  let words = s.trim().split(/\s+/).filter(Boolean);
+  let excludeSelf = false, allScope = false;
+  if (words[0] === 'other') { excludeSelf = true; words.shift(); }
+  if (words[0] === 'all') { allScope = true; words.shift(); }
+  if (!words.length) return null;
+  const f = { colors: [], subtypes: [], kinds: [], legendary: false, commander: false, attacking: false, tapped: null, token: null, colorless: false };
+  const noun = words[words.length - 1];
+  let typeWords;
+  if (noun === 'creatures' || noun === 'creature') { typeWords = words.slice(0, -1); f.kinds.push('isCreature'); }
+  else if (noun === 'tokens' || noun === 'token') { typeWords = words.slice(0, -1); f.kinds.push('isCreature'); f.token = true; }
+  else if (words.length === 1) { f.kinds.push('isCreature'); f.subtypes.push(noun); typeWords = []; }
+  else return null;
+  for (let i = 0; i < typeWords.length; i++) {
+    const w = typeWords[i];
+    if (PLAY_STATIC_COLORS[w]) { if (f.colors.indexOf(PLAY_STATIC_COLORS[w]) < 0) f.colors.push(PLAY_STATIC_COLORS[w]); }
+    else if (w === 'colorless') f.colorless = true;
+    else if (w === 'artifact') f.kinds.push('isArtifact');
+    else if (w === 'enchantment') f.kinds.push('isEnchantment');
+    else if (w === 'legendary') f.legendary = true;
+    else if (w === 'commander') f.commander = true;
+    else if (w === 'attacking') f.attacking = true;
+    else if (w === 'tapped') f.tapped = true;
+    else if (w === 'untapped') f.tapped = false;
+    else if (w === 'token' || w === 'tokens') f.token = true;
+    else if (w === 'nontoken') f.token = false;
+    else if (w === 'enchanted' || w === 'equipped' || w === 'modified') return null; // states this engine does not track for groups
+    else if (/^[a-z]+$/.test(w)) f.subtypes.push(w);
+    else return null;
+  }
+  if (!scope) scope = allScope ? 'all' : null;
+  if (!scope) return null;
+  return { scope: scope, excludeSelf: excludeSelf, filters: f };
+}
+
+/* Does permanent tgtPm (controlled by tgtWho) belong to the
+   group a static from srcPm (controlled by srcWho) names? */
+function playGroupMatches(G, group, srcWho, srcPm, tgtWho, tgtPm) {
+  if (!group || !tgtPm || !tgtPm.card.isCreature) return false;
+  if (group.scope === 'you' && tgtWho !== srcWho) return false;
+  if (group.scope === 'opp' && tgtWho === srcWho) return false;
+  if (group.excludeSelf && tgtPm === srcPm) return false;
+  const f = group.filters, c = tgtPm.card;
+  if (f.colors.length && !f.colors.some(col => (c.colors || []).indexOf(col) >= 0)) return false;
+  if (f.colorless && (c.colors || []).length) return false;
+  for (let i = 0; i < f.kinds.length; i++) { if (f.kinds[i] !== 'isCreature' && !c[f.kinds[i]]) return false; }
+  if (f.legendary && !c.isLegendary) return false;
+  if (f.commander && !tgtPm.isCommander) return false;
+  if (f.attacking && !tgtPm.attacking) return false;
+  if (f.tapped !== null && !!tgtPm.tapped !== f.tapped) return false;
+  if (f.token !== null && !!c.isToken !== f.token) return false;
+  for (let i = 0; i < f.subtypes.length; i++) { if (!playSubtypeIn(c.typeLine, f.subtypes[i])) return false; }
+  return true;
+}
+
+/* The single-permanent filter inside a control condition —
+   "a Swamp", "an artifact", "another creature", "a legendary
+   creature", "a blue creature". Returns a filters object (same
+   shape as a group's) or null when the words are anything more
+   complicated ("a face-down creature", "a creature with
+   flying", "two or more lands"…). */
+function playCondFilter(rawRest) {
+  let words = String(rawRest || '').replace(/\s+/g, ' ').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const f = { colors: [], subtypes: [], kinds: [], legendary: false, commander: false, attacking: false, tapped: null, token: null, colorless: false };
+  let excludeSelf = false;
+  if (words[0] === 'a' || words[0] === 'an' || words[0] === 'the') words.shift();
+  if (words[0] === 'another') { excludeSelf = true; words.shift(); }
+  if (!words.length) return null;
+  const noun = words[words.length - 1];
+  if (!PLAY_GROUP_KIND_FLAGS[noun] && noun !== 'permanent' && noun !== 'permanents') {
+    /* the last word must be a card kind or a lone subtype
+       ("a Swamp" — Swamp is the noun itself) */
+    if (words.length > 2) return null;
+    f.subtypes.push(noun);
+    words = words.slice(0, -1);
+  } else {
+    if (PLAY_GROUP_KIND_FLAGS[noun]) f.kinds.push(PLAY_GROUP_KIND_FLAGS[noun]);
+    words = words.slice(0, -1);
+  }
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (PLAY_STATIC_COLORS[w]) { if (f.colors.indexOf(PLAY_STATIC_COLORS[w]) < 0) f.colors.push(PLAY_STATIC_COLORS[w]); }
+    else if (w === 'colorless') f.colorless = true;
+    else if (w === 'legendary') f.legendary = true;
+    else if (w === 'commander') f.commander = true;
+    else if (/^[a-z]+$/.test(w) && !f.subtypes.length) f.subtypes.push(w);
+    else return null;
+  }
+  f.excludeSelf = excludeSelf;
+  return f;
+}
+
+/* Does this permanent match a control-condition filter? (Any
+   permanent type — the condition may be about a land.) */
+function playCondFilterMatches(f, selfPm, tgtPm) {
+  if (!f || !tgtPm) return false;
+  if (f.excludeSelf && tgtPm === selfPm) return false;
+  const c = tgtPm.card;
+  if (f.colors.length && !f.colors.some(col => (c.colors || []).indexOf(col) >= 0)) return false;
+  if (f.colorless && (c.colors || []).length) return false;
+  for (let i = 0; i < f.kinds.length; i++) { if (!c[f.kinds[i]]) return false; }
+  if (f.legendary && !c.isLegendary) return false;
+  if (f.commander && !tgtPm.isCommander) return false;
+  for (let i = 0; i < f.subtypes.length; i++) { if (!playSubtypeIn(c.typeLine, f.subtypes[i])) return false; }
+  return true;
+}
+
+/* Parse an "as long as …" condition into a descriptor the
+   engine can evaluate EXACTLY from the board, or null when it
+   cannot (life totals, whose turn it is, what you control —
+   counted or plain — an opponent's board, the source's own
+   attacking / equipped state, and control of a named card are
+   the checkable set; "a creature died this turn", "you have
+   the city's blessing" and everything else stay unclaimed). */
+function playStaticCondShape(rawCond) {
+  const orig = String(rawCond || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '').replace(/’/g, "'");
+  const t = orig.toLowerCase();
+  if (!t) return null;
+  if (t === "it's your turn" || t === 'it is your turn') return { type: 'turn', neg: false };
+  if (t === "it isn't your turn" || t === "it's not your turn" || t === 'it is not your turn') return { type: 'turn', neg: true };
+  if (t === 'this creature is attacking' || t === 'this permanent is attacking') return { type: 'self', what: 'attacking' };
+  if (t === 'this creature is equipped' || t === 'this permanent is equipped') return { type: 'self', what: 'equipped' };
+  let m = t.match(/^your life total is (\d+) or (less|greater|more)$/);
+  if (m) return { type: 'life', op: m[2] === 'less' ? '<=' : '>=', n: parseInt(m[1], 10) };
+  m = t.match(/^your life total is (less|greater|more) than (\d+)$/);
+  if (m) return { type: 'life', op: m[1] === 'less' ? '<' : '>', n: parseInt(m[2], 10) };
+  m = t.match(/^(you control|an opponent controls) (.+)$/);
+  if (m) {
+    const whoC = m[1] === 'you control' ? 'you' : 'opp';
+    let rest = m[2];
+    let negated = false;
+    if (rest.indexOf('no ') === 0) { negated = true; rest = rest.slice(3); }
+    const cm = rest.match(/^(\d+|one|two|three|four|five|six|seven|eight|nine|ten) or more (.+)$/);
+    if (cm) {
+      const n = playNumWord(cm[1]);
+      const f2 = playCondFilter(cm[2]);
+      if (n && f2 && !negated) return { type: 'control', who: whoC, filter: f2, min: n, negated: false };
+      return null;
+    }
+    const f = playCondFilter(rest);
+    if (f) return { type: 'control', who: whoC, filter: f, min: 1, negated: negated };
+    /* "you control [Card Name]" — only when the tail is a bare
+       name (no article, capitalised in print). Anything else
+       that failed the filter parse stays unclaimed. */
+    if (whoC === 'you' && !negated && !/^(a|an|the)\s/i.test(rest) && /^[A-Z]/.test(orig.replace(/^you control\s+/i, ''))) {
+      return { type: 'controlName', name: orig.replace(/^you control\s+/i, '') };
+    }
+    return null;
+  }
+  return null;
+}
+
+/* Evaluate a parsed condition descriptor against the live
+   board. `who` is the controller of the static's source;
+   selfPm is that source permanent. Returns true / false —
+   descriptors only exist for exactly-checkable conditions. */
+function playEvalStaticCond(G, who, cond, selfPm) {
+  if (!cond || !G || !G.players) return false;
+  if (cond.type === 'turn') return (G.active === who) !== !!cond.neg;
+  if (cond.type === 'life') {
+    const life = G.players[who].life;
+    if (cond.op === '<=') return life <= cond.n;
+    if (cond.op === '>=') return life >= cond.n;
+    if (cond.op === '<') return life < cond.n;
+    return life > cond.n;
+  }
+  if (cond.type === 'self') {
+    if (!selfPm) return false;
+    if (cond.what === 'attacking') return !!selfPm.attacking;
+    if (cond.what === 'equipped') return ['you', 'ai'].some(w => G.players[w].battlefield.some(x => x.attachedTo === selfPm.id));
+    return false;
+  }
+  if (cond.type === 'control') {
+    const sides = cond.who === 'you' ? [who] : [who === 'you' ? 'ai' : 'you'];
+    let count = 0;
+    sides.forEach(w => { G.players[w].battlefield.forEach(pm => { if (playCondFilterMatches(cond.filter, selfPm, pm)) count++; }); });
+    return cond.negated ? count === 0 : count >= cond.min;
+  }
+  if (cond.type === 'controlName') {
+    const want = cond.name.toLowerCase();
+    return G.players[who].battlefield.some(pm => {
+      const nm = String(pm.card.name || '').toLowerCase();
+      return nm === want || nm.split(',')[0].trim() === want;
+    });
+  }
+  return false;
+}
+
+/* Is this subject phrase the source itself ("this creature",
+   "this artifact", the card's own name)? */
+function playIsSelfSubject(rawPhrase, card, nameFirst) {
+  const p = String(rawPhrase || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (p === 'it' || p === 'this creature' || p === 'this permanent') return true;
+  if (/^this [a-z]+$/.test(p)) return true;
+  const nm = String((card && card.name) || '').split(' // ')[0].toLowerCase();
+  return !!p && (p === nm || p === nm.split(',')[0].trim() || p === String(nameFirst || '').toLowerCase());
+}
+
+/* The filter on a cost reducer's subject — "Creature spells",
+   "Equipment and Vehicle spells", "Villain spells", "Red
+   spells", "Colorless spells", bare "Spells". Returns
+   { types, subtypes, colors, colorless, historic } or null.
+   The printed list is a UNION (an Equipment spell or a Vehicle
+   spell), which is how the match below reads it. */
+function playParseSpellFilter(rawSubject) {
+  let s = String(rawSubject || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/(?:^|\s+)spells?$/, '');
+  const out = { types: [], subtypes: [], colors: [], colorless: false, historic: false };
+  if (!s) return out;
+  const parts = s.split(/\s*(?:,| and )\s*/).map(x => x.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  for (let i = 0; i < parts.length; i++) {
+    const w = parts[i];
+    if (PLAY_GROUP_KIND_FLAGS[w] && w !== 'land' && w !== 'lands') out.types.push(PLAY_GROUP_KIND_FLAGS[w]);
+    else if (PLAY_STATIC_COLORS[w]) { if (out.colors.indexOf(PLAY_STATIC_COLORS[w]) < 0) out.colors.push(PLAY_STATIC_COLORS[w]); }
+    else if (w === 'colorless') out.colorless = true;
+    else if (w === 'historic') out.historic = true;
+    else if (/^[a-z]+$/.test(w)) out.subtypes.push(w);
+    else return null;
+  }
+  return out;
+}
+
+/* Does a reducer with these filters apply to this spell card? */
+function playReducerMatches(f, card) {
+  if (!f || !card) return false;
+  const anyFilter = f.types.length || f.subtypes.length || f.colors.length || f.colorless || f.historic;
+  if (!anyFilter) return true;
+  if (f.types.some(k => !!card[k])) return true;
+  if (f.subtypes.some(sub => playSubtypeIn(card.typeLine, sub))) return true;
+  if (f.colors.some(col => (card.colors || []).indexOf(col) >= 0)) return true;
+  if (f.colorless && !(card.colors || []).length) return true;
+  if (f.historic && (card.isArtifact || card.isLegendary || playSubtypeIn(card.typeLine, 'saga'))) return true;
+  return false;
+}
+
+/* Read a card's STATIC abilities into descriptors:
+   { kind: 'anthem', group, p, t, keywords?, protection?, cond, sentence }
+   { kind: 'grant', group, keywords, protection, cond, sentence }
+   { kind: 'selfbuff', p, t, cond, sentence }
+   { kind: 'selfgrant', keywords, protection, cond, sentence }
+   { kind: 'costreduce', generic, filters, sentence }
+   Trigger sentences, activated lines (a cost colon), equip
+   lines and anything carrying "for each" / "until end of turn"
+   / a base-P/T setting are never claimed here. A static whose
+   "as long as" condition does not parse exactly is not claimed
+   at all — the engine never half-applies a static. */
+function playParseStatics(card) {
+  if (!card || card.isSplit) return [];
+  const out = [];
+  const sentences = [];
+  String(card.oracleText || '').split('\n').forEach(line => {
+    const clean = line.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    if (clean) (clean.match(/[^.]+\./g) || [clean]).forEach(s2 => sentences.push(s2.trim()));
+  });
+  const nameFirst = String(card.name || '').split(' // ')[0];
+  sentences.forEach(sRaw => {
+    const s = sRaw.replace(/\.$/, '').trim();
+    if (!s) return;
+    if (/^(when|whenever|at)\b/i.test(s)) return;
+    if (s.indexOf(':') >= 0) return;
+    if (/^equip\b/i.test(s)) return;
+    if (/for each/i.test(s)) return;
+    let body = s, cond = null, condBad = false;
+    const am = s.match(/^(.*?)\s+as long as\s+(.+)$/i);
+    if (am) {
+      body = am[1].trim();
+      cond = playStaticCondShape(am[2].trim());
+      if (!cond) condBad = true;
+    }
+    if (!am) {
+      const rm = body.match(/^(.+?)\s+you cast cost \{(\d+)\} less to cast$/i);
+      if (rm) {
+        const f = playParseSpellFilter(rm[1]);
+        if (f) out.push({ kind: 'costreduce', generic: parseInt(rm[2], 10), filters: f, sentence: sRaw });
+        return;
+      }
+    }
+    let m = body.match(/^(.+?)\s+gets?\s+([+-]?\d+)\/([+-]?\d+)(?:\s+and\s+(?:have|has)\s+(.+))?$/i);
+    if (m) {
+      if (condBad) return;
+      const grp = playParseGroupPhrase(m[1]);
+      if (grp) {
+        const d = { kind: 'anthem', group: grp, p: parseInt(m[2], 10), t: parseInt(m[3], 10), cond: cond, sentence: sRaw };
+        if (m[4] != null) {
+          const kw = playParseKwList(m[4]);
+          if (!kw) return;
+          d.keywords = kw.keywords; d.protection = kw.protection;
+        }
+        out.push(d);
+        return;
+      }
+      if (playIsSelfSubject(m[1], card, nameFirst)) {
+        /* an unconditional self "gets +N/+M" sentence is not a
+           printed static shape (the real ones are conditional
+           or scaling) — only the conditional form is claimed */
+        if (cond) out.push({ kind: 'selfbuff', p: parseInt(m[2], 10), t: parseInt(m[3], 10), cond: cond, sentence: sRaw });
+        return;
+      }
+      return;
+    }
+    m = body.match(/^(.+?)\s+(?:have|has)\s+(.+)$/i);
+    if (m) {
+      if (condBad) return;
+      const kw = playParseKwList(m[2]);
+      if (!kw) return;
+      const grp = playParseGroupPhrase(m[1]);
+      if (grp) { out.push({ kind: 'grant', group: grp, keywords: kw.keywords, protection: kw.protection, cond: cond, sentence: sRaw }); return; }
+      if (playIsSelfSubject(m[1], card, nameFirst)) {
+        /* an unconditional self "has …" is the v67 keyword
+           parser's claim, not this one's — only the conditional
+           form ("has flying as long as …") is claimed here */
+        if (cond) out.push({ kind: 'selfgrant', keywords: kw.keywords, protection: kw.protection, cond: cond, sentence: sRaw });
+        return;
+      }
+      return;
+    }
+  });
+  return out;
+}
+
+/* Recompute every creature's static P/T bonus and static
+   keyword grants from the CURRENT board. Called at the end of
+   playRefreshEquip, so every existing refresh point (entering,
+   leaving, equipping, both combat steps) keeps statics current
+   too — a lord that dies stops buffing before the next check,
+   because the death sweep re-runs this between passes. */
+function playRefreshStatics(G) {
+  if (!G || !G.players) return;
+  const addKw = (tgt, d) => {
+    (d.keywords || []).forEach(k => { if (tgt.staticKw.indexOf(k) < 0) tgt.staticKw.push(k); });
+    (d.protection || []).forEach(q => { if (tgt.staticProt.indexOf(q) < 0) tgt.staticProt.push(q); });
+  };
+  ['you', 'ai'].forEach(w => {
+    const P = G.players[w];
+    if (!P) return;
+    P.battlefield.forEach(pm => { pm.staticP = 0; pm.staticT = 0; pm.staticKw = []; pm.staticProt = []; });
+  });
+  ['you', 'ai'].forEach(srcWho => {
+    const SP = G.players[srcWho];
+    if (!SP) return;
+    SP.battlefield.forEach(src => {
+      (src.card.statics || []).forEach(d => {
+        if (d.kind === 'costreduce') return;
+        if (d.cond && !playEvalStaticCond(G, srcWho, d.cond, src)) return;
+        if (d.kind === 'selfbuff') { if (src.card.isCreature) { src.staticP += d.p; src.staticT += d.t; } return; }
+        if (d.kind === 'selfgrant') { if (src.card.isCreature) addKw(src, d); return; }
+        ['you', 'ai'].forEach(tWho => {
+          G.players[tWho].battlefield.forEach(tgt => {
+            if (!playGroupMatches(G, d.group, srcWho, src, tWho, tgt)) return;
+            if (d.kind === 'anthem') { tgt.staticP += d.p; tgt.staticT += d.t; }
+            if (d.keywords) addKw(tgt, d);
+          });
+        });
+      });
+    });
+  });
+}
+
+/* The generic cost reduction `who` gets on `card` from every
+   reducer permanent they control, with the source names (a
+   reduction is never silent). Generic only, floored at 0 by
+   the caller; coloured pips and X are never reduced. */
+function playCostReduction(G, who, card) {
+  if (!G || !G.players || !card) return { amount: 0, names: [] };
+  let amount = 0;
+  const names = [];
+  G.players[who].battlefield.forEach(pm => {
+    (pm.card.statics || []).forEach(d => {
+      if (d.kind !== 'costreduce') return;
+      if (playReducerMatches(d.filters, card)) {
+        amount += d.generic;
+        if (names.indexOf(pm.card.name) < 0) names.push(pm.card.name);
+      }
+    });
+  });
+  return { amount: amount, names: names };
+}
+
+function playReducedCost(G, who, card, cost) {
+  const red = playCostReduction(G, who, card);
+  if (!red.amount || !cost) return cost;
+  return { generic: Math.max(0, (cost.generic || 0) - red.amount), pips: cost.pips, x: cost.x, reducedBy: red.amount, reducedNames: red.names };
+}
+
+/* playTryPay for a SPELL: the v65 planner over the reduced
+   cost, so the UI, the AI and the counter window all quote the
+   price the cast will actually charge. */
+function playTryPayCard(G, who, card, cost) {
+  return playTryPay(G.players[who], playReducedCost(G, who, card, cost));
+}
+
 /* Does a source card match a protection quality? Colours by the
    card's colour list, card kinds by its type flags, creature
    types by the type line. Qualities in shapes this cannot check
@@ -9853,11 +10320,16 @@ function playKwOf(pm) {
   }
   const out = base.slice();
   (pm.grantedKw || []).forEach(k => { if (out.indexOf(k) < 0) out.push(k); });
+  /* v72: keywords a static ability grants this creature
+     (playRefreshStatics keeps pm.staticKw current) count
+     exactly like its own — blocking legality, combat, the tile
+     badge and the zoom all read through here. */
+  (pm.staticKw || []).forEach(k => { if (out.indexOf(k) < 0) out.push(k); });
   return out;
 }
 function playHasKw(pm, kw) { return !!pm && playKwOf(pm).indexOf(kw) >= 0; }
 function playCardHasKw(card, kw) { return !!card && (card.keywords || []).indexOf(kw) >= 0; }
-function playProtList(pm) { return (pm.card.protection || []).concat(pm.grantedProt || []); }
+function playProtList(pm) { return (pm.card.protection || []).concat(pm.grantedProt || []).concat(pm.staticProt || []); }
 function playHasProtFrom(pm, srcCard) { return playProtList(pm).some(q => playProtMatches(srcCard, q)); }
 
 /* Can a spell or ability controlled by srcWho, from source card
@@ -10000,6 +10472,10 @@ function playNormalizeCard(raw) {
   norm.keywords = kwInfo.keywords;
   norm.protection = kwInfo.protection;
   norm.equipGrants = norm.isSplit ? { keywords: [], protection: [] } : playParseEquipGrants(norm);
+  /* v72: static / continuous abilities (anthems, group keyword
+     grants, conditional self buffs and grants, cost reducers),
+     parsed once here and applied by playRefreshStatics. */
+  norm.statics = norm.isSplit ? [] : playParseStatics(norm);
   norm.doubleStrike = kwInfo.keywords.indexOf('double strike') >= 0;
   norm.firstStrike = kwInfo.keywords.indexOf('first strike') >= 0;
   return norm;
@@ -10361,13 +10837,61 @@ function playNumWord(s) {
    trigger is never auto-run, and only the FIRST "When this … enters"
    / "When <Name> enters" sentence is read. Anything else returns []
    and the caller logs a manual-resolution note. */
+/* v72: the target phrase of a graveyard return — "creature
+   card", "instant or sorcery card", "Aura or Equipment card",
+   "Villain card", "historic card", or a bare "card". Type words
+   and subtypes form a union, exactly like the printed list.
+   Anything qualified ("non-Assassin", "with mana value…")
+   refuses the whole spec. */
+function playParseGraveSpec(rawPhrase) {
+  const phrase = String(rawPhrase || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '');
+  if (!phrase) return null;
+  if (phrase === 'card') return { any: true };
+  if (/\bnon[- ]|mana value|with |you own|from your hand/.test(phrase)) return null;
+  const TYPEFLAGS = { creature: 'isCreature', artifact: 'isArtifact', enchantment: 'isEnchantment', land: 'isLand', planeswalker: 'isPlaneswalker', instant: 'isInstant', sorcery: 'isSorcery' };
+  const spec = { types: [], subtypes: [], historic: false };
+  const parts = phrase.split(/\s+or\s+/).map(x => x.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  for (let i = 0; i < parts.length; i++) {
+    const w = parts[i];
+    if (TYPEFLAGS[w]) { if (spec.types.indexOf(TYPEFLAGS[w]) < 0) spec.types.push(TYPEFLAGS[w]); }
+    else if (w === 'historic') spec.historic = true;
+    else if (/^[a-z]+$/.test(w)) { if (spec.subtypes.indexOf(w) < 0) spec.subtypes.push(w); }
+    else return null;
+  }
+  return spec;
+}
+
 function playParseEtb(card) {
   if (!card || card.isLand || card.isSplit) return []; // v70: per face, never the joined whole
   const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
   if (!text) return [];
   const effects = [];
-  let m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?/i);
-  if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'counters-self', n: n }); }
+  /* v72: enters-with-counters, three honest shapes. (1) The
+     CONDITIONAL form ("…with a +1/+1 counter on it if you
+     control a Forest") — the condition is parsed with the same
+     exact-shape reader statics use: checkable conditions are
+     evaluated as the permanent enters; an uncheckable one
+     enters WITHOUT the counters and logs a manual note (never
+     silently granted — pre-v72 this regex claimed every
+     conditional form unconditionally). (2) A "for each" count
+     is scaling and is NOT claimed (pre-v72 it was claimed as
+     exactly one counter — Batroc the Leaper's "for each time
+     he was kicked" read as a flat 1; that over-claim is
+     corrected here and named in the v72 audit summary).
+     (3) The plain form, unchanged from v61. */
+  let m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?[^.]*?\bif (.+?)(?=\.|$)/i);
+  if (m) {
+    const n = playNumWord(m[1]);
+    if (n) {
+      const cond = playStaticCondShape(m[2].trim());
+      if (cond) effects.push({ kind: 'counters-self', n: n, cond: cond, condChecked: true });
+      else effects.push({ kind: 'counters-self', n: n, condUnchecked: true });
+    }
+  } else if (!/enters(?: the battlefield)? with [^.]*?\+1\/\+1 counters?[^.]*?\bfor each\b/i.test(text)) {
+    m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?/i);
+    if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'counters-self', n: n }); }
+  }
   /* v67: sentence-split PER LINE of the raw text. A keyword line
      ("Deathtouch") carries no period, so splitting the collapsed
      text merged it into the trigger sentence and the "When …"
@@ -10401,9 +10925,18 @@ function playParseEtb(card) {
   if (m && !/for each/i.test(m[4])) {
     const n = playNumWord(m[1]);
     if (n) {
-      const words = m[4].trim().split(/\s+/).filter(Boolean);
-      const type = words.length ? words[words.length - 1] : '';
-      effects.push({ kind: 'token', n: n, p: parseInt(m[2], 10), t: parseInt(m[3], 10), tokenName: type ? type.charAt(0).toUpperCase() + type.slice(1) : 'Token' });
+      /* v72: the token carries its printed colours / artifact
+         kind and, from a clean "with [keywords]" tail, its
+         keywords (an unclean tail creates it vanilla with the
+         drop flagged, like modal token modes). */
+      const bits = playTokenBits(m[4]);
+      const eff = { kind: 'token', n: n, p: parseInt(m[2], 10), t: parseInt(m[3], 10), tokenName: bits.tokenName, colors: bits.colors, artifact: bits.artifact };
+      const tail = playTokenWithTail(s.slice(m.index + m[0].length));
+      if (tail.hadTail) {
+        if (tail.kw) { eff.keywords = tail.kw.keywords; eff.protection = tail.kw.protection; }
+        else eff.droppedKw = true;
+      }
+      effects.push(eff);
     }
   }
   m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
@@ -10422,6 +10955,64 @@ function playParseEtb(card) {
     const spec = playParseTargetSpec(m[1]);
     if (spec) effects.push({ kind: 'bounce', spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm' });
   }
+  /* v72 (ETB round 2): counters on each creature in a group. */
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on each ([a-z ]+?)(?=\.|,|$)/i);
+  if (m) {
+    const n = playNumWord(m[1]);
+    const grp = n ? playParseGroupPhrase(m[2].trim()) : null;
+    if (n && grp) effects.push({ kind: 'counters-each', n: n, group: grp });
+  }
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) -1\/-1 counters? on each ([a-z ]+?)(?=\.|,|$)/i);
+  if (m) {
+    const n = playNumWord(m[1]);
+    const grp = n ? playParseGroupPhrase(m[2].trim()) : null;
+    if (n && grp) effects.push({ kind: 'counters-minus-each', n: n, group: grp });
+  }
+  /* v72 (ETB round 2): reanimation — "return target [type]
+     card from your/a graveyard to the battlefield / your
+     hand". The pick is made when the trigger resolves (the
+     human picks from the graveyard panel; the AI takes its
+     heuristic pick), so no target is collected at cast time. */
+  m = s.match(/\breturn target ([a-z ]+?) cards? from (your|a) graveyard to (the battlefield|your hand)\b/i);
+  if (m) {
+    const spec = playParseGraveSpec(m[1]);
+    if (spec) effects.push({ kind: 'reanimate', spec: spec, graveScope: m[2].toLowerCase(), dest: m[3].toLowerCase() === 'the battlefield' ? 'battlefield' : 'hand' });
+  }
+  /* v72 (ETB round 2): the Banisher Priest class — "exile
+     target [spec] an opponent controls until [this / the card]
+     leaves the battlefield". The until-clause must name the
+     source itself; other durations ("until an opponent becomes
+     the monarch") stay manual. */
+  const untilRe = new RegExp('\\bexile target ([a-z ]+?) an opponent controls until (?:this [a-z]+|' + nameEsc + ') leaves(?: the battlefield)?\\b', 'i');
+  m = s.match(untilRe);
+  if (m) {
+    const spec = playParseTargetSpec(m[1]);
+    if (spec) effects.push({ kind: 'exile-linked', spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm', oppOnly: true });
+  }
+  /* v72 (ETB round 2): a clause-by-clause fallback through the
+     shared trigger vocabulary for the parts of the sentence the
+     patterns above did not claim — each-player / each-opponent
+     effects, lose life, mill, discard, group pump, tap/untap.
+     Clauses the patterns above own, clauses opening a condition
+     or a choice, and graveyard clauses (reanimation above owns
+     exactly one shape; the rest stay manual) are skipped, so
+     the fallback never double-runs an effect and never guesses.
+     A "choose one" sentence is the modal reader's, untouched. */
+  if (!/choose one/i.test(s)) {
+    const effPart = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
+    const clauses = effPart.split(/\s*,\s*|\s+and\s+/).map(x => x.trim()).filter(Boolean);
+    const OWNED = /(look at the top|scry \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target)/i;
+    clauses.forEach(cl => {
+      if (OWNED.test(cl)) return;
+      if (/^(if|unless|where|as long as)\b/i.test(cl)) return;
+      if (/you may/i.test(cl)) return;
+      if (/graveyard/i.test(cl)) return;
+      const t = playParseTriggerEffectText(cl.replace(/\.$/, ''));
+      if (!t) return;
+      const filler = t.rest.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
+      if (filler.length <= 3) effects.push(t.effect);
+    });
+  }
   return effects;
 }
 
@@ -10433,12 +11024,16 @@ function playHasEtbText(card) {
 }
 
 /* The one targeted ETB effect a cast must collect a target for, if
-   any (damage, or counters aimed at a target creature). */
+   any (damage, or counters aimed at a target creature). v72:
+   the exile-linked shape collects its target the same way;
+   reanimation deliberately does NOT appear here — its pick is
+   made from the graveyard when the trigger resolves. */
 function playEtbTargetEffect(card) {
   const etb = playParseEtb(card);
   for (let i = 0; i < etb.length; i++) {
     if (etb[i].kind === 'damage') return etb[i];
     if (etb[i].kind === 'destroy' || etb[i].kind === 'exile' || etb[i].kind === 'bounce') return etb[i];
+    if (etb[i].kind === 'exile-linked') return etb[i];
     if (etb[i].kind === 'counters' && etb[i].target === 'creature') return etb[i];
   }
   return null;
@@ -10488,11 +11083,33 @@ function playParseTriggerEffectText(clause) {
   if (m && !/for each/i.test(m[4])) {
     const n = playNumWord(m[1]);
     if (n) {
-      const words = m[4].trim().split(/\s+/).filter(Boolean);
-      const type = words.length ? words[words.length - 1] : '';
-      take(m, { kind: 'token', n: n, p: parseInt(m[2], 10), t: parseInt(m[3], 10), tokenName: type ? type.charAt(0).toUpperCase() + type.slice(1) : 'Token' });
+      /* v72: the token's colours / artifact kind come from its
+         type words, and a clean "with [keywords]" tail is part
+         of the token now — the match is extended over the tail
+         so `rest` does not report it as unrun text. An unclean
+         tail is consumed too, but flagged droppedKw: the token
+         is created vanilla and the drop is logged. */
+      const bits = playTokenBits(m[4]);
+      const eff = { kind: 'token', n: n, p: parseInt(m[2], 10), t: parseInt(m[3], 10), tokenName: bits.tokenName, colors: bits.colors, artifact: bits.artifact };
+      const tail = playTokenWithTail(s.slice(m.index + m[0].length));
+      let usedMatch = m;
+      if (tail.hadTail) {
+        if (tail.kw) { eff.keywords = tail.kw.keywords; eff.protection = tail.kw.protection; }
+        else eff.droppedKw = true;
+        usedMatch = { index: m.index, 0: m[0] + s.slice(m.index + m[0].length).slice(0, tail.consumed) };
+      }
+      take(usedMatch, eff);
     }
   }
+  /* v72: each-player / each-opponent draw and life gain join
+     the vocabulary (the ETB round-2 shapes; spells and modes
+     that print them get them too). */
+  m = s.match(/each player draws? (\d+|a|an|one|two|three|four|five) cards?/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'draw', n: n, who: 'each' }); }
+  m = s.match(/each opponent draws? (\d+|a|an|one|two|three|four|five) cards?/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'draw', n: n, who: 'opponent' }); }
+  m = s.match(/each player gains (\d+) life/i);
+  if (m) take(m, { kind: 'gainlife', amount: parseInt(m[1], 10), who: 'each' });
   m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
   /* v68 additions (batch 4) — the event-trigger framework shares
@@ -10696,15 +11313,37 @@ function playEventSubject(rawSubj, card) {
    claims (the card's own ETB, combined "enters or attacks",
    counting forms like "your second spell", and anything whose
    subject is not understood all stay manual). */
+/* v72: does an event-trigger "subject" captured by a lazy match
+   actually span a clause boundary? True when it contains a comma
+   that is not part of the card's own leading name ("Minotaur,
+   Roxxon CEO or another nontoken creature" is one subject;
+   "this creature enters, exile … until this creature" is two
+   clauses wearing a trenchcoat). */
+function playSubjCrossesClause(subj, nameFull) {
+  let t = String(subj || '').trim();
+  const full = String(nameFull || '').toLowerCase();
+  if (full && t.toLowerCase().indexOf(full) === 0) t = t.slice(full.length);
+  return t.indexOf(',') >= 0;
+}
+
 function playParseEventSentence(card, s) {
   const nameFull = String(card.name || '').split(' // ')[0];
   const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const SELF = '(?:this (?:creature|permanent|equipment|enchantment|artifact|land)|' + esc(nameFull) + '|' + esc(nameFull.split(',')[0]) + '|' + esc(nameFull.split(' the ')[0]) + ')';
   let m = null, d = null;
   if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' dies\\b', 'i')))) d = { event: 'dies', selfOnly: true };
-  else if ((m = s.match(/^when(?:ever)? (.+?) dies\b/i))) { const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'dies' }, a); }
+  else if ((m = s.match(/^when(?:ever)? (.+?) dies\b/i))) { if (playSubjCrossesClause(m[1], nameFull)) return null; const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'dies' }, a); }
   else if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' leaves the battlefield\\b', 'i')))) d = { event: 'leaves', selfOnly: true };
-  else if ((m = s.match(/^when(?:ever)? (.+?) leaves the battlefield\b/i))) { const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'leaves' }, a); }
+  /* v72: a comma inside the "subject" means the match ran across
+     a clause boundary — e.g. the Banisher Priest class ("When
+     this creature enters, exile … until this creature leaves the
+     battlefield") is an ETB with an until-clause, NOT a leaves
+     trigger; the lazy match used to manufacture a bogus leaves
+     descriptor that fired a false manual note whenever anything
+     left. The one legitimate comma in a subject is the card's own
+     comma-bearing name ("Minotaur, Roxxon CEO or another …
+     creature dies"), which playSubjCrossesClause strips first. */
+  else if ((m = s.match(/^when(?:ever)? (.+?) leaves the battlefield\b/i))) { if (playSubjCrossesClause(m[1], nameFull)) return null; const a = playEventSubject(m[1], card); if (!a) return null; d = Object.assign({ event: 'leaves' }, a); }
   else if ((m = s.match(new RegExp('^when(?:ever)? ' + SELF + ' attacks\\b', 'i')))) d = { event: 'attacks', selfOnly: true };
   else if ((m = s.match(/^when(?:ever)? you attack\b/i))) d = { event: 'declareAttack', scope: 'yours' };
   else if ((m = s.match(/^when(?:ever)? a creature attacks you\b/i))) d = { event: 'attacks', scope: 'defender' };
@@ -10990,6 +11629,7 @@ function playEffectNeedsTarget(e) {
      targets only in its targeted shapes — the each-creature /
      each-opponent sweeps need no target. */
   if (e.kind === 'destroy' || e.kind === 'exile' || e.kind === 'bounce') return true;
+  if (e.kind === 'exile-linked') return true; /* v72 */
   if (e.kind === 'tap' || e.kind === 'untap') return true; /* v70 */
   if (e.kind === 'damage') return e.target === 'any' || e.target === 'creature' || e.target === 'player';
   return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump') && e.target === 'creature';
@@ -11002,8 +11642,8 @@ function playSpellNeedsTarget(e) {
 
 function playDescribeEffect(e) {
   if (!e) return 'a trigger';
-  if (e.kind === 'draw') return 'draw ' + e.n + ' card' + (e.n > 1 ? 's' : '');
-  if (e.kind === 'gainlife') return 'gain ' + e.amount + ' life';
+  if (e.kind === 'draw') return (e.who === 'each' ? 'each player draws ' : e.who === 'opponent' ? 'each opponent draws ' : 'draw ') + e.n + ' card' + (e.n > 1 ? 's' : '');
+  if (e.kind === 'gainlife') return (e.who === 'each' ? 'each player gains ' : 'gain ') + e.amount + ' life';
   if (e.kind === 'damage' && e.target === 'eachCreature') return 'deal ' + e.amount + ' damage to each creature';
   if (e.kind === 'damage') return 'deal ' + e.amount + ' damage';
   if (e.kind === 'token') return 'create ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '');
@@ -11023,6 +11663,10 @@ function playDescribeEffect(e) {
   if (e.kind === 'bounce') return 'return ' + playSpecNoun(e.spec) + ' to its owner’s hand';
   if (e.kind === 'tap') return 'tap ' + playSpecNoun(e.spec); /* v70 */
   if (e.kind === 'untap') return 'untap ' + playSpecNoun(e.spec); /* v70 */
+  if (e.kind === 'exile-linked') return 'exile ' + playSpecNoun(e.spec) + ' until this leaves the battlefield'; /* v72 */
+  if (e.kind === 'counters-each') return 'put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on each creature in a group'; /* v72 */
+  if (e.kind === 'counters-minus-each') return 'put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + ' on each creature in a group'; /* v72 */
+  if (e.kind === 'reanimate') return 'return a card from a graveyard to ' + (e.dest === 'battlefield' ? 'the battlefield' : 'its owner’s hand'); /* v72 */
   if (e.kind === 'search') return 'search for ' + (e.upTo ? 'up to ' : '') + e.count + ' ' + playSearchFilterNoun(e.filter) + ' card' + (e.count > 1 ? 's' : '');
   if (e.kind === 'counter') return e.soft ? 'counter a spell unless its controller pays {' + e.soft.generic + '}' : 'counter a spell';
   return 'an effect';
@@ -11039,7 +11683,10 @@ function playTriggerHasLegalTarget(G, item) {
   /* v69: spec-targeted removal — any permanent matching the spec
      that is also a legal target for this source. */
   if (eff.spec) {
-    return ['you', 'ai'].some(w => G.players[w].battlefield.some(pm =>
+    /* v72: an opponent-controls-only spec (the exile-linked
+       shape) only ever looks at the other side. */
+    const sides = eff.oppOnly ? [item.who === 'you' ? 'ai' : 'you'] : ['you', 'ai'];
+    return sides.some(w => G.players[w].battlefield.some(pm =>
       playSpecMatchesPm(eff.spec, pm) && playTargetLegal(G, item.who, item.sourceCard, w, pm).ok));
   }
   /* v67: "a creature exists" is not enough — it must be a LEGAL
@@ -11108,15 +11755,102 @@ function playAiTriggerTarget(G, who, effects, sourceCard) {
 
 /* Resolve one trigger item's effects, in the order they were
    written on the card. */
+/* v72: does this card match a graveyard target spec (the
+   reanimation shapes)? spec is { any } or { types: [engine
+   flags], subtypes: [...], historic } — the same union reading
+   as the cost-reducer filters. */
+function playGraveSpecMatches(spec, card) {
+  if (!spec || spec.any) return true;
+  if ((spec.types || []).some(k => !!card[k])) return true;
+  if ((spec.subtypes || []).some(sub => playSubtypeIn(card.typeLine, sub))) return true;
+  if (spec.historic && (card.isArtifact || card.isLegendary || playSubtypeIn(card.typeLine, 'saga'))) return true;
+  return false;
+}
+
+/* The legal picks for a reanimation effect, in pick order:
+   the controller's own graveyard first (the usual case), then
+   the other player's when the text says "a graveyard". */
+function playGraveCandidates(G, e, who) {
+  const out = [];
+  const scopes = e.graveScope === 'any' ? [who, who === 'you' ? 'ai' : 'you'] : [who];
+  scopes.forEach(w => {
+    G.players[w].graveyard.forEach(c => { if (playGraveSpecMatches(e.spec, c)) out.push({ player: w, card: c }); });
+  });
+  return out;
+}
+
+/* The human's graveyard pick for a paused reanimation trigger:
+   move the chosen card out of its graveyard and put it where
+   the effect says (the battlefield — its own ETB triggers
+   fire — or its controller's hand), then keep draining the
+   stack. Mirrors the search pick's contract. */
+function playApplyGravePick(G, candIdx) {
+  const pend = G.pendingGravePick;
+  if (!pend) return { ok: false, reason: 'No graveyard pick is waiting.' };
+  const cand = pend.candidates[candIdx];
+  if (!cand) return { ok: false, reason: 'That card is not one of the legal picks.' };
+  const GP = G.players[cand.player];
+  const ix = GP.graveyard.indexOf(cand.card);
+  G.pendingGravePick = null;
+  if (ix < 0) { playResolveStack(G); return { ok: false, reason: 'That card is no longer in the graveyard.' }; }
+  GP.graveyard.splice(ix, 1);
+  if (pend.dest === 'battlefield') {
+    playLog(G, pend.label + ': ' + cand.card.name + ' returned to the battlefield.');
+    playEnterPermanent(G, pend.who, cand.card, null);
+  } else {
+    G.players[pend.who].hand.push(cand.card);
+    playLog(G, pend.label + ': ' + cand.card.name + ' returned to ' + G.players[pend.who].name + '’s hand.');
+  }
+  playSweepDeaths(G);
+  playCheckEnd(G);
+  playResolveStack(G);
+  return { ok: true };
+}
+
+/* Resolve a reanimation effect for the AI (its pick is the
+   heuristic: the biggest creature for the battlefield, the
+   most expensive card for the hand). */
+function playResolveReanimateAi(G, item, e) {
+  const cands = playGraveCandidates(G, e, item.who);
+  if (!cands.length) { playLog(G, item.label + ' — no matching card in a graveyard to return.'); return; }
+  const scored = cands.map(c => ({ c: c, score: e.dest === 'battlefield' ? ((c.card.power || 0) + (c.card.toughness || 0)) : (c.card.cmc || 0) }));
+  scored.sort((a, b) => b.score - a.score);
+  const pick = scored[0].c;
+  const GP = G.players[pick.player];
+  GP.graveyard.splice(GP.graveyard.indexOf(pick.card), 1);
+  if (e.dest === 'battlefield') {
+    playLog(G, item.label + ': ' + pick.card.name + ' returned to the battlefield.');
+    playEnterPermanent(G, item.who, pick.card, null);
+  } else {
+    G.players[item.who].hand.push(pick.card);
+    playLog(G, item.label + ': ' + pick.card.name + ' returned to ' + G.players[item.who].name + '’s hand.');
+  }
+}
+
 function playResolveTriggerEffects(G, item) {
   const P = G.players[item.who];
-  (item.effects || []).forEach(e => {
+  /* v72: reanimation effects resolve LAST in the item (they
+     may pause for the human's graveyard pick; everything else
+     on the trigger should already have happened). */
+  const mainEffects = (item.effects || []).filter(e => e.kind !== 'reanimate');
+  const reanimateEffects = (item.effects || []).filter(e => e.kind === 'reanimate');
+  mainEffects.forEach(e => {
     if (e.kind === 'draw') {
-      playLog(G, item.label + ': ' + P.name + ' drew ' + e.n + ' card' + (e.n > 1 ? 's' : '') + '.');
-      playDraw(G, item.who, e.n);
+      /* v72: "each player draws" / "each opponent draws" fan
+         out; a plain draw is the controller's, as before. */
+      const foe = item.who === 'you' ? 'ai' : 'you';
+      const drawers = e.who === 'each' ? [item.who, foe] : (e.who === 'opponent' ? [foe] : [item.who]);
+      drawers.forEach(w => {
+        playLog(G, item.label + ': ' + G.players[w].name + ' drew ' + e.n + ' card' + (e.n > 1 ? 's' : '') + '.');
+        playDraw(G, w, e.n);
+      });
     } else if (e.kind === 'gainlife') {
-      playGainLife(G, item.who, e.amount);
-      playLog(G, item.label + ': ' + P.name + ' gained ' + e.amount + ' life (now ' + P.life + ').');
+      const foe = item.who === 'you' ? 'ai' : 'you';
+      const gainers = e.who === 'each' ? [item.who, foe] : (e.who === 'opponent' ? [foe] : [item.who]);
+      gainers.forEach(w => {
+        playGainLife(G, w, e.amount);
+        playLog(G, item.label + ': ' + G.players[w].name + ' gained ' + e.amount + ' life (now ' + G.players[w].life + ').');
+      });
     } else if (e.kind === 'damage') {
       /* v68: "deals N damage to each opponent / each player" fans
          out through the same apply-effect path, one player at a
@@ -11155,14 +11889,18 @@ function playResolveTriggerEffects(G, item) {
     } else if (e.kind === 'token') {
       const watchers = playEventWatchers(G);
       for (let i = 0; i < e.n; i++) {
-        const tpm = playNewPerm(G, playMakeTokenCard(e.p, e.t, e.tokenName));
+        /* v72: a token's printed keywords / colours / artifact
+           kind ride along from the creating text. */
+        const tpm = playNewPerm(G, playMakeTokenCard(e.p, e.t, e.tokenName,
+          { keywords: e.keywords, protection: e.protection, colors: e.colors, artifact: e.artifact }));
         P.battlefield.push(tpm);
         /* v68: tokens entering fire enters-the-battlefield
            watchers like any creature (queued; they process at
            this resolver's closing sweep). */
         playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: item.who, pm: tpm, card: tpm.card }, watchers));
       }
-      playLog(G, item.label + ' created ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '') + '.');
+      playLog(G, item.label + ' created ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '') +
+        (e.keywords && e.keywords.length ? ' with ' + e.keywords.join(' and ') : '') + '.');
       if (e.droppedKw) playLog(G, 'The token’s printed keyword is not applied — the token is vanilla.');
     } else if (e.kind === 'counters') {
       const tgt = e.target === 'self'
@@ -11258,7 +11996,60 @@ function playResolveTriggerEffects(G, item) {
       } else {
         playLog(G, item.label + ': ' + P.name + ' looked at the top ' + e.n + ' cards of its library and kept the order.');
       }
+    } else if (e.kind === 'counters-each' || e.kind === 'counters-minus-each') {
+      /* v72: "put a +1/+1 counter on each creature you control"
+         (and the -1/-1 mirror) — every creature in the printed
+         group, counted from the live board. */
+      const srcPm = P.battlefield.find(x => x.id === item.sourcePermId) || null;
+      let hits = 0;
+      ['you', 'ai'].forEach(w => {
+        G.players[w].battlefield.forEach(pm => {
+          if (!playGroupMatches(G, e.group, item.who, srcPm, w, pm)) return;
+          if (e.kind === 'counters-each') pm.counters += e.n; else pm.minusCounters = (pm.minusCounters || 0) + e.n;
+          hits++;
+        });
+      });
+      playLog(G, item.label + ' put ' + e.n + ' ' + (e.kind === 'counters-each' ? '+1/+1' : '-1/-1') + ' counter' + (e.n > 1 ? 's' : '') + ' on each of ' + hits + ' creature' + (hits === 1 ? '' : 's') + '.');
+    } else if (e.kind === 'exile-linked') {
+      /* v72: the Banisher Priest class — exile the target
+         until the source leaves the battlefield. The link is
+         registered on G.linkedExiles and released inside
+         playRemovePerm. If the source has already left, the
+         duration never begins and nothing is exiled (the real
+         rule). A commander or token never reaches the exile
+         zone (playRemovePerm's own rules), so no link is
+         registered for them — checked by where the card landed. */
+      const tgt = (item.target && item.target.kind === 'perm') ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null;
+      if (!tgt) { playLog(G, item.label + ' fizzled — its target was already gone.'); return; }
+      const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tgt);
+      if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+      const src = P.battlefield.find(x => x.id === item.sourcePermId);
+      if (!src) { playLog(G, item.label + ': ' + item.sourceName + ' already left the battlefield, so nothing is exiled.'); return; }
+      const owner = item.target.player;
+      const cardRef = tgt.wholeCard || tgt.card;
+      playRemovePerm(G, owner, tgt, 'exile');
+      if (G.players[owner].exile.indexOf(cardRef) >= 0) {
+        if (!G.linkedExiles) G.linkedExiles = [];
+        G.linkedExiles.push({ card: cardRef, owner: owner, sourcePermId: item.sourcePermId, sourceName: item.sourceName });
+        playLog(G, item.label + ' exiled ' + cardRef.name + ' until ' + item.sourceName + ' leaves the battlefield.');
+      } else {
+        playLog(G, item.label + ': ' + cardRef.name + ' did not stay in exile (commander or token) — nothing is linked to ' + item.sourceName + '.');
+      }
     }
+  });
+  /* v72: reanimation, deferred from the main loop above. The
+     AI picks at once; the human's pick pauses the game on
+     G.pendingGravePick (the stack drain halts on it). */
+  reanimateEffects.forEach(e => {
+    if (G.pendingGravePick) return;
+    const cands = playGraveCandidates(G, e, item.who);
+    if (!cands.length) { playLog(G, item.label + ' — no matching card in a graveyard to return.'); return; }
+    if (item.who === 'ai') { playResolveReanimateAi(G, item, e); return; }
+    G.pendingGravePick = {
+      who: item.who, dest: e.dest, spec: e.spec, graveScope: e.graveScope,
+      sourceName: item.sourceName, label: item.label, candidates: cands
+    };
+    playLog(G, item.label + ' — pick the card to return ' + (e.dest === 'battlefield' ? 'to the battlefield.' : 'to your hand.'));
   });
   if (item.partial) playLog(G, 'Part of ' + item.sourceName + '’s trigger is not auto-run — the rest is on the card text.');
   playSweepDeaths(G);
@@ -11402,7 +12193,7 @@ function playCounterOptions(G) {
       if (cm) eff = cm.effect; else return;
     }
     if (eff.kind !== 'counter') return;
-    if (playTryPay(P, c.cost)) out.push({ idx: i, card: c, effect: eff });
+    if (playTryPayCard(G, 'you', c, c.cost)) out.push({ idx: i, card: c, effect: eff }); /* v72: reducers count here too */
   });
   return out;
 }
@@ -11570,6 +12361,7 @@ function playResolveStack(G) {
     if (G.pendingStackTarget === item) G.pendingStackTarget = null;
     playResolveStackItem(G, item);
     if (G.pendingStackTarget) return 'target';
+    if (G.pendingGravePick) return 'gravepick'; /* v72 */
     if (G.pendingLook) return 'look';
     if (G.pendingDiscard) return 'discard'; /* v68 */
     if (G.pendingSearch) return 'search'; /* v69 */
@@ -11702,15 +12494,60 @@ function playContinueBeginTurn(G) {
 
 /* A simple token creature card, in the same shape playNormalizeCard
    produces. Tokens are game pieces, never collection cards. */
-function playMakeTokenCard(p, t, typeName) {
+/* v72: the words in front of "creature token" — colours, the
+   "artifact" kind word, and the creature type the token is
+   named for (the last word that is neither a colour nor
+   "artifact", matching the pre-v72 last-word behaviour on every
+   simple shape). */
+function playTokenBits(wordsStr) {
+  const words = String(wordsStr || '').trim().split(/\s+/).filter(Boolean);
+  const colors = [];
+  let artifact = false;
+  words.forEach(w => {
+    const lw = w.toLowerCase();
+    const c = PLAY_STATIC_COLORS[lw];
+    if (c && colors.indexOf(c) < 0) colors.push(c);
+    if (lw === 'artifact') artifact = true;
+  });
+  let nameWord = words.length ? words[words.length - 1] : '';
+  for (let i = words.length - 1; i >= 0; i--) {
+    const lw = words[i].toLowerCase();
+    if (!PLAY_STATIC_COLORS[lw] && lw !== 'artifact' && lw !== 'colorless') { nameWord = words[i]; break; }
+  }
+  return {
+    tokenName: nameWord ? nameWord.charAt(0).toUpperCase() + nameWord.slice(1) : 'Token',
+    colors: colors, artifact: artifact
+  };
+}
+
+/* After a "create … creature token" match, read an optional
+   "with [keyword list]" tail. Returns { kw, consumed } — kw is
+   a playParseKwList result (null when the tail is not a clean
+   keyword list, in which case the caller creates the token
+   vanilla and flags droppedKw), consumed is how much of the
+   trailing text the tail used. No tail at all: kw null,
+   consumed 0, and nothing was dropped. */
+function playTokenWithTail(afterText) {
+  const wm = String(afterText || '').match(/^\s+with\s+([^.,]+)/i);
+  if (!wm) return { kw: null, consumed: 0, hadTail: false };
+  const kw = playParseKwList(wm[1]);
+  return { kw: kw, consumed: wm[0].length, hadTail: true };
+}
+
+function playMakeTokenCard(p, t, typeName, opts) {
+  opts = opts || {};
+  const keywords = (opts.keywords || []).slice();
   return {
     name: typeName + ' token', manaCost: '', cost: { generic: 0, pips: [], x: 0 }, cmc: 0,
-    typeLine: 'Token Creature — ' + typeName, oracleText: '(A token created during the game.)',
-    power: p, toughness: t, image: '', imageLarge: '', colors: [],
+    typeLine: (opts.artifact ? 'Token Artifact Creature — ' : 'Token Creature — ') + typeName,
+    oracleText: '(A token created during the game.)',
+    power: p, toughness: t, image: '', imageLarge: '', colors: (opts.colors || []).slice(),
     isLand: false, isCreature: true, isLegendary: false, isEquipment: false,
-    isArtifact: false, isEnchantment: false, isInstant: false, isSorcery: false,
+    isArtifact: !!opts.artifact, isEnchantment: false, isInstant: false, isSorcery: false,
     isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null,
-    firstStrike: false, doubleStrike: false, keywords: [], protection: [], equipGrants: { keywords: [], protection: [] }
+    firstStrike: keywords.indexOf('first strike') >= 0, doubleStrike: keywords.indexOf('double strike') >= 0,
+    keywords: keywords, protection: (opts.protection || []).slice(),
+    equipGrants: { keywords: [], protection: [] }, statics: []
   };
 }
 
@@ -12174,7 +13011,11 @@ function playNewGame(youCards, aiCards, opts) {
     /* v69 pauses: a library search awaiting the human's pick, a
        counterspell window on an AI spell, a modal ETB awaiting
        its mode choice. */
-    pendingSearch: null, pendingCounter: null, pendingModeChoice: null
+    pendingSearch: null, pendingCounter: null, pendingModeChoice: null,
+    /* v72: "exile … until this leaves" links (the exiled card +
+       the source permanent holding it), and the graveyard pick
+       an ETB reanimation trigger pauses on for the human. */
+    linkedExiles: [], pendingGravePick: null
   };
   if (commander) {
     if (opts.youCommander) G.players.you.commandZone = opts.youCommander;
@@ -12227,6 +13068,8 @@ function playStartTurn(G, who) {
   P.battlefield.forEach(pm => { pm.tapped = false; pm.sick = false; });
   P.landsPlayed = 0;
   playLog(G, 'Beginning phase · untap step — ' + P.name + ' ' + playVerb(who, 'untap', 'untaps') + ' everything.');
+  /* v72: "as long as it's your turn" statics flip with the turn */
+  playRefreshStatics(G);
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
@@ -12252,12 +13095,17 @@ function playNewPerm(G, card) {
     minusCounters: 0,
     /* v70: once-per-turn activated-ability stamps, by ability
        index -> turn stamp (see playParseActivatedAbilities). */
-    abUsed: null
+    abUsed: null,
+    /* v72: the static P/T bonus and keyword grants this
+       permanent currently receives from continuous effects
+       (playRefreshStatics recomputes them from the live board;
+       they are never stored anywhere else). */
+    staticP: 0, staticT: 0, staticKw: [], staticProt: []
   };
 }
 
-function playEffPower(pm) { return (pm.card.power || 0) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
-function playEffToughness(pm) { return (pm.card.toughness || 0) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
+function playEffPower(pm) { return (pm.card.power || 0) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.staticP || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
+function playEffToughness(pm) { return (pm.card.toughness || 0) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.staticT || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
 
 /* Recompute every creature's equipment bonus from the current
    attachments. Called whenever an attachment changes or a permanent
@@ -12287,6 +13135,10 @@ function playRefreshEquip(G) {
       pm.grantedKw = gk; pm.grantedProt = gp;
     });
   });
+  /* v72: statics ride the same refresh points — every caller
+     that keeps equipment bonuses current now keeps anthems,
+     group grants and conditional buffs current too. */
+  playRefreshStatics(G);
 }
 
 /* The one way a permanent leaves the battlefield. Attachments fall
@@ -12336,6 +13188,24 @@ function playRemovePerm(G, who, pm, dest) {
     P.graveyard.push(pm.wholeCard || pm.card); /* v70: whole split card, as above */
   }
   playRefreshEquip(G);
+  /* v72: a permanent holding cards in exile under an "exile …
+     until this leaves" link (the Banisher Priest class)
+     releases them the moment it leaves the battlefield, by any
+     route — they return under their owners' control and their
+     own enters-the-battlefield triggers fire as normal. The
+     return is immediate (the real rules make it a leaves
+     trigger; nothing in this engine could respond to it, and
+     the simplification is stated in "How it plays"). */
+  if (G.linkedExiles && G.linkedExiles.length) {
+    const rel = G.linkedExiles.filter(le => le.sourcePermId === pm.id);
+    if (rel.length) {
+      G.linkedExiles = G.linkedExiles.filter(le => le.sourcePermId !== pm.id);
+      rel.forEach(le => {
+        playLog(G, pm.card.name + ' left the battlefield — ' + le.card.name + ' returns from exile.');
+        playEnterPermanent(G, le.owner, le.card, null);
+      });
+    }
+  }
 }
 
 /* ---- v65: payment with nonland mana sources ----
@@ -12560,8 +13430,19 @@ function playEnterPermanent(G, who, card, target) {
   const triggerEffects = [];
   etb.forEach(e => {
     if (e.kind === 'counters-self') {
-      pm.counters += e.n;
-      playLog(G, card.name + ' entered with ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on it.');
+      /* v72: the conditional forms. A checkable condition is
+         evaluated against the board as the permanent enters
+         (itself included, as the rules have it); an uncheckable
+         one enters WITHOUT the counters and says so — the
+         counters are never silently granted. */
+      if (e.condUnchecked) {
+        playLog(G, card.name + '’s enters-with-counters condition is not one the game auto-checks — it entered without them; resolve the condition manually from the card text.');
+      } else if (e.cond && !playEvalStaticCond(G, who, e.cond, pm)) {
+        playLog(G, card.name + ' entered without its conditional +1/+1 counter' + (e.n > 1 ? 's' : '') + ' — the printed condition was not met.');
+      } else {
+        pm.counters += e.n;
+        playLog(G, card.name + ' entered with ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on it.');
+      }
     } else if (e.kind === 'counters' && e.target === 'self') {
       pm.counters += e.n;
       playLog(G, card.name + ' put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on itself as it entered.');
@@ -12655,10 +13536,15 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx) {
   const needsTarget = playSpellNeedsTarget(effect) ||
     (isPerm && !!playEtbTargetEffect(castCard));
   if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
-  const pay = playPayCost(G, who, castCard.cost);
+  /* v72: a cost reducer on the caster's battlefield lowers the
+     GENERIC part of the cost (never a coloured pip, never X);
+     the reduction and its sources are logged, never silent. */
+  const effCost = playReducedCost(G, who, castCard, castCard.cost);
+  const pay = playPayCost(G, who, effCost);
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (castCard.manaCost || 'its cost') + '.' };
   P.hand.splice(handIdx, 1);
   playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one half of ' + card.name + ' — the other half does not happen)' : '') + pay.desc + '.');
+  if (effCost.reducedBy) playLog(G, 'Its cost was reduced by {' + effCost.reducedBy + '} (' + effCost.reducedNames.join(', ') + ').');
   if (modeText) playLog(G, P.name + ' chose the mode: "' + modeText + '".');
   /* v66: the spell goes on the stack and resolves from there
      (immediately, when nothing else is pending). Its ETB trigger,
@@ -12687,13 +13573,23 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx) {
 function playApplyEffect(G, who, card, effect, target) {
   const P = G.players[who];
   if (effect.kind === 'gainlife') {
-    playGainLife(G, who, effect.amount);
-    playLog(G, P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
+    /* v72: each-player / each-opponent gain fans out, as in
+       the trigger resolver. */
+    const foe = who === 'you' ? 'ai' : 'you';
+    const gainers = effect.who === 'each' ? [who, foe] : (effect.who === 'opponent' ? [foe] : [who]);
+    gainers.forEach(w => {
+      playGainLife(G, w, effect.amount);
+      playLog(G, G.players[w].name + ' gained ' + effect.amount + ' life (now ' + G.players[w].life + ').');
+    });
     return;
   }
   if (effect.kind === 'draw') {
-    playLog(G, P.name + ' drew ' + effect.n + ' card' + (effect.n > 1 ? 's' : '') + '.');
-    playDraw(G, who, effect.n);
+    const foe = who === 'you' ? 'ai' : 'you';
+    const drawers = effect.who === 'each' ? [who, foe] : (effect.who === 'opponent' ? [foe] : [who]);
+    drawers.forEach(w => {
+      playLog(G, G.players[w].name + ' drew ' + effect.n + ' card' + (effect.n > 1 ? 's' : '') + '.');
+      playDraw(G, w, effect.n);
+    });
     return;
   }
   /* v69: damage sweeps have no target — every creature / every
@@ -12807,29 +13703,44 @@ function playSweepDeaths(G) {
      records from every removal in the sweep process together at
      the end, in APNAP order. */
   G._sweepWatchers = playEventWatchers(G);
-  ['you', 'ai'].forEach(who => {
-    const P = G.players[who];
-    P.battlefield.filter(pm => pm.card.isCreature)
-      .forEach(pm => {
-        const tough = playEffToughness(pm);
-        const dmg = pm.damage || 0, dt = pm.dtDamage || 0;
-        /* v67: lethal damage is damage >= toughness OR any damage
-           from a deathtouch source. A creature reduced to 0 or less
-           toughness dies regardless (that is neither damage nor a
-           destroy effect). Indestructible ignores damage-based
-           death entirely — logged once per damage state. */
-        if (tough > 0 && !(dmg >= tough || dt >= 1)) return;
-        if (tough > 0 && playHasKw(pm, 'indestructible')) {
-          if (!pm.indestructibleNoted) {
-            pm.indestructibleNoted = true;
-            playLog(G, pm.card.name + ' is indestructible — the damage doesn’t kill it.');
+  /* v72: the sweep LOOPS until a full pass removes nothing.
+     State-based checks use the CURRENT board: when a lord dies,
+     playRemovePerm's refresh drops its anthem at once, and the
+     next pass re-checks the creatures it was holding up — which
+     is the real rules order too (state-based actions repeat
+     until nothing changes), and the reason a creature whose
+     toughness came from a dying lord dies in the same sweep,
+     one pass later, never from a stale number. */
+  let removedAny = true;
+  while (removedAny) {
+    removedAny = false;
+    playRefreshStatics(G);
+    ['you', 'ai'].forEach(who => {
+      const P = G.players[who];
+      P.battlefield.filter(pm => pm.card.isCreature)
+        .forEach(pm => {
+          if (P.battlefield.indexOf(pm) < 0) return; // already removed this pass
+          const tough = playEffToughness(pm);
+          const dmg = pm.damage || 0, dt = pm.dtDamage || 0;
+          /* v67: lethal damage is damage >= toughness OR any damage
+             from a deathtouch source. A creature reduced to 0 or less
+             toughness dies regardless (that is neither damage nor a
+             destroy effect). Indestructible ignores damage-based
+             death entirely — logged once per damage state. */
+          if (tough > 0 && !(dmg >= tough || dt >= 1)) return;
+          if (tough > 0 && playHasKw(pm, 'indestructible')) {
+            if (!pm.indestructibleNoted) {
+              pm.indestructibleNoted = true;
+              playLog(G, pm.card.name + ' is indestructible — the damage doesn’t kill it.');
+            }
+            return;
           }
-          return;
-        }
-        playLog(G, pm.card.name + ' died (' + dmg + ' damage marked' + (dt >= 1 && dmg < tough ? ' — deathtouch makes any amount lethal' : '') + ').');
-        playRemovePerm(G, who, pm, 'graveyard');
-      });
-  });
+          playLog(G, pm.card.name + ' died (' + dmg + ' damage marked' + (dt >= 1 && dmg < tough ? ' — deathtouch makes any amount lethal' : '') + ').');
+          playRemovePerm(G, who, pm, 'graveyard');
+          removedAny = true;
+        });
+    });
+  }
   G._sweepWatchers = null;
   /* v68: every resolver path closes with a sweep, so processing
      the queue here is what makes event triggers fire from every
@@ -12850,7 +13761,11 @@ function playCastCommander(G, who, target) {
   if (!P.commandZone) return { ok: false, reason: 'Your commander is not in the command zone.' };
   const card = P.commandZone;
   if (playEtbTargetEffect(card) && !target) return { ok: false, reason: 'needs-target' };
-  const pay = playPayCost(G, who, playCommanderCost(G, who));
+  /* v72: cost reducers apply to a commander cast too (the
+     reduction comes off the total, tax included, as printed). */
+  const cmdCost = playReducedCost(G, who, card, playCommanderCost(G, who));
+  const pay = playPayCost(G, who, cmdCost);
+  if (pay && cmdCost.reducedBy) playLog(G, 'Its cost was reduced by {' + cmdCost.reducedBy + '} (' + cmdCost.reducedNames.join(', ') + ').');
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') + '.' };
   P.commandZone = null;
   P.commanderCasts++;
@@ -12957,6 +13872,10 @@ function playDeclareAttackers(G, who, permIds) {
   }
   /* v67: vigilance — attacking doesn't cause it to tap. */
   chosen.forEach(pm => { pm.attacking = true; if (!playHasKw(pm, 'vigilance')) pm.tapped = true; });
+  /* v72: "attacking creatures you control get…" statics and
+     "as long as this creature is attacking" buffs switch on
+     with the declaration — refresh before blockers are chosen. */
+  playRefreshStatics(G);
   G.pendingCombat = { attacker: who, defender: who === 'you' ? 'ai' : 'you', attackers: chosen.map(pm => pm.id) };
   playLog(G, P.name + ' ' + playVerb(who, 'attack', 'attacks') + ' with ' + (chosen.length ? chosen.map(pm => pm.card.name).join(', ') : 'nothing') + '.');
   /* v68: attack triggers fire as attackers are declared — each
@@ -13186,6 +14105,8 @@ function playCleanup(G) {
   ['you', 'ai'].forEach(who => {
     G.players[who].battlefield.forEach(pm => { pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; });
   });
+  /* v72: attacking-state statics switch back off with the flags */
+  playRefreshStatics(G);
 }
 
 function playDiscard(G, who, handIdx) {
@@ -13238,23 +14159,24 @@ function playAiMain(G, who) {
      staged turn flow resumes it when the stack settles — it never
      plays on through a pending human decision. */
   const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice ||
-    G.pendingSearch || G.pendingCounter || G.pendingModeChoice); /* v69 pauses join the list */
+    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick); /* v69 pauses join the list; v72 adds the grave pick */
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
     const cc = playCommanderCost(G, who);
-    if (cc && playTryPay(P, cc)) { playCastCommander(G, who, playAiEtbTarget(G, who, P.commandZone)); if (paused()) return; }
+    if (cc && playTryPayCard(G, who, P.commandZone, cc)) { playCastCommander(G, who, playAiEtbTarget(G, who, P.commandZone)); if (paused()) return; }
   }
   let guard = 0;
   while (guard++ < 24 && !G.winner && !paused()) {
     const creatures = P.hand.map((c, i) => ({ c: c, i: i }))
-      .filter(x => x.c.isCreature && playTryPay(P, x.c.cost))
+      .filter(x => x.c.isCreature && playTryPayCard(G, who, x.c, x.c.cost))
       .sort((a, b) => b.c.cmc - a.c.cmc);
     if (creatures.length) { playCast(G, who, creatures[0].i, playAiEtbTarget(G, who, creatures[0].c)); continue; }
     const perms = P.hand.map((c, i) => ({ c: c, i: i }))
       .filter(x => (x.c.isArtifact || x.c.isEnchantment || x.c.isPlaneswalker) &&
-        /* v70: a split permanent (a Room) is payable if either half is */
-        (x.c.isSplit ? x.c.faces.some(f => !!playTryPay(P, f.cost)) : !!playTryPay(P, x.c.cost)))
+        /* v70: a split permanent (a Room) is payable if either half is;
+           v72: affordability counts the AI's own cost reducers too */
+        (x.c.isSplit ? x.c.faces.some(f => !!playTryPayCard(G, who, f, f.cost)) : !!playTryPayCard(G, who, x.c, x.c.cost)))
       .sort((a, b) => b.c.cmc - a.c.cmc);
     if (perms.length) { playCast(G, who, perms[0].i, playAiEtbTarget(G, who, perms[0].c)); continue; }
     let acted = false;
@@ -13262,9 +14184,9 @@ function playAiMain(G, who) {
       /* v70: a split spell is planned by its first PAYABLE half —
          that half's effect is what the branches below judge, and
          playCast's own fallback casts that same half. */
-      let eff = playParseEffect(c), payable = !!playTryPay(P, c.cost);
+      let eff = playParseEffect(c), payable = !!playTryPayCard(G, who, c, c.cost);
       if (c.isSplit && c.faces) {
-        const fi = c.faces.findIndex(f => !!playTryPay(P, f.cost));
+        const fi = c.faces.findIndex(f => !!playTryPayCard(G, who, f, f.cost));
         payable = fi >= 0;
         eff = payable ? playParseEffect(c.faces[fi]) : { kind: 'none' };
       }
@@ -13978,6 +14900,7 @@ function renderPlayLook() {
   const box = $('#play-look');
   if (!box) return;
   if (G && G.pendingSearch) { renderPlaySearch(box); return; }
+  if (G && G.pendingGravePick) { renderPlayGravePick(box); return; }
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
   const cards = playPeekTop(G, 'you', G.pendingLook.n);
   box.innerHTML = '<p><strong>' + esc(G.pendingLook.cardName) + '</strong> — the top ' + cards.length + ' cards of your library. ' +
@@ -14014,6 +14937,27 @@ function renderPlaySearch(box) {
         '<span class="play-tile-label">' + esc(c.name) + (pickIx >= 0 ? ' · pick #' + (pickIx + 1) : '') + '</span></button>';
     }).join('') + '</div>' +
     '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="search-done">Done — shuffle</button></div>';
+  box.hidden = false;
+}
+
+/* v72: the graveyard picker for an ETB reanimation trigger, in
+   the look panel's place (same panel discipline as the library
+   search). Every legal card is a tile — your graveyard first,
+   the Practice AI's too when the text says "a graveyard".
+   Tapping one IS the pick: the card leaves the graveyard and
+   goes where the effect says. There is no Done button — the
+   trigger must choose a legal target while one exists. */
+function renderPlayGravePick(box) {
+  const G = playUI.game;
+  const pend = G.pendingGravePick;
+  box.innerHTML = '<p><strong>' + esc(pend.sourceName) + '</strong> — return one card from ' +
+    (pend.graveScope === 'any' ? 'a graveyard' : 'your graveyard') + ' to ' +
+    (pend.dest === 'battlefield' ? 'the battlefield' : 'your hand') + '. Tap the card to pick it:</p>' +
+    '<div class="play-row">' + pend.candidates.map((cand, i) =>
+      '<button type="button" class="play-tile play-hand-tile" data-pact="grave" data-idx="' + i + '">' +
+      playTileArt(cand.card) +
+      '<span class="play-tile-label">' + esc(cand.card.name) + (cand.player === 'ai' ? ' · Practice AI’s graveyard' : '') + '</span></button>'
+    ).join('') + '</div>';
   box.hidden = false;
 }
 
@@ -14136,6 +15080,10 @@ function renderPlayActions() {
       '</div>';
   } else if (G.pendingSearch) {
     html = '<p><strong>' + esc(G.pendingSearch.sourceName) + '</strong> — finish picking from your library in the panel above your hand first.</p>';
+  } else if (G.pendingGravePick) {
+    /* v72: an ETB reanimation trigger is waiting on your
+       graveyard pick (the panel above your hand). */
+    html = '<p><strong>' + esc(G.pendingGravePick.label) + '</strong> — pick the card from the graveyard in the panel above your hand.</p>';
   } else if (G.pendingStackTarget) {
     /* v66: a trigger of YOURS is on the stack waiting for its
        target — this outranks every other action panel. */
@@ -14211,7 +15159,7 @@ function renderPlayActions() {
       html = '<p><strong>' + esc(sc.card.name) + '</strong> is a split card — cast ONE half at its own cost:</p><div class="row wrap gap">' +
         sc.card.faces.map((f, fi) => {
           const fEff = playParseEffect(f);
-          const fAfford = !!playTryPay(you, f.cost);
+          const fAfford = !!playTryPayCard(G, 'you', f, f.cost); /* v72: reducers count */
           const firstLine = String(f.oracleText || '').split('\n')[0];
           return '<button type="button" class="btn ' + (fAfford ? 'btn-accent' : 'btn-ghost') + '" data-pact="btn" data-act="cast-face" data-midx="' + fi + '"' + (fAfford ? '' : ' disabled') + '>' +
             esc(f.name) + (f.manaCost ? ' (' + esc(f.manaCost) + ')' : '') +
@@ -14250,7 +15198,7 @@ function renderPlayActions() {
         const etbT = playEtbTargetEffect(sel);
         /* v70: a split card is affordable if ANY half is — the
            Cast button opens the half-chooser. */
-        const afford = sel.isSplit ? sel.faces.some(f => !!playTryPay(you, f.cost)) : !!playTryPay(you, sel.cost);
+        const afford = sel.isSplit ? sel.faces.some(f => !!playTryPayCard(G, 'you', f, f.cost)) : !!playTryPayCard(G, 'you', sel, sel.cost); /* v72: reducers count */
         html = '<p><strong>' + esc(sel.name) + '</strong> — ' + esc(sel.typeLine) + (sel.manaCost ? ' · ' + esc(sel.manaCost) : '') + '</p><div class="row wrap gap">';
         if (sel.isLand) {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="play-land"' + (you.landsPlayed >= 1 ? ' disabled' : '') + '>Play land</button>';
@@ -14293,7 +15241,7 @@ function renderPlayActions() {
       }
       if (G.mode === 'commander' && you.commandZone) {
         const cc = playCommanderCost(G, 'you');
-        const affordC = cc ? !!playTryPay(you, cc) : false;
+        const affordC = cc ? !!playTryPayCard(G, 'you', you.commandZone, cc) : false; /* v72: reducers count */
         html += '<div class="row wrap gap" style="margin-top:8px;">' +
           '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-commander"' + (affordC ? '' : ' disabled') + '>' +
           '★ Cast commander — ' + esc(you.commandZone.name) + ' (' + esc(you.commandZone.manaCost || 'no cost') + (you.commanderCasts ? ' + tax {' + (2 * you.commanderCasts) + '}' : '') + ')</button>' +
@@ -14374,10 +15322,10 @@ function playProceedEndTurn() {
 function playAfterStack() {
   const G = playUI.game;
   if (!G) return;
-  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || (G.stack && G.stack.length)) { renderPlay(); return; }
+  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
@@ -14408,17 +15356,32 @@ function playAfterStack() {
   renderPlay();
 }
 
-function playZoom(card) {
+function playZoom(card, pm) {
   if (!card) return;
   $('#play-zoom-img').src = card.imageLarge || card.image || '';
   $('#play-zoom-img').hidden = !(card.imageLarge || card.image);
   $('#play-zoom-name').textContent = card.name;
   $('#play-zoom-type').textContent = card.typeLine + (card.manaCost ? ' · ' + card.manaCost : '');
   $('#play-zoom-oracle').textContent = card.oracleText || '';
-  /* v67: the zoom view lists the card's keywords in words. */
-  let ptLine = card.isCreature ? 'Power ' + card.power + ' · Toughness ' + card.toughness : '';
-  const kwWords = playKwWords(card.keywords, card.protection);
-  if (kwWords) ptLine += (ptLine ? ' · ' : '') + 'Keywords: ' + kwWords;
+  /* v67: the zoom view lists the card's keywords in words.
+     v72: opened from a battlefield tile (pm given), the zoom
+     shows the creature's EFFECTIVE power/toughness and its
+     effective keywords — anthems, static grants and equipment
+     grants included — with the printed values noted when they
+     differ. From hand / the command zone it shows the printed
+     card, as before. */
+  let ptLine = '';
+  if (card.isCreature && pm) {
+    const ep = playEffPower(pm), et = playEffToughness(pm);
+    ptLine = 'Power ' + ep + ' · Toughness ' + et;
+    if (ep !== card.power || et !== card.toughness) ptLine += ' (printed ' + card.power + '/' + card.toughness + ')';
+    const kwWords = playKwWords(playKwOf(pm), playProtList(pm));
+    if (kwWords) ptLine += ' · Keywords: ' + kwWords;
+  } else if (card.isCreature) {
+    ptLine = 'Power ' + card.power + ' · Toughness ' + card.toughness;
+    const kwWords = playKwWords(card.keywords, card.protection);
+    if (kwWords) ptLine += ' · Keywords: ' + kwWords;
+  }
   $('#play-zoom-pt').textContent = ptLine;
   $('#play-zoom').hidden = false;
 }
@@ -14581,7 +15544,7 @@ function playHandlePermTap(side, pid) {
     renderPlay();
     return;
   }
-  if (pm) playZoom(pm.card);
+  if (pm) playZoom(pm.card, pm);
 }
 
 function playHandlePlayerTap(side) {
@@ -14871,7 +15834,7 @@ function playHandleButton(act, midx, pid, aidx) {
   if (act === 'deselect-perm') { playUI.selPerm = null; renderPlay(); return; }
   if (act === 'view-perm') {
     const pm = you.battlefield.find(x => x.id === playUI.selPerm);
-    if (pm) playZoom(pm.card);
+    if (pm) playZoom(pm.card, pm);
     return;
   }
   if (act === 'look-done') {
@@ -14896,7 +15859,7 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
     playFinishYourCombat();
     return;
   }
@@ -14918,7 +15881,7 @@ function playHandleButton(act, midx, pid, aidx) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
@@ -14952,6 +15915,16 @@ function initPlay() {
     else if (kind === 'search') {
       /* v69: a library-search pick tile */
       if (playUI.game) playSearchToggle(playUI.game, Number(el.getAttribute('data-idx')));
+      renderPlay();
+    }
+    else if (kind === 'grave') {
+      /* v72: a graveyard-pick tile — the pick itself resolves
+         the paused reanimation trigger (and says why if the
+         card is somehow no longer a legal pick). */
+      if (playUI.game) {
+        const r = playApplyGravePick(playUI.game, Number(el.getAttribute('data-idx')));
+        if (!r.ok) showNotice(r.reason, 4000);
+      }
       renderPlay();
     }
     else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'), el.getAttribute('data-midx'), el.getAttribute('data-pid'), el.getAttribute('data-aidx'));
