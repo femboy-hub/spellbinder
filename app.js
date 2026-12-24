@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v66'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v67'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9625,6 +9625,277 @@ function playParseManaAbility(card) {
   return options.length ? options : null;
 }
 
+/* ---- v67 (Play abilities batch 3): the combat keyword bundle ----
+   Keywords are read from the card's OWN oracle text, in the two
+   places a card states its own keywords:
+   - a keyword LINE: a paragraph made only of keyword terms,
+     comma-separated, each a bare keyword name possibly carrying a
+     parameter ("Flying", "First strike", "Protection from black",
+     "Ward {2}", "Enchant creature"…);
+   - a plain self sentence: "<Name> has flying." / "This creature
+     has vigilance and trample." — claimed only when the sentence
+     carries NO condition ("as long as", "if", "while"…), so a
+     conditional ability never reads as an always-on keyword.
+   Keywords a card grants to OTHER creatures ("Other creatures you
+   control have flying") are never claimed here — static grants are
+   a later batch. "Equipped creature has …" is read separately
+   (playParseEquipGrants) and applies only while attached.
+   Reminder text (parentheses) is stripped before any of this: a
+   keyword named only inside a reminder is never claimed. */
+
+/* canonical key -> display name, for the keywords this batch
+   implements. 'protection' and 'unblockable' are handled beside
+   this map (protection carries its qualities; "can't be blocked"
+   is a sentence, not a keyword-list word). */
+const PLAY_KEYWORD_INFO = {
+  'flying': 'Flying', 'reach': 'Reach', 'haste': 'Haste', 'vigilance': 'Vigilance',
+  'trample': 'Trample', 'lifelink': 'Lifelink', 'deathtouch': 'Deathtouch',
+  'menace': 'Menace', 'defender': 'Defender', 'indestructible': 'Indestructible',
+  'first strike': 'First strike', 'double strike': 'Double strike',
+  'fear': 'Fear', 'intimidate': 'Intimidate', 'skulk': 'Skulk', 'shadow': 'Shadow',
+  'horsemanship': 'Horsemanship', 'hexproof': 'Hexproof', 'shroud': 'Shroud'
+};
+
+/* Keyword names recognised when deciding whether a line is a
+   keyword line at all: the implemented ones plus the rest of the
+   common keyword vocabulary, so a line mixing a claimed keyword
+   with an unclaimed one ("Flying, ward {2}") still parses and the
+   claimed half is kept. Unimplemented names are recognised for
+   line detection only — they are never claimed. Sorted longest
+   first so multi-word names win their prefix. */
+const PLAY_KEYWORD_LINE_NAMES = Object.keys(PLAY_KEYWORD_INFO).concat([
+  'protection', 'flash', 'prowess', 'ward', 'cycling', 'equip', 'enchant', 'kicker', 'multikicker',
+  'landwalk', 'legendary landwalk', 'plainswalk', 'islandwalk', 'swampwalk', 'mountainwalk', 'forestwalk',
+  'plainscycling', 'islandcycling', 'swampcycling', 'mountaincycling', 'forestcycling',
+  'basic landcycling', 'landcycling', 'wizardcycling', 'slivercycling',
+  'flanking', 'banding', 'bushido', 'rampage', 'phasing', 'fading', 'vanishing', 'suspend',
+  'morph', 'megamorph', 'manifest', 'cloak', 'disguise', 'ninjutsu', 'soulshift', 'epic',
+  'dredge', 'transmute', 'bloodthirst', 'devour', 'unearth', 'graft', 'modular', 'sunburst',
+  'entwine', 'overload', 'replicate', 'scavenge', 'undying', 'persist', 'evolve', 'unleash',
+  'tribute', 'bestow', 'convoke', 'cascade', 'storm', 'affinity', 'madness', 'flashback',
+  'buyback', 'echo', 'cumulative upkeep', 'champion', 'changeling', 'hideaway', 'wither',
+  'infect', 'toxic', 'annihilator', 'exalted', 'extort', 'offering', 'partner', 'friends forever',
+  'battle cry', 'melee', 'mentor', 'training', 'enlist', 'fabricate', 'improvise', 'afterlife',
+  'riot', 'spectacle', 'escape', 'mutate', 'companion', 'boast', 'foretell', 'disturb', 'cleave',
+  'daybound', 'nightbound', 'decayed', 'reconfigure', 'blitz', 'casualty', 'prototype',
+  'living weapon', 'for mirrodin!', 'job select'
+]).sort((a, b) => b.length - a.length);
+
+/* Parse ONE keyword term (already one comma-part of a keyword
+   line, or one "and"-part of a self "has …" sentence). Returns
+   { name } for a plain keyword, { name, param } for a keyword
+   carrying a cost/number parameter, { protection: [qualities] }
+   for "protection from …", or null when the text is not a bare
+   keyword term at all. */
+function playKeywordTerm(rawTerm) {
+  const t = String(rawTerm || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '').toLowerCase();
+  if (!t) return null;
+  if (t.indexOf('protection from ') === 0) {
+    const rest = t.slice('protection from '.length).trim();
+    if (!rest) return null;
+    return { protection: rest.split(/\s+and from\s+/).map(s => s.trim()).filter(Boolean) };
+  }
+  /* "Hexproof from blue" is a narrower variant — recognised so its
+     line still parses, but never claimed as full hexproof. */
+  if (t.indexOf('hexproof from ') === 0) return { name: 'hexproof (from)' };
+  for (let i = 0; i < PLAY_KEYWORD_LINE_NAMES.length; i++) {
+    const n = PLAY_KEYWORD_LINE_NAMES[i];
+    if (t === n) return { name: n };
+    if (t.indexOf(n + ' ') === 0) {
+      const rest = t.slice(n.length + 1).trim();
+      if (/^(\{[^}]*\}\s*)+$/.test(rest) || /^\d+$/.test(rest)) return { name: n, param: rest };
+      if ((n === 'enchant' || n === 'equip') && /^[a-z]+( [a-z]+){0,2}$/.test(rest) &&
+        !/\b(you|control|have|has|gets?|when|whenever|if|as|that)\b/.test(rest)) return { name: n, param: rest };
+      return null;
+    }
+  }
+  return null;
+}
+
+/* Read a card's own keywords. Returns { keywords: [canonical keys,
+   may include 'protection' and 'unblockable'], protection:
+   [quality strings, lowercased] }. */
+function playParseKeywordInfo(card) {
+  const out = { keywords: [], protection: [] };
+  if (!card) return out;
+  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
+  const push = k => { if (out.keywords.indexOf(k) < 0) out.keywords.push(k); };
+  const pushProt = q => { q = String(q || '').trim().toLowerCase(); if (q && out.protection.indexOf(q) < 0) out.protection.push(q); };
+  const claim = t => {
+    if (!t) return;
+    if (t.protection) { push('protection'); t.protection.forEach(pushProt); }
+    else if (PLAY_KEYWORD_INFO[t.name]) push(t.name);
+  };
+  /* keyword lines */
+  text.split('\n').forEach(line => {
+    const clean = line.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+    if (!clean || clean.indexOf(':') >= 0) return; // a cost colon means an ability line, not a keyword line
+    /* old cards separate the list with semicolons instead
+       ("First strike; banding") — split on both */
+    const parts = clean.split(/[,;]/).map(s => s.trim()).filter(Boolean);
+    if (!parts.length) return;
+    const terms = parts.map(playKeywordTerm);
+    if (terms.some(t => !t)) return;
+    terms.forEach(claim);
+  });
+  /* plain self sentences */
+  const fullName = String(card.name || '').split(' // ')[0];
+  const nameEsc = fullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const shortEsc = fullName.split(',')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const selfRe = new RegExp('^(?:this [a-z]+|' + nameEsc + '|' + shortEsc + ') ', 'i');
+  /* per-line sentences, so a keyword line above a self sentence
+     ("Flying" / "This creature has vigilance.") cannot merge
+     into it and hide the claim */
+  const sentences = [];
+  text.split('\n').forEach(line => {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (clean) (clean.match(/[^.]+\./g) || [clean]).forEach(s2 => sentences.push(s2.trim()));
+  });
+  sentences.forEach(rawS => {
+    const s = rawS.trim().replace(/\.$/, '');
+    if (!selfRe.test(s)) return;
+    if (/\bcan'?t be blocked$/i.test(s) && !/\b(by|except)\b/i.test(s)) { push('unblockable'); return; }
+    if (/\b(as long as|if|while|when|whenever|until|during|unless)\b/i.test(s)) return; // conditional — not an always-on keyword
+    const m = s.match(/ has (.+)$/i);
+    if (!m) return;
+    const parts = m[1].replace(/\s+and\s+/gi, ',').split(',').map(x => x.trim()).filter(Boolean);
+    if (!parts.length) return;
+    const terms = parts.map(p => playKeywordTerm(p.replace(/^from\s+/i, 'protection from ')));
+    if (terms.some(t => !t) || terms.some(t => t.param)) return; // bare keywords only
+    terms.forEach(claim);
+  });
+  return out;
+}
+
+/* "Equipped creature has …" grants on an Equipment card, in the
+   two clean shapes: the standalone sentence, and the rider on the
+   P/T bonus ("Equipped creature gets +2/+2 and has trample and
+   lifelink."). Returns { keywords, protection } in the same shape
+   as playParseKeywordInfo. Applied by playRefreshEquip only while
+   the Equipment is attached; conditional grants are not claimed. */
+function playParseEquipGrants(card) {
+  const out = { keywords: [], protection: [] };
+  if (!card || !card.isEquipment) return out;
+  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ');
+  const push = k => { if (out.keywords.indexOf(k) < 0) out.keywords.push(k); };
+  const pushProt = q => { q = String(q || '').trim().toLowerCase(); if (q && out.protection.indexOf(q) < 0) out.protection.push(q); };
+  const sentences = text.replace(/\s+/g, ' ').match(/[^.]+\./g) || [];
+  sentences.forEach(rawS => {
+    const s = rawS.trim().replace(/\.$/, '');
+    let obj = null;
+    let m = s.match(/^equipped creature has (.+)$/i);
+    if (m) obj = m[1];
+    else { m = s.match(/equipped creature gets \+\d+\/[+-]?\d+ and has (.+)$/i); if (m) obj = m[1]; }
+    if (obj == null) return;
+    if (/\b(as long as|if|while|when|unless)\b/i.test(obj)) return;
+    if (/\bcan'?t be blocked\b/i.test(obj)) {
+      push('unblockable');
+      obj = obj.replace(/\s*,?\s*and\s+can'?t be blocked/i, '').replace(/can'?t be blocked/i, '').trim();
+    }
+    if (!obj) return;
+    const parts = obj.replace(/\s+and\s+/gi, ',').split(',').map(x => x.trim()).filter(Boolean);
+    if (!parts.length) return;
+    const terms = parts.map(p => playKeywordTerm(p.replace(/^from\s+/i, 'protection from ')));
+    if (terms.some(t => !t) || terms.some(t => t.param)) return;
+    terms.forEach(t => {
+      if (t.protection) { push('protection'); t.protection.forEach(pushProt); }
+      else if (PLAY_KEYWORD_INFO[t.name]) push(t.name);
+    });
+  });
+  return out;
+}
+
+/* Does a source card match a protection quality? Colours by the
+   card's colour list, card kinds by its type flags, creature
+   types by the type line. Qualities in shapes this cannot check
+   exactly ("the chosen color", "your opponents' commanders"…)
+   simply never match — the protection then does nothing, rather
+   than something wrong. */
+function playProtMatches(src, q) {
+  if (!src || !q) return false;
+  q = String(q).toLowerCase().trim();
+  if (q === 'everything') return true;
+  const COLORQ = { white: 'W', blue: 'U', black: 'B', red: 'R', green: 'G' };
+  if (COLORQ[q]) return (src.colors || []).indexOf(COLORQ[q]) >= 0;
+  if (q === 'all colors' || q === 'each color') return (src.colors || []).length > 0;
+  if (q.indexOf('spell') >= 0) return (src.isInstant || src.isSorcery) && (src.colors || []).length > 0;
+  if (q === 'artifacts') return !!src.isArtifact;
+  if (q === 'creatures') return !!src.isCreature;
+  if (q === 'enchantments') return !!src.isEnchantment;
+  if (q === 'instants') return !!src.isInstant;
+  if (q === 'sorceries') return !!src.isSorcery;
+  if (q === 'planeswalkers') return !!src.isPlaneswalker;
+  if (q === 'lands') return !!src.isLand;
+  const sub = q.replace(/s$/, '');
+  const cap = sub.charAt(0).toUpperCase() + sub.slice(1);
+  return new RegExp('\\b' + cap.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b').test(src.typeLine || '');
+}
+
+/* A permanent's EFFECTIVE keywords: its own, plus any an attached
+   Equipment grants (playRefreshEquip keeps pm.grantedKw current).
+   Falls back to the v66 first/double strike flags for a card that
+   never went through the v67 normalise. */
+function playKwOf(pm) {
+  let base = pm.card.keywords;
+  if (!base) {
+    base = [];
+    if (pm.card.firstStrike) base.push('first strike');
+    if (pm.card.doubleStrike) base.push('double strike');
+  }
+  const out = base.slice();
+  (pm.grantedKw || []).forEach(k => { if (out.indexOf(k) < 0) out.push(k); });
+  return out;
+}
+function playHasKw(pm, kw) { return !!pm && playKwOf(pm).indexOf(kw) >= 0; }
+function playCardHasKw(card, kw) { return !!card && (card.keywords || []).indexOf(kw) >= 0; }
+function playProtList(pm) { return (pm.card.protection || []).concat(pm.grantedProt || []); }
+function playHasProtFrom(pm, srcCard) { return playProtList(pm).some(q => playProtMatches(srcCard, q)); }
+
+/* Can a spell or ability controlled by srcWho, from source card
+   srcCard, legally target this permanent right now? The targeting
+   slice of protection (can't be targeted by matching sources),
+   hexproof (opponents' spells/abilities only) and shroud (no
+   one's). Used by the UI's target taps, the AI's target picks,
+   and as a backstop when an effect resolves. */
+function playTargetLegal(G, srcWho, srcCard, tgtWho, tgtPm) {
+  if (!tgtPm) return { ok: false, reason: 'That target is already gone.' };
+  if (playHasProtFrom(tgtPm, srcCard)) return { ok: false, reason: tgtPm.card.name + ' has protection from that — it can’t be targeted by it.' };
+  if (srcWho !== tgtWho && playHasKw(tgtPm, 'hexproof')) return { ok: false, reason: tgtPm.card.name + ' has hexproof — an opponent’s spells and abilities can’t target it.' };
+  if (playHasKw(tgtPm, 'shroud')) return { ok: false, reason: tgtPm.card.name + ' has shroud — no spell or ability can target it.' };
+  return { ok: true };
+}
+
+/* Can blockerPm legally block attackerPm? The evasion table:
+   flying (flying/reach only), reach answers flying, shadow (both
+   directions), horsemanship, fear (artifact or black), intimidate
+   (artifact or shared colour), skulk (no greater power), plain
+   "can't be blocked", and protection (a creature can't be blocked
+   by a source it has protection from). Menace is NOT here — it is
+   a count rule, checked where blocks are totalled. Reasons are
+   plain sentences for the UI's notice line. */
+function playCanBlock(G, dWho, bPm, aWho, aPm) {
+  const no = reason => ({ ok: false, reason: reason });
+  if (!bPm || !bPm.card.isCreature) return no('Only a creature can block.');
+  if (bPm.tapped) return no(bPm.card.name + ' is tapped — a tapped creature can’t block.');
+  if (playHasKw(aPm, 'unblockable')) return no(aPm.card.name + ' can’t be blocked.');
+  const aShadow = playHasKw(aPm, 'shadow'), bShadow = playHasKw(bPm, 'shadow');
+  if (aShadow && !bShadow) return no(aPm.card.name + ' has shadow — only a creature with shadow can block it.');
+  if (bShadow && !aShadow) return no(bPm.card.name + ' has shadow — it can only block creatures with shadow.');
+  if (playHasKw(aPm, 'horsemanship') && !playHasKw(bPm, 'horsemanship')) return no(aPm.card.name + ' has horsemanship — only a creature with horsemanship can block it.');
+  if (playHasKw(aPm, 'flying') && !playHasKw(bPm, 'flying') && !playHasKw(bPm, 'reach')) return no(aPm.card.name + ' has flying — only a creature with flying or reach can block it.');
+  if (playHasKw(aPm, 'fear') && !bPm.card.isArtifact && (bPm.card.colors || []).indexOf('B') < 0) return no(aPm.card.name + ' has fear — only an artifact creature or a black creature can block it.');
+  if (playHasKw(aPm, 'intimidate') && !bPm.card.isArtifact && !(bPm.card.colors || []).some(c => (aPm.card.colors || []).indexOf(c) >= 0)) return no(aPm.card.name + ' has intimidate — only an artifact creature or one that shares a colour with it can block it.');
+  if (playHasKw(aPm, 'skulk') && playEffPower(bPm) > playEffPower(aPm)) return no(aPm.card.name + ' has skulk — a creature with greater power can’t block it.');
+  if (playHasProtFrom(aPm, bPm.card)) return no(aPm.card.name + ' has protection from that — a creature like ' + bPm.card.name + ' can’t block it.');
+  return { ok: true };
+}
+
+/* Log grammar: the human's name is "You", so name-led lines pick
+   the verb form by player — second person for Jakson ("You untap
+   everything"), third person for the AI ("Practice AI untaps
+   everything"). */
+function playVerb(who, second, third) { return who === 'you' ? second : third; }
+
 function playNormalizeCard(raw) {
   let face = raw || {};
   if (!face.image_uris && Array.isArray(raw.card_faces) && raw.card_faces.length) {
@@ -9682,14 +9953,18 @@ function playNormalizeCard(raw) {
   norm.entersTapped = playParseEntersTapped(norm);
   norm.manaAbility = playParseManaAbility(norm);
   /* v66: the combat damage steps consult first strike / double
-     strike. Read from the oracle text (the rest of the keyword
-     bundle — evasion, trample, lifelink… — is batch 3). A card
-     whose text merely GRANTS one of these reads as having it
-     itself until batch 3 models grants; the hyphenated reminder
-     wording ("first-strike") does not match, so a double strike
-     card is not misread as plain first strike. */
-  norm.doubleStrike = /\bdouble strike\b/i.test(oracle);
-  norm.firstStrike = /\bfirst strike\b/i.test(oracle);
+     strike. v67: those two booleans are now sourced from the full
+     keyword parse (playParseKeywordInfo), so a card whose text
+     merely GRANTS a keyword no longer reads as having it itself,
+     and the rest of the bundle (evasion, trample, lifelink,
+     deathtouch, menace, defender, indestructible, hexproof,
+     shroud, protection…) rides along on the same parse. */
+  const kwInfo = playParseKeywordInfo(norm);
+  norm.keywords = kwInfo.keywords;
+  norm.protection = kwInfo.protection;
+  norm.equipGrants = playParseEquipGrants(norm);
+  norm.doubleStrike = kwInfo.keywords.indexOf('double strike') >= 0;
+  norm.firstStrike = kwInfo.keywords.indexOf('first strike') >= 0;
   return norm;
 }
 
@@ -9744,7 +10019,16 @@ function playParseEtb(card) {
   const effects = [];
   let m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'counters-self', n: n }); }
-  const sentences = text.match(/[^.]+\./g) || [text];
+  /* v67: sentence-split PER LINE of the raw text. A keyword line
+     ("Deathtouch") carries no period, so splitting the collapsed
+     text merged it into the trigger sentence and the "When …"
+     reader never matched — any keyworded creature's ETB was
+     silently unparsed. */
+  const sentences = [];
+  String(card.oracleText || '').split('\n').forEach(line => {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (clean) (clean.match(/[^.]+\./g) || [clean]).forEach(s2 => sentences.push(s2));
+  });
   const nameEsc = String(card.name || '').split(' // ')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + ') enters', 'i');
   let s = null;
@@ -9868,7 +10152,14 @@ function playParseStepTrigger(card) {
   if (!card) return [];
   const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
   if (!text) return [];
-  const sentences = text.match(/[^.]+\./g) || [text];
+  /* v67: per-line sentence split, same repair as playParseEtb —
+     a keyword line before the trigger sentence must not swallow
+     it. */
+  const sentences = [];
+  String(card.oracleText || '').split('\n').forEach(line => {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (clean) (clean.match(/[^.]+\./g) || [clean]).forEach(s2 => sentences.push(s2));
+  });
   const out = [];
   sentences.forEach(rawS => {
     const s = rawS.trim();
@@ -9911,24 +10202,31 @@ function playTriggerHasLegalTarget(G, item) {
   const eff = (item.effects || []).find(playEffectNeedsTarget);
   if (!eff) return true;
   if (eff.kind === 'damage' && eff.target !== 'creature') return true; // a player is always there
-  return ['you', 'ai'].some(w => G.players[w].battlefield.some(pm => pm.card.isCreature));
+  /* v67: "a creature exists" is not enough — it must be a LEGAL
+     target for this source (protection / hexproof / shroud). */
+  return ['you', 'ai'].some(w => G.players[w].battlefield.some(pm =>
+    pm.card.isCreature && playTargetLegal(G, item.who, item.sourceCard, w, pm).ok));
 }
 
 /* The AI's target for one of its own stack triggers: damage at
    the biggest enemy creature it can kill, else at the enemy
    player; counters on its own biggest creature. Mirrors
    playAiEtbTarget. Returns null when there is no legal target. */
-function playAiTriggerTarget(G, who, effects) {
+function playAiTriggerTarget(G, who, effects, sourceCard) {
   const eff = (effects || []).find(playEffectNeedsTarget);
   if (!eff) return null;
   const foeKey = who === 'you' ? 'ai' : 'you';
   if (eff.kind === 'counters') {
-    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature)
+    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
+      playTargetLegal(G, who, sourceCard, who, pm).ok)
       .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
     return own ? { kind: 'perm', player: who, permId: own.id } : null;
   }
   if (eff.target === 'player') return { kind: 'player', player: foeKey };
-  const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature && playEffToughness(pm) <= eff.amount)
+  /* v67: only legal targets (protection / hexproof / shroud), and
+     damage is never wasted on an indestructible creature. */
+  const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature && playEffToughness(pm) <= eff.amount &&
+    !playHasKw(pm, 'indestructible') && playTargetLegal(G, who, sourceCard, foeKey, pm).ok)
     .sort((a, b) => playEffPower(b) - playEffPower(a));
   if (victims.length) return { kind: 'perm', player: foeKey, permId: victims[0].id };
   if (eff.target === 'any') return { kind: 'player', player: foeKey };
@@ -9955,6 +10253,12 @@ function playResolveTriggerEffects(G, item) {
       const tgt = e.target === 'self'
         ? P.battlefield.find(x => x.id === item.sourcePermId)
         : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+      /* v67: a targeted counter placement obeys the same targeting
+         legality as a spell (protection / hexproof / shroud). */
+      if (tgt && e.target !== 'self' && item.target) {
+        const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tgt);
+        if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+      }
       if (tgt) {
         tgt.counters += e.n;
         playLog(G, item.label + ' put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on ' + tgt.card.name + '.');
@@ -10019,7 +10323,7 @@ function playResolveStack(G) {
         continue;
       }
       if (item.who === 'you') { G.pendingStackTarget = item; return 'target'; }
-      item.target = playAiTriggerTarget(G, item.who, item.effects);
+      item.target = playAiTriggerTarget(G, item.who, item.effects, item.sourceCard);
       if (!item.target) {
         G.stack.pop();
         playLog(G, item.label + ' was removed from the stack — it has no legal target.');
@@ -10160,7 +10464,7 @@ function playMakeTokenCard(p, t, typeName) {
     isLand: false, isCreature: true, isLegendary: false, isEquipment: false,
     isArtifact: false, isEnchantment: false, isInstant: false, isSorcery: false,
     isPlaneswalker: false, producedMana: null, isToken: true, entersTapped: null, manaAbility: null,
-    firstStrike: false, doubleStrike: false
+    firstStrike: false, doubleStrike: false, keywords: [], protection: [], equipGrants: { keywords: [], protection: [] }
   };
 }
 
@@ -10222,7 +10526,7 @@ function playDraw(G, who, n) {
   for (let i = 0; i < n; i++) {
     if (!P.library.length) {
       P.lost = true;
-      playLog(G, P.name + ' had to draw from an empty library and lose the game.');
+      playLog(G, P.name + ' had to draw from an empty library and ' + playVerb(who, 'lose', 'loses') + ' the game.');
       playCheckEnd(G);
       return;
     }
@@ -10291,7 +10595,7 @@ function playStartTurn(G, who) {
   G.step = 'untap';
   P.battlefield.forEach(pm => { pm.tapped = false; pm.sick = false; });
   P.landsPlayed = 0;
-  playLog(G, 'Beginning phase · untap step — ' + P.name + ' untaps everything.');
+  playLog(G, 'Beginning phase · untap step — ' + P.name + ' ' + playVerb(who, 'untap', 'untaps') + ' everything.');
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
@@ -10302,7 +10606,13 @@ function playStartTurn(G, who) {
 function playNewPerm(G, card) {
   return {
     id: G.seq++, card: card, tapped: false, sick: true, damage: 0, pumpP: 0, pumpT: 0, attacking: false,
-    counters: 0, equipP: 0, equipT: 0, attachedTo: null, isCommander: false
+    counters: 0, equipP: 0, equipT: 0, attachedTo: null, isCommander: false,
+    /* v67: damage marked from deathtouch sources (any amount of it
+       is lethal), the keywords/protection an attached Equipment
+       currently grants (playRefreshEquip keeps these current), and
+       a once-per-damage-state flag so an indestructible creature's
+       survival is logged once, not on every state check. */
+    dtDamage: 0, grantedKw: [], grantedProt: [], indestructibleNoted: false
   };
 }
 
@@ -10318,13 +10628,23 @@ function playRefreshEquip(G) {
     P.battlefield.forEach(pm => {
       if (!pm.card.isCreature) return;
       let p = 0, t = 0;
+      const gk = [], gp = [];
       P.battlefield.forEach(eq => {
         if (eq.attachedTo === pm.id) {
           const b = playParseEquipBonus(eq.card);
           if (b) { p += b.p; t += b.t; }
+          /* v67: keyword grants from attached Equipment ride the
+             same recompute, so they appear and disappear with the
+             attachment itself. */
+          const gr = eq.card.equipGrants;
+          if (gr) {
+            (gr.keywords || []).forEach(k => { if (gk.indexOf(k) < 0) gk.push(k); });
+            (gr.protection || []).forEach(q => { if (gp.indexOf(q) < 0) gp.push(q); });
+          }
         }
       });
       pm.equipP = p; pm.equipT = t;
+      pm.grantedKw = gk; pm.grantedProt = gp;
     });
   });
 }
@@ -10373,7 +10693,7 @@ function playManaSources(P) {
       const cols = (pm.card.producedMana && pm.card.producedMana.length) ? pm.card.producedMana : ['C'];
       sources.push({ pm: pm, options: cols.map(c => ({ mana: [c], damage: 0 })) });
     } else if (pm.card.manaAbility && pm.card.manaAbility.length) {
-      if (pm.card.isCreature && pm.sick) return; // summoning-sick mana dork
+      if (pm.card.isCreature && pm.sick && !playHasKw(pm, 'haste')) return; // summoning-sick mana dork (haste taps through it, v67)
       sources.push({ pm: pm, options: pm.card.manaAbility });
     }
   });
@@ -10633,16 +10953,50 @@ function playApplyEffect(G, who, card, effect, target) {
     if (effect.kind === 'damage') {
       T.life -= effect.amount;
       playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + T.name + ' (' + T.life + ' life left).');
+      /* v67: lifelink on the source card — its controller gains
+         life equal to the damage dealt. */
+      if (playCardHasKw(card, 'lifelink')) {
+        P.life += effect.amount;
+        playLog(G, card.name + ' has lifelink — ' + P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
+      }
     }
     return;
   }
   const owner = G.players[target.player];
   const pm = owner.battlefield.find(x => x.id === target.permId);
   if (!pm) { playLog(G, card.name + ' fizzled — its target was already gone.'); return; }
+  /* v67: targeting legality backstop (protection / hexproof /
+     shroud). The UI and the AI already refuse illegal targets;
+     this is the guarantee at resolution time. Damage from a
+     source the target has protection from is PREVENTED, not
+     fizzled — the spell resolved, the damage just doesn't land. */
+  if (effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump') {
+    playRefreshEquip(G);
+    const legal = playTargetLegal(G, who, card, target.player, pm);
+    if (!legal.ok) {
+      if (effect.kind === 'damage' && playHasProtFrom(pm, card)) {
+        playLog(G, pm.card.name + ' has protection — the damage from ' + card.name + ' is prevented.');
+      } else {
+        playLog(G, card.name + ' fizzled — ' + legal.reason);
+      }
+      return;
+    }
+  }
   if (effect.kind === 'damage') {
-    pm.damage += effect.amount;
-    playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + '.');
+    pm.damage = (pm.damage || 0) + effect.amount;
+    const dt = playCardHasKw(card, 'deathtouch');
+    if (dt) pm.dtDamage = (pm.dtDamage || 0) + effect.amount;
+    playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + (dt ? ' (deathtouch — any amount is lethal)' : '') + '.');
+    if (playCardHasKw(card, 'lifelink')) {
+      P.life += effect.amount;
+      playLog(G, card.name + ' has lifelink — ' + P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
+    }
   } else if (effect.kind === 'destroy') {
+    /* v67: indestructible — destroy effects don't kill it. */
+    if (playHasKw(pm, 'indestructible')) {
+      playLog(G, pm.card.name + ' is indestructible — the destroy effect doesn’t kill it.');
+      return;
+    }
     playRemovePerm(G, target.player, pm, 'graveyard');
     playLog(G, pm.card.name + ' was destroyed.');
   } else if (effect.kind === 'pump') {
@@ -10654,9 +11008,24 @@ function playApplyEffect(G, who, card, effect, target) {
 function playSweepDeaths(G) {
   ['you', 'ai'].forEach(who => {
     const P = G.players[who];
-    P.battlefield.filter(pm => pm.card.isCreature && pm.damage >= playEffToughness(pm))
+    P.battlefield.filter(pm => pm.card.isCreature)
       .forEach(pm => {
-        playLog(G, pm.card.name + ' died (' + pm.damage + ' damage marked).');
+        const tough = playEffToughness(pm);
+        const dmg = pm.damage || 0, dt = pm.dtDamage || 0;
+        /* v67: lethal damage is damage >= toughness OR any damage
+           from a deathtouch source. A creature reduced to 0 or less
+           toughness dies regardless (that is neither damage nor a
+           destroy effect). Indestructible ignores damage-based
+           death entirely — logged once per damage state. */
+        if (tough > 0 && !(dmg >= tough || dt >= 1)) return;
+        if (tough > 0 && playHasKw(pm, 'indestructible')) {
+          if (!pm.indestructibleNoted) {
+            pm.indestructibleNoted = true;
+            playLog(G, pm.card.name + ' is indestructible — the damage doesn’t kill it.');
+          }
+          return;
+        }
+        playLog(G, pm.card.name + ' died (' + dmg + ' damage marked' + (dt >= 1 && dmg < tough ? ' — deathtouch makes any amount lethal' : '') + ').');
         playRemovePerm(G, who, pm, 'graveyard');
       });
   });
@@ -10679,7 +11048,7 @@ function playCastCommander(G, who, target) {
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') + '.' };
   P.commandZone = null;
   P.commanderCasts++;
-  playLog(G, P.name + ' cast their commander ' + card.name + ' from the command zone' + (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
+  playLog(G, P.name + ' cast ' + (who === 'you' ? 'your' : 'their') + ' commander ' + card.name + ' from the command zone' + (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
   /* v66: through the stack, like any other spell (the commander
      flag rides on the item; resolution marks the permanent). */
   if (!G.stack) G.stack = [];
@@ -10758,66 +11127,132 @@ function playApplyLook(G, bottomPositions) {
   return true;
 }
 
-function playCanAttack(pm) { return pm.card.isCreature && !pm.tapped && !pm.sick; }
+/* v67: haste attacks (and taps) through summoning sickness;
+   defender never attacks. */
+function playCanAttack(pm) {
+  if (!pm.card.isCreature || pm.tapped) return false;
+  if (playHasKw(pm, 'defender')) return false;
+  if (pm.sick && !playHasKw(pm, 'haste')) return false;
+  return true;
+}
 
 function playDeclareAttackers(G, who, permIds) {
   const P = G.players[who];
   const chosen = [];
   for (let i = 0; i < permIds.length; i++) {
     const pm = P.battlefield.find(x => x.id === permIds[i]);
-    if (!pm || !playCanAttack(pm)) return { ok: false, reason: 'A chosen attacker cannot attack (tapped or summoning sick).' };
+    if (!pm || !playCanAttack(pm)) return { ok: false, reason: 'A chosen attacker cannot attack (tapped, summoning sick, or it has defender).' };
     chosen.push(pm);
   }
-  chosen.forEach(pm => { pm.tapped = true; pm.attacking = true; });
+  /* v67: vigilance — attacking doesn't cause it to tap. */
+  chosen.forEach(pm => { pm.attacking = true; if (!playHasKw(pm, 'vigilance')) pm.tapped = true; });
   G.pendingCombat = { attacker: who, defender: who === 'you' ? 'ai' : 'you', attackers: chosen.map(pm => pm.id) };
-  playLog(G, P.name + ' attack with ' + (chosen.length ? chosen.map(pm => pm.card.name).join(', ') : 'nothing') + '.');
+  playLog(G, P.name + ' ' + playVerb(who, 'attack', 'attacks') + ' with ' + (chosen.length ? chosen.map(pm => pm.card.name).join(', ') : 'nothing') + '.');
   return { ok: true };
 }
 
-/* blocks: {blockerPermId: attackerPermId}. One blocker per attacker
-   is honoured; extra blockers on the same attacker watch (all
-   damage still goes to the first blocker).
+/* blocks: {blockerPermId: attackerPermId}. v67: ANY number of
+   blockers may block one attacker (real Magic, and menace needs
+   it). Blocks are validated against the evasion table
+   (playCanBlock) — an illegal block is dropped with a log note —
+   and a menace attacker left with exactly one blocker is not
+   blocked at all.
    v66: combat damage resolves in the real two steps. FIRST the
    first strike step — only creatures with first strike or double
    strike deal damage; anything that dies is removed before the
    regular step and deals no damage there. THEN the regular step —
    surviving creatures without first strike deal theirs, and
    double strikers deal again. A blocked attacker whose blocker
-   died in the first step deals nothing in the regular step (it is
-   still blocked; trample is batch 3). Creatures stay flagged
-   "attacking" until the cleanup step, as the rules have it. */
+   died in the first step deals nothing in the regular step unless
+   it has trample. Creatures stay flagged "attacking" until the
+   cleanup step, as the rules have it. */
 function playDealsStrike(card, firstStep) {
   const fs = !!(card && card.firstStrike), ds = !!(card && card.doubleStrike);
   return firstStep ? (fs || ds) : (!fs || ds);
 }
 
+/* The same question for a permanent on the battlefield, using its
+   EFFECTIVE keywords (its own plus attached Equipment's grants). */
+function playDealsStrikePm(pm, firstStep) {
+  const fs = playHasKw(pm, 'first strike'), ds = playHasKw(pm, 'double strike');
+  return firstStep ? (fs || ds) : (!fs || ds);
+}
+
+/* One combat damage step. A blocked attacker assigns its damage
+   among its blockers in the order they were declared: lethal to
+   each in turn (with deathtouch, 1 damage is lethal), any
+   remainder to the last blocker — or, with trample, over the top
+   to the defending player. Damage from a source a creature has
+   protection from is prevented. Lifelink turns any damage a
+   creature actually deals into life for its controller, in both
+   steps; commander damage (including trample excess) still counts
+   separately. Blockers that are still alive deal their damage
+   back in the same step — damage within a step is simultaneous,
+   and deaths are only swept after the whole step. */
 function playCombatDamageStep(G, pc, firstStep) {
   const A = G.players[pc.attacker], D = G.players[pc.defender];
+  playRefreshEquip(G);
   const attackers = pc.attackers.map(id => A.battlefield.find(pm => pm.id === id)).filter(Boolean);
   attackers.forEach(a => {
-    const deals = playDealsStrike(a.card, firstStep);
-    const b = pc.blockerByAttacker[a.id];
-    const bAlive = !!b && D.battlefield.indexOf(b) >= 0;
-    if (!b) {
-      if (deals) {
-        D.life -= playEffPower(a);
-        playLog(G, a.card.name + ' hit ' + D.name + ' for ' + playEffPower(a) + ' (' + D.life + ' life left).');
-        if (a.isCommander && G.mode === 'commander') {
-          D.cmdrDmgFrom[pc.attacker] = (D.cmdrDmgFrom[pc.attacker] || 0) + playEffPower(a);
-          playLog(G, 'Commander damage: ' + D.name + ' has taken ' + D.cmdrDmgFrom[pc.attacker] + ' from ' + a.card.name + ' (21 loses the game).');
+    const declared = pc.blockersByAttacker[a.id] || [];
+    const alive = declared.filter(b => D.battlefield.indexOf(b) >= 0);
+    const deals = playDealsStrikePm(a, firstStep);
+    let toPlayer = 0, dealt = 0;
+    if (!declared.length) {
+      if (deals) toPlayer = playEffPower(a);
+    } else if (deals) {
+      let remaining = playEffPower(a);
+      alive.forEach((b, i) => {
+        if (remaining <= 0) return;
+        if (playHasProtFrom(b, a.card)) {
+          playLog(G, b.card.name + ' has protection — ' + a.card.name + '’s damage to it is prevented.');
+          return;
         }
-      }
-    } else if (bAlive) {
-      if (deals) {
-        b.damage += playEffPower(a);
-        playLog(G, a.card.name + ' dealt ' + playEffPower(a) + ' damage to ' + b.card.name + '.');
-      }
-      if (playDealsStrike(b.card, firstStep)) {
-        a.damage += playEffPower(b);
-        playLog(G, b.card.name + ' dealt ' + playEffPower(b) + ' damage back to ' + a.card.name + '.');
+        let lethal;
+        if (playHasKw(a, 'deathtouch')) lethal = (b.dtDamage || 0) > 0 ? 0 : 1;
+        else lethal = Math.max(0, playEffToughness(b) - (b.damage || 0));
+        let assign = Math.min(remaining, lethal);
+        if (i === alive.length - 1 && !playHasKw(a, 'trample')) assign = remaining;
+        if (assign > 0) {
+          b.damage = (b.damage || 0) + assign;
+          if (playHasKw(a, 'deathtouch')) b.dtDamage = (b.dtDamage || 0) + assign;
+          dealt += assign; remaining -= assign;
+          playLog(G, a.card.name + ' dealt ' + assign + ' damage to ' + b.card.name + (playHasKw(a, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
+        }
+      });
+      if (remaining > 0 && playHasKw(a, 'trample')) {
+        toPlayer = remaining;
+        playLog(G, a.card.name + ' tramples over for ' + remaining + ' more damage to ' + D.name + '.');
       }
     }
-    /* blocked, but the blocker is gone: no damage without trample */
+    if (toPlayer > 0) {
+      D.life -= toPlayer; dealt += toPlayer;
+      playLog(G, a.card.name + ' hit ' + D.name + ' for ' + toPlayer + ' (' + D.life + ' life left).');
+      if (a.isCommander && G.mode === 'commander') {
+        D.cmdrDmgFrom[pc.attacker] = (D.cmdrDmgFrom[pc.attacker] || 0) + toPlayer;
+        playLog(G, 'Commander damage: ' + D.name + ' has taken ' + D.cmdrDmgFrom[pc.attacker] + ' from ' + a.card.name + ' (21 loses the game).');
+      }
+    }
+    if (dealt > 0 && playHasKw(a, 'lifelink')) {
+      A.life += dealt;
+      playLog(G, a.card.name + ' has lifelink — ' + A.name + ' gained ' + dealt + ' life (now ' + A.life + ').');
+    }
+    alive.forEach(b => {
+      if (!playDealsStrikePm(b, firstStep)) return;
+      const pw = playEffPower(b);
+      if (pw <= 0) return;
+      if (playHasProtFrom(a, b.card)) {
+        playLog(G, a.card.name + ' has protection — ' + b.card.name + '’s damage to it is prevented.');
+        return;
+      }
+      a.damage = (a.damage || 0) + pw;
+      if (playHasKw(b, 'deathtouch')) a.dtDamage = (a.dtDamage || 0) + pw;
+      playLog(G, b.card.name + ' dealt ' + pw + ' damage back to ' + a.card.name + (playHasKw(b, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
+      if (playHasKw(b, 'lifelink')) {
+        D.life += pw;
+        playLog(G, b.card.name + ' has lifelink — ' + D.name + ' gained ' + pw + ' life (now ' + D.life + ').');
+      }
+    });
   });
 }
 
@@ -10827,15 +11262,29 @@ function playResolveCombat(G, blocks) {
   blocks = blocks || {};
   const A = G.players[pc.attacker], D = G.players[pc.defender];
   const attackers = pc.attackers.map(id => A.battlefield.find(pm => pm.id === id)).filter(Boolean);
-  const blockerByAttacker = {};
+  playRefreshEquip(G);
+  const blockersByAttacker = {};
   Object.keys(blocks).forEach(bid => {
     const b = D.battlefield.find(pm => pm.id === Number(bid));
     const a = attackers.find(pm => pm.id === Number(blocks[bid]));
-    if (b && a && b.card.isCreature && !b.tapped && !blockerByAttacker[a.id]) blockerByAttacker[a.id] = b;
+    if (!b || !a || !b.card.isCreature || b.tapped) return;
+    const chk = playCanBlock(G, pc.defender, b, pc.attacker, a);
+    if (!chk.ok) { playLog(G, b.card.name + ' can’t block ' + a.card.name + ' — ' + chk.reason); return; }
+    (blockersByAttacker[a.id] = blockersByAttacker[a.id] || []).push(b);
   });
-  pc.blockerByAttacker = blockerByAttacker;
-  Object.keys(blockerByAttacker).forEach(aid => {
-    playLog(G, blockerByAttacker[aid].card.name + ' blocks ' + A.battlefield.find(pm => pm.id === Number(aid)).card.name + '.');
+  /* Menace: exactly one blocker is no block at all. */
+  Object.keys(blockersByAttacker).forEach(aid => {
+    const a = attackers.find(pm => pm.id === Number(aid));
+    if (a && playHasKw(a, 'menace') && blockersByAttacker[aid].length === 1) {
+      playLog(G, a.card.name + ' has menace — it can only be blocked by two or more creatures, so ' + blockersByAttacker[aid][0].card.name + '’s block doesn’t count.');
+      delete blockersByAttacker[aid];
+    }
+  });
+  pc.blockersByAttacker = blockersByAttacker;
+  Object.keys(blockersByAttacker).forEach(aid => {
+    blockersByAttacker[aid].forEach(b => {
+      playLog(G, b.card.name + ' blocks ' + A.battlefield.find(pm => pm.id === Number(aid)).card.name + '.');
+    });
   });
   G.step = 'first-strike';
   playLog(G, 'First strike combat damage step — only first strike and double strike creatures deal damage.');
@@ -10858,7 +11307,11 @@ function playResolveCombat(G, blocks) {
 }
 
 /* The AI's blocking: protect its life when behind, take free blocks
-   that survive, and trade up when it is behind. */
+   that survive, and trade up when it is behind. v67: only LEGAL
+   blocks are ever offered (the evasion table — no ground creature
+   on a flyer, menace gets its two blockers or none), and the
+   survive / trade maths know deathtouch (1 power kills) and
+   indestructible (never dies to damage). */
 function playAiBlockAssignments(G) {
   const pc = G.pendingCombat;
   if (!pc || pc.defender !== 'ai') return {};
@@ -10867,24 +11320,35 @@ function playAiBlockAssignments(G) {
     .sort((x, y) => playEffPower(y) - playEffPower(x));
   const free = D.battlefield.filter(pm => pm.card.isCreature && !pm.tapped);
   const blocks = {};
+  const used = new Set();
   const behind = D.life <= 12;
+  const kills = (b, a) => playEffPower(b) >= playEffToughness(a) || (playHasKw(b, 'deathtouch') && playEffPower(b) >= 1);
+  const survives = (b, a) => playHasKw(b, 'indestructible') || (playEffToughness(b) > playEffPower(a) && !playHasKw(a, 'deathtouch'));
   attackers.forEach(a => {
-    const cands = free.filter(b => !blocks[b.id]).sort((x, y) => playEffPower(x) - playEffPower(y));
-    if (!cands.length) return;
-    const survives = cands.find(b => playEffToughness(b) > playEffPower(a));
-    const trades = cands.find(b => playEffPower(b) >= playEffToughness(a));
-    let pick = null;
-    if (survives && (behind || playEffPower(a) >= 3)) pick = survives;
-    else if (trades && (behind || playEffPower(a) >= 2)) pick = trades;
-    else if (D.life <= playEffPower(a)) pick = cands[0]; // chump-block to stay alive
-    if (pick) blocks[pick.id] = a.id;
+    const cands = free.filter(b => !used.has(b.id) && playCanBlock(G, 'ai', b, pc.attacker, a).ok)
+      .sort((x, y) => playEffPower(x) - playEffPower(y));
+    const need = playHasKw(a, 'menace') ? 2 : 1;
+    if (cands.length < need) return;
+    const survivesPick = cands.find(b => survives(b, a));
+    const tradesPick = cands.find(b => kills(b, a));
+    let picks = [];
+    if (survivesPick && (behind || playEffPower(a) >= 3)) picks = [survivesPick];
+    else if (tradesPick && (behind || playEffPower(a) >= 2)) picks = [tradesPick];
+    else if (D.life <= playEffPower(a)) picks = [cands[0]]; // chump-block to stay alive
+    if (!picks.length) return;
+    if (need === 2) {
+      const rest = cands.filter(b => b !== picks[0]);
+      if (!rest.length) return;
+      picks.push(rest[0]); // menace: the cheapest second legal blocker
+    }
+    picks.forEach(b => { blocks[b.id] = a.id; used.add(b.id); });
   });
   return blocks;
 }
 
 function playCleanup(G) {
   ['you', 'ai'].forEach(who => {
-    G.players[who].battlefield.forEach(pm => { pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; });
+    G.players[who].battlefield.forEach(pm => { pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; });
   });
 }
 
@@ -10912,11 +11376,15 @@ function playAiEtbTarget(G, who, card) {
   if (!eff) return null;
   const foeKey = who === 'you' ? 'ai' : 'you';
   if (eff.kind === 'counters') {
-    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature)
+    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
+      playTargetLegal(G, who, card, who, pm).ok)
       .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
     return own ? { kind: 'perm', player: who, permId: own.id } : { kind: 'perm', player: who, permId: -1 };
   }
-  const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature && playEffToughness(pm) <= eff.amount)
+  /* v67: legal targets only, and never burn damage on an
+     indestructible creature. */
+  const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature && playEffToughness(pm) <= eff.amount &&
+    !playHasKw(pm, 'indestructible') && playTargetLegal(G, who, card, foeKey, pm).ok)
     .sort((a, b) => playEffPower(b) - playEffPower(a));
   if (victims.length) return { kind: 'perm', player: foeKey, permId: victims[0].id };
   return { kind: 'player', player: foeKey };
@@ -10952,7 +11420,10 @@ function playAiMain(G, who) {
       const sp = spells[s];
       if (sp.eff.kind === 'gainlife' || sp.eff.kind === 'draw') { playCast(G, who, sp.i, null); acted = true; break; }
       if (sp.eff.kind === 'damage' || sp.eff.kind === 'destroy') {
-        const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature)
+        /* v67: legal targets only (protection / hexproof / shroud),
+           and never spend removal on an indestructible creature. */
+        const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature &&
+          !playHasKw(pm, 'indestructible') && playTargetLegal(G, who, sp.c, foeKey, pm).ok)
           .sort((a, b) => playEffPower(b) - playEffPower(a));
         const v = victims[0];
         if (v && (sp.eff.kind === 'destroy' || playEffToughness(v) <= sp.eff.amount)) {
@@ -10967,15 +11438,24 @@ function playAiMain(G, who) {
 
 /* The AI attacks with everything that is not clearly suicidal:
    a blocker that kills it AND survives stops it, unless it trades
-   or the hit would be lethal. */
+   or the hit would be lethal. v67: only creatures that can
+   LEGALLY block it count (a flyer over ground creatures attacks
+   freely; a menace creature facing a single possible blocker
+   can't be blocked at all), and the kill/survive maths know
+   deathtouch and indestructible. */
 function playAiChooseAttackers(G) {
   const P = G.players.ai, D = G.players.you;
   const defs = D.battlefield.filter(pm => pm.card.isCreature && !pm.tapped);
   return P.battlefield.filter(pm => playCanAttack(pm)).filter(a => {
     if (!defs.length) return true;
-    const suicidal = defs.some(b => playEffPower(b) >= playEffToughness(a) && playEffToughness(b) > playEffPower(a));
+    const legal = defs.filter(b => playCanBlock(G, 'you', b, 'ai', a).ok);
+    if (!legal.length) return true;
+    if (playHasKw(a, 'menace') && legal.length < 2) return true;
+    const kills = (b) => playEffPower(b) >= playEffToughness(a) || (playHasKw(b, 'deathtouch') && playEffPower(b) >= 1);
+    const survives = (b) => playHasKw(b, 'indestructible') || (playEffToughness(b) > playEffPower(a) && !playHasKw(a, 'deathtouch'));
+    const suicidal = legal.some(b => kills(b) && survives(b));
     if (!suicidal) return true;
-    const trades = defs.some(b => playEffPower(a) >= playEffToughness(b));
+    const trades = legal.some(b => playEffPower(a) >= playEffToughness(b) || (playHasKw(a, 'deathtouch') && playEffPower(a) >= 1));
     return trades || D.life <= playEffPower(a);
   }).map(pm => pm.id);
 }
@@ -11475,16 +11955,45 @@ function playTileLabel(pm, P) {
    moment it is dealt) fills the box on top of the name once it
    arrives. A tile can never collapse to zero size waiting on an
    image, which is what made the opening hand invisible in v61. */
-function playTileArt(c) {
+function playTileArt(c, badge) {
   return '<span class="play-tile-art"><span class="play-tile-artname">' + esc(c.name) + '</span>' +
-    (c.image ? '<img src="' + esc(c.image) + '" alt="" decoding="async">' : '') + '</span>';
+    (c.image ? '<img src="' + esc(c.image) + '" alt="" decoding="async">' : '') +
+    (badge ? '<span class="play-tile-kw">' + esc(badge) + '</span>' : '') + '</span>';
+}
+
+/* v67: compact keyword hints on battlefield tiles — short forms
+   along the bottom edge of the art box (an overlay, so the tile's
+   size never changes), with the full keyword words in the tile's
+   title and in the zoom view. Effective keywords: the creature's
+   own plus anything its Equipment grants. */
+const PLAY_KW_SHORT = {
+  'flying': 'FLY', 'reach': 'RCH', 'haste': 'HST', 'vigilance': 'VIG', 'trample': 'TRM',
+  'lifelink': 'LIFE', 'deathtouch': 'DT', 'menace': 'MEN', 'defender': 'DEF',
+  'indestructible': 'IND', 'first strike': 'FS', 'double strike': 'DS', 'fear': 'FEAR',
+  'intimidate': 'INT', 'skulk': 'SKULK', 'shadow': 'SHDW', 'horsemanship': 'HORSE',
+  'hexproof': 'HEX', 'shroud': 'SHRD', 'protection': 'PROT', 'unblockable': 'UNBLK'
+};
+function playKwBadge(pm) {
+  if (!pm.card.isCreature) return '';
+  return playKwOf(pm).map(k => PLAY_KW_SHORT[k] || k.toUpperCase()).join(' · ');
+}
+function playKwWords(keywords, protection) {
+  return (keywords || []).map(k => k === 'protection'
+    ? 'Protection from ' + (protection || []).join(', ')
+    : (PLAY_KEYWORD_INFO[k] || k)).join(', ');
+}
+function playKwTitle(pm) {
+  const kws = playKwOf(pm);
+  if (!kws.length) return '';
+  return 'Keywords: ' + playKwWords(kws, playProtList(pm));
 }
 
 function playPermTile(pm, side, extraClass, P) {
   const c = pm.card;
+  const kwTitle = c.isCreature ? playKwTitle(pm) : '';
   return '<button type="button" class="play-tile' + (pm.tapped ? ' tapped' : '') + (extraClass ? ' ' + extraClass : '') +
-    '" data-pact="perm" data-side="' + side + '" data-pid="' + pm.id + '">' +
-    playTileArt(c) +
+    '"' + (kwTitle ? ' title="' + esc(kwTitle) + '"' : '') + ' data-pact="perm" data-side="' + side + '" data-pid="' + pm.id + '">' +
+    playTileArt(c, playKwBadge(pm)) +
     '<span class="play-tile-label">' + esc(playTileLabel(pm, P)) + '</span></button>';
 }
 
@@ -11840,7 +12349,11 @@ function playZoom(card) {
   $('#play-zoom-name').textContent = card.name;
   $('#play-zoom-type').textContent = card.typeLine + (card.manaCost ? ' · ' + card.manaCost : '');
   $('#play-zoom-oracle').textContent = card.oracleText || '';
-  $('#play-zoom-pt').textContent = card.isCreature ? 'Power ' + card.power + ' · Toughness ' + card.toughness : '';
+  /* v67: the zoom view lists the card's keywords in words. */
+  let ptLine = card.isCreature ? 'Power ' + card.power + ' · Toughness ' + card.toughness : '';
+  const kwWords = playKwWords(card.keywords, card.protection);
+  if (kwWords) ptLine += (ptLine ? ' · ' : '') + 'Keywords: ' + kwWords;
+  $('#play-zoom-pt').textContent = ptLine;
   $('#play-zoom').hidden = false;
 }
 
@@ -11877,6 +12390,10 @@ function playHandlePermTap(side, pid) {
   if (G.pendingStackTarget) {
     const eff = (G.pendingStackTarget.effects || []).find(playEffectNeedsTarget);
     if (pm && pm.card.isCreature && eff && (eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any')) {
+      /* v67: protection / hexproof / shroud can make a creature an
+         illegal target — say so instead of letting it fizzle. */
+      const legal = playTargetLegal(G, G.pendingStackTarget.who, G.pendingStackTarget.sourceCard, side, pm);
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
       playResolveStackTarget(G, { kind: 'perm', player: side, permId: pid });
       playAfterStack();
     } else {
@@ -11888,6 +12405,8 @@ function playHandlePermTap(side, pid) {
     const eff = playUI.pendingCast.effect;
     if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.'); return; }
     if (eff.kind === 'pump' || eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any') {
+      const legal = playTargetLegal(G, 'you', playUI.pendingCast.card, side, pm);
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
       playResolvePendingCast({ kind: 'perm', player: side, permId: pid });
     }
     return;
@@ -11904,7 +12423,11 @@ function playHandlePermTap(side, pid) {
     return;
   }
   if (G.step === 'attackers' && side === 'you' && pm) {
-    if (!playCanAttack(pm)) { showNotice(pm.tapped ? 'That creature is tapped.' : 'Summoning sick — it can attack next turn.', 3500); return; }
+    if (!playCanAttack(pm)) {
+      showNotice(playHasKw(pm, 'defender') ? pm.card.name + ' has defender — it can’t attack.' :
+        pm.tapped ? 'That creature is tapped.' : 'Summoning sick — it can attack next turn.', 3500);
+      return;
+    }
     if (playUI.attackers.has(pid)) playUI.attackers.delete(pid); else playUI.attackers.add(pid);
     renderPlay();
     return;
@@ -11918,6 +12441,11 @@ function playHandlePermTap(side, pid) {
       return;
     }
     if (side === 'ai' && pm && playUI.selBlocker != null) {
+      /* v67: an illegal block is refused here with the reason, in
+         plain words — the blocker stays selected for another try. */
+      const b = G.players.you.battlefield.find(x => x.id === playUI.selBlocker);
+      const chk = b ? playCanBlock(G, 'you', b, 'ai', pm) : { ok: false, reason: 'Pick one of your creatures first.' };
+      if (!chk.ok) { showNotice(chk.reason, 4000); return; }
       playUI.blocks[playUI.selBlocker] = pid;
       playUI.selBlocker = null;
       renderPlay();
@@ -12081,6 +12609,20 @@ function playHandleButton(act) {
     return;
   }
   if (act === 'done-block') {
+    /* v67: a menace attacker with exactly one blocker is not
+       blocked at all — catch it here with a plain explanation
+       instead of letting the block silently not count. */
+    const blockCounts = {};
+    Object.keys(playUI.blocks).forEach(bid => { const aid = playUI.blocks[bid]; blockCounts[aid] = (blockCounts[aid] || 0) + 1; });
+    const loneMenace = Object.keys(blockCounts).map(Number).find(aid => {
+      const a = G.players.ai.battlefield.find(pm => pm.id === aid);
+      return a && playHasKw(a, 'menace') && blockCounts[aid] === 1;
+    });
+    if (loneMenace != null) {
+      const a = G.players.ai.battlefield.find(pm => pm.id === loneMenace);
+      showNotice(a.card.name + ' has menace — it can only be blocked by two or more creatures. Add a second blocker, or tap the lone blocker again to take the block back.', 5000);
+      return;
+    }
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
