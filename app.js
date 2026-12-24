@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v77'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v78'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -11618,6 +11618,37 @@ function playNormalizeCard(raw) {
     norm.isAdventure = true;
     norm.isOmen = /\bOmen\b/.test(String((raw.card_faces[1] || {}).type_line || ''));
   }
+  /* v78: BATTLES (the last unmodelled card type). A battle is a
+     permanent with DEFENSE counters instead of a life total of
+     its own: it enters with defense equal to its printed
+     defense (Scryfall carries it as a string on the face), an
+     opponent protects it, and damage dealt to it removes
+     defense counters; at zero defense it is defeated. Every
+     battle in the corpus is a SIEGE (verified against the bulk
+     data: 37 transform Sieges plus two single-faced playtest
+     "Control Point" battles, whose bespoke control-changing
+     defeat text stays manual — see playDefeatBattle).
+     A Siege is a TRANSFORM card whose back face is cast (for
+     free) when the battle is defeated — so battles, alone among
+     transform cards, get the face model: norm.faces carries
+     both faces, each normalised on its own, and pm.faceUp says
+     which face is up (0 entering; a permanent that IS the back
+     face is a fresh permanent built from faces[1], so faceUp
+     matters as bookkeeping on the card, not as a flip state).
+     Non-battle transform cards are untouched: faces stays null,
+     the front face plays exactly as before, and the classifier
+     keeps charging their back faces as unimplemented. The
+     battle's display name is its FRONT face's name (the merge
+     at the top keeps the whole "Front // Back" string, which
+     is the physical card's identity in binders and decks, but
+     the permanent on the battlefield is the front face). */
+  norm.isBattle = /\bBattle\b/.test(typeLine);
+  norm.isSiege = norm.isBattle && /\bSiege\b/.test(typeLine);
+  norm.defense = (face.defense != null && !isNaN(parseInt(face.defense, 10))) ? parseInt(face.defense, 10) : null;
+  if (norm.isBattle && raw && raw.layout === 'transform' && Array.isArray(raw.card_faces) && raw.card_faces.length >= 2) {
+    norm.faces = raw.card_faces.map(f => playNormalizeCard(f));
+    norm.name = raw.card_faces[0].name || norm.name;
+  }
   return norm;
 }
 
@@ -11645,12 +11676,16 @@ function playNormalizeCard(raw) {
    carrying a qualifier ("nonblack creature", "tapped creature",
    "creature you don't control", "creature card from a
    graveyard") returns null — the effect stays manual. */
-const PLAY_SPEC_TYPES = { creature: 'isCreature', artifact: 'isArtifact', enchantment: 'isEnchantment', land: 'isLand', planeswalker: 'isPlaneswalker' };
+const PLAY_SPEC_TYPES = { creature: 'isCreature', artifact: 'isArtifact', enchantment: 'isEnchantment', land: 'isLand', planeswalker: 'isPlaneswalker', battle: 'isBattle' };
 function playParseTargetSpec(rawPhrase) {
   const phrase = String(rawPhrase || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '');
   if (phrase === 'permanent') return { any: true };
   if (phrase === 'nonland permanent') return { any: true, nonland: true };
-  const parts = phrase.split(/\s+or\s+/).map(s => s.trim());
+  /* v78: the type words may be a comma list ("artifact, battle,
+     enchantment, or planeswalker" — Atraxa's Fall) as well as a
+     plain "or" list; every word must be a known type either way,
+     so qualified phrases ("creature you control") still refuse. */
+  const parts = phrase.split(/[,\s]+/).filter(p => p && p !== 'or');
   if (!parts.length || parts.some(p => !PLAY_SPEC_TYPES[p])) return null;
   return { types: parts };
 }
@@ -13783,6 +13818,7 @@ function playProliferateObjects(G) {
       if ((pm.counters || 0) > 0) kinds.push('plus');
       if ((pm.minusCounters || 0) > 0) kinds.push('minus');
       if ((pm.lore || 0) > 0) kinds.push('lore'); /* v75: lore counters proliferate like any other kind */
+      if ((pm.defense || 0) > 0) kinds.push('defense'); /* v78: a battle's defense counters proliferate too */
       if (kinds.length) out.push({ key: 'perm:' + w + ':' + pm.id, type: 'perm', player: w, permId: pm.id, name: pm.card.name, kinds: kinds });
     });
     Object.keys(playPlayerCounters(P)).forEach(kind => {
@@ -13810,6 +13846,12 @@ function playApplyProliferate(G, who, chosenKeys, label) {
         pm.lore += 1;
         playLog(G, pm.card.name + ' gained a lore counter from proliferate (' + pm.lore + ' now).');
         playQueueChapter(G, o.player, pm, pm.lore);
+      }
+      /* v78: a proliferated defense counter is just a defense
+         counter — the battle is that much harder to defeat. */
+      if (o.kinds.indexOf('defense') >= 0 && pm.defense != null) {
+        pm.defense += 1;
+        playLog(G, pm.card.name + ' gained a defense counter from proliferate (' + pm.defense + ' now).');
       }
       names.push(pm.card.name);
     } else {
@@ -13931,6 +13973,14 @@ function playDealDamageFrom(G, who, srcPm, srcCard, target, amount, label) {
   if (pm.card.isPlaneswalker) {
     pm.loyalty = Math.max(0, (pm.loyalty || 0) - amount);
     playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + pm.card.name + ' — it loses that much loyalty (' + pm.loyalty + ' left).');
+  } else if (pm.card.isBattle) {
+    /* v78: damage to a BATTLE removes defense counters — it
+       never marks damage, never touches a life total, and
+       deathtouch means nothing to it. Lifelink (below) still
+       pays out: the source DID deal damage. The death sweep
+       reads defense 0 as defeated. */
+    pm.defense = Math.max(0, (pm.defense || 0) - amount);
+    playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + pm.card.name + ' — it loses that many defense counters (' + pm.defense + ' left).');
   } else {
     pm.damage = (pm.damage || 0) + amount;
     if (dt) pm.dtDamage = (pm.dtDamage || 0) + amount;
@@ -14082,7 +14132,9 @@ function playResolveConnive(G, item, e) {
    Shared by the human's taps and the AI's plan. */
 function playDivideTargetOk(G, who, srcCard, phrase, tgtWho, pm) {
   if (phrase === 'creature' && !pm.card.isCreature) return { ok: false, reason: pm.card.name + ' is not a creature — this damage is divided among creatures only.' };
-  if ((phrase === 'any' || phrase === 'creatureWalker') && !pm.card.isCreature && !pm.card.isPlaneswalker) return { ok: false, reason: pm.card.name + ' is not a creature or a planeswalker.' };
+  if (phrase === 'creatureWalker' && !pm.card.isCreature && !pm.card.isPlaneswalker) return { ok: false, reason: pm.card.name + ' is not a creature or a planeswalker.' };
+  /* v78: "any target" includes battles — their defense drops. */
+  if (phrase === 'any' && !pm.card.isCreature && !pm.card.isPlaneswalker && !pm.card.isBattle) return { ok: false, reason: pm.card.name + ' is not a creature, a planeswalker or a battle.' };
   if (phrase === 'attackingCreature' && !(pm.card.isCreature && pm.attacking)) return { ok: false, reason: pm.card.name + ' is not an attacking creature.' };
   return playTargetLegal(G, who, srcCard, tgtWho, pm);
 }
@@ -15039,6 +15091,7 @@ function playResolveStack(G) {
     if (G.pendingProliferate) return 'proliferate'; /* v73 */
     if (G.pendingMillPick) return 'millpick'; /* v73 */
     if (G.pendingDivide) return 'divide'; /* v77 */
+    if (G.pendingSiege) return 'siege'; /* v78 */
     if (G.pendingLook) return 'look';
     if (G.pendingDiscard) return 'discard'; /* v68 */
     if (G.pendingSearch) return 'search'; /* v69 */
@@ -15139,7 +15192,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -15148,7 +15201,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -15178,7 +15231,7 @@ function playDrawStep(G, who) {
        itself) and drain with them. */
     playProcessEvents(G);
     playFireStepTriggers(G, 'draw');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { G.beginPaused = 'main1'; return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { G.beginPaused = 'main1'; return; }
   }
   G.beginPaused = null;
   if (!G.winner) {
@@ -15202,7 +15255,7 @@ function playDrawStep(G, who) {
    playContinueBeginTurn picks it back up. */
 function playPrecombatPaused(G) {
   return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch ||
-    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide);
+    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide || G.pendingSiege);
 }
 function playFirePrecombatMain(G, who) {
   if (G.winner) return;
@@ -15972,7 +16025,7 @@ function playFireRadTrigger(G, who) {
   G.stack.push(item);
   playLog(G, 'On the stack: ' + item.label + ' (' + rad + ' rad counter' + (rad === 1 ? '' : 's') + ' — mill ' + rad + ', then lose 1 life and remove a rad counter for each nonland card milled).');
   playResolveStack(G);
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) {
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) {
     G.beginPaused = 'rad';
   }
 }
@@ -16005,6 +16058,9 @@ function playNewGame(youCards, aiCards, opts) {
     /* v77: a divided-damage effect waiting on the human's
        allocation (targets are tapped in the panel). */
     pendingDivide: null,
+    /* v78: a defeated Siege of the human's waiting on the
+       cast-the-back-face-or-not answer. */
+    pendingSiege: null,
     /* v75: Adventure cards waiting in exile — { who, card }
        entries; the card itself sits in that player's exile. */
     adventures: []
@@ -16065,7 +16121,7 @@ function playStartTurn(G, who) {
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { G.beginPaused = 'draw'; return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { G.beginPaused = 'draw'; return; }
   playDrawStep(G, who);
 }
 
@@ -16120,7 +16176,16 @@ function playNewPerm(G, card) {
        land picked as it entered (Unclaimed Territory and kin);
        its restricted mana reads it. */
     cdaP: null, cdaT: null, baseSetP: null, baseSetT: null,
-    equipBaseP: null, equipBaseT: null, chosenType: null
+    equipBaseP: null, equipBaseT: null, chosenType: null,
+    /* v78: a battle's DEFENSE counters (its health — damage
+       removes them, zero means defeated) and the player who
+       PROTECTS it (the opponent who didn't cast it; only the
+       battle's controller may attack it, and the protector's
+       creatures do the blocking). faceUp is the transform
+       bookkeeping: 0 = the front face is up. A cast back face
+       is a new permanent built from the face card itself, so
+       nothing ever flips in place. */
+    defense: null, protector: null, faceUp: 0
   };
 }
 
@@ -16709,6 +16774,20 @@ function playEnterPermanent(G, who, card, target, xValue) {
     pm.sagaMax = card.saga.maxChapter;
     playLog(G, card.name + ' enters with a lore counter — chapter I begins.');
   }
+  /* v78: a battle enters with defense counters equal to its
+     printed defense — that number is its health. The printed
+     rule is "choose an opponent to protect it"; this game has
+     exactly one opponent, so the protector is simply the other
+     player (the simplification is stated in "How it plays").
+     Only the battle's CONTROLLER may attack it — the protector
+     defends it with their creatures. */
+  if (card.isBattle) {
+    pm.defense = card.defense != null ? card.defense : 0;
+    pm.protector = who === 'you' ? 'ai' : 'you';
+    playLog(G, card.name + ' enters with ' + pm.defense + ' defense counters. ' +
+      G.players[pm.protector].name + ' protect' + (pm.protector === 'you' ? '' : 's') + ' it — only ' +
+      (who === 'you' ? 'your' : 'the Practice AI’s') + ' creatures can attack it, and damage dealt to it removes defense counters.');
+  }
   /* v68: other permanents' enters watchers see this entry. The
      records queue only (matched against the battlefield as it now
      stands, the new permanent included — it still never matches
@@ -16872,7 +16951,7 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2)
   if (effect.kind === 'counter') {
     return { ok: false, reason: 'counter-window' };
   }
-  const isPerm = castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker;
+  const isPerm = castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker || castCard.isBattle; /* v78: battles are permanents */
   /* v74: an AURA with a parsed enchant spec is cast ONTO its
      host — the target is chosen at cast time, like any targeted
      spell, and validated now (type / control) and again at
@@ -17063,6 +17142,18 @@ function playApplyEffect(G, who, card, effect, target) {
       }
       return;
     }
+    /* v78: damage to a BATTLE removes defense counters, like
+       loyalty for a walker — it never marks damage and never
+       touches a life total. */
+    if (pm.card.isBattle) {
+      pm.defense = Math.max(0, (pm.defense || 0) - effect.amount);
+      playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + ' — it loses that many defense counters (' + pm.defense + ' left).');
+      if (playCardHasKw(card, 'lifelink')) {
+        playGainLife(G, who, effect.amount);
+        playLog(G, card.name + ' has lifelink — ' + P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
+      }
+      return;
+    }
     pm.damage = (pm.damage || 0) + effect.amount;
     const dt = playCardHasKw(card, 'deathtouch');
     if (dt) pm.dtDamage = (pm.dtDamage || 0) + effect.amount;
@@ -17190,6 +17281,18 @@ function playSweepDeaths(G) {
           playRemovePerm(G, who, pm, 'graveyard');
           removedAny = true;
         });
+      /* v78: a battle at 0 defense is DEFEATED — the
+         state-based action every battle lives under.
+         playDefeatBattle exiles a Siege and offers its back
+         face (the human's offer parks in G.pendingSiege; the
+         AI answers at once), and sends any other battle to its
+         owner's graveyard. */
+      P.battlefield.filter(pm => pm.card.isBattle && pm.defense != null && pm.defense <= 0)
+        .forEach(pm => {
+          if (P.battlefield.indexOf(pm) < 0) return;
+          playDefeatBattle(G, who, pm);
+          removedAny = true;
+        });
     });
     ['you', 'ai'].forEach(who => {
       const P = G.players[who];
@@ -17227,6 +17330,126 @@ function playSweepDeaths(G) {
      the queue here is what makes event triggers fire from every
      effect in the game through the one pipeline. */
   playProcessEvents(G);
+}
+
+/* ================= v78 (Play abilities batch 13): BATTLES +
+   SIEGE DEFEAT → CAST THE BACK FACE TRANSFORMED =================
+   Battles were the last card type with no model at all. The
+   shell is deliberately small because the type is simple: a
+   battle is a permanent whose health is DEFENSE counters
+   (pm.defense). It sits on its CONTROLLER's battlefield; the
+   other player PROTECTS it (pm.protector — the printed "choose
+   an opponent" with one opponent to choose). Only the
+   controller's creatures may attack it, through the v74 aim
+   machinery (the aim names a battle on the ATTACKER's side);
+   the protector's creatures block those attackers as usual;
+   combat damage aimed at it, and any spell/ability damage that
+   may target it ("any target", divided damage, fights' kin),
+   removes defense counters through the same damage functions
+   everything else uses. At 0 defense the battle is DEFEATED —
+   a state-based action the sweep performs (below).
+
+   A SIEGE's defeat is the transform door this batch builds:
+   the battle is exiled and its owner may cast the back face
+   without paying its mana cost. The back face is a real face
+   from the v70/v74 face machinery (norm.faces on battle cards
+   only — see playNormalizeCard); casting it builds a NEW
+   permanent from faces[1] whose wholeCard is the physical
+   two-faced card, so a back face that later dies buries the
+   whole card, exactly as the rules have it. The HUMAN answers
+   the offer through G.pendingSiege (a real pause, in the pause
+   lists like every other); the AI answers at once by its
+   stated heuristic. General transform (day/night, werewolf
+   conditions) stays deferred — nothing here flips a permanent
+   in place, and non-battle transform cards are untouched. */
+
+/* A battle at 0 defense is defeated. Siege: exile it and offer
+   the back-face cast (the printed defeat trigger, which current
+   printings carry in reminder text — the behaviour belongs to
+   the Siege subtype, so the engine keys off the subtype, not
+   the sentence). Any other battle: the plain state-based
+   action sends it to its owner's graveyard; printed defeat
+   text beyond that (the two playtest Control Point battles)
+   is noted as manual, never silently dropped. */
+function playDefeatBattle(G, who, pm) {
+  const P = G.players[who];
+  const whole = pm.wholeCard || pm.card;
+  const back = (pm.card.isSiege && whole.faces && whole.faces.length >= 2) ? whole.faces[1] : null;
+  if (!back) {
+    playLog(G, pm.card.name + ' is DEFEATED — its last defense counter is gone, and it goes to the graveyard.');
+    playRemovePerm(G, who, pm, 'graveyard');
+    if (/defeat/i.test(pm.card.oracleText || '')) {
+      playLog(G, pm.card.name + ' has printed defeat text the game does not auto-run — resolve it manually from the card text.');
+    }
+    return;
+  }
+  playLog(G, pm.card.name + ' is DEFEATED — its last defense counter is gone. As printed, it is exiled and its owner may cast it transformed.');
+  playRemovePerm(G, who, pm, 'exile');
+  if (who === 'ai') {
+    /* The AI's answer, by its stated heuristic: cast the back
+       face when it is a permanent, or a spell whose effect
+       needs no target (the drain would aim a targeted one, but
+       the AI only takes the sure thing here); otherwise the
+       card stays in exile. */
+    const isPermBack = back.isCreature || back.isArtifact || back.isEnchantment || back.isPlaneswalker || back.isBattle;
+    const eff = playParseEffect(back);
+    if (isPermBack || (eff.kind !== 'none' && !playSpellNeedsTarget(eff))) {
+      playCastSiegeBack(G, 'ai', whole);
+    } else {
+      playLog(G, 'The Practice AI leaves ' + whole.name + ' in exile — ' + back.name + ' is not a back face it can cast for free here.');
+    }
+    return;
+  }
+  G.pendingSiege = { who: who, card: whole };
+  playLog(G, 'You may cast ' + back.name + ' without paying its mana cost — the game is waiting on your choice.');
+}
+
+/* Cast a defeated Siege's back face without paying its mana
+   cost. The card leaves exile; the back face goes on the stack
+   as itself (a permanent spell for the 35 permanent backs in
+   the corpus, a plain spell for the 2 sorcery backs) with the
+   whole two-faced card riding as wholeCard. A targeted spell
+   back gets the drain's ordinary target machinery (the human
+   is asked, the AI picks by its trigger heuristics) — effects
+   and sourceCard are both set so that machinery sees it. */
+function playCastSiegeBack(G, who, wholeCard) {
+  const P = G.players[who];
+  const back = wholeCard.faces[1];
+  const ei = P.exile.indexOf(wholeCard);
+  if (ei >= 0) P.exile.splice(ei, 1);
+  const isPerm = back.isCreature || back.isArtifact || back.isEnchantment || back.isPlaneswalker || back.isBattle;
+  const item = {
+    kind: 'spell', who: who, card: back, wholeCard: wholeCard, sourceCard: back,
+    effect: playParseEffect(back), target: null, isPerm: isPerm, commander: false,
+    label: back.name + ' (transformed)', siegeBack: true
+  };
+  if (!isPerm && playSpellNeedsTarget(item.effect)) {
+    item.needsTarget = true;
+    item.effects = [item.effect];
+  }
+  if (!G.stack) G.stack = [];
+  G.stack.push(item);
+  playLog(G, P.name + ' cast' + (who === 'you' ? '' : 's') + ' ' + back.name + ' transformed, without paying its mana cost.');
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: back }, playEventWatchers(G)));
+  return playResolveStack(G);
+}
+
+/* The human's answer to a defeated Siege's offer: cast the
+   back face free, or leave the whole card in exile (where it
+   stays — the offer does not repeat). Either way the pause
+   clears and whatever the defeat interrupted keeps draining. */
+function playApplySiegeCast(G, accept) {
+  const pend = G.pendingSiege;
+  if (!pend) return { ok: false, reason: 'No defeated Siege is waiting.' };
+  G.pendingSiege = null;
+  const back = pend.card.faces ? pend.card.faces[1] : null;
+  if (!accept) {
+    playLog(G, (back ? back.name : pend.card.name) + ' stays in exile — you chose not to cast it transformed.');
+    playResolveStack(G);
+    return { ok: true, cast: false };
+  }
+  playCastSiegeBack(G, pend.who, pend.card);
+  return { ok: true, cast: true };
 }
 
 /* ---- Commander (Phase 1.5) ---- */
@@ -17416,6 +17639,18 @@ function playDeclareAttackers(G, who, permIds, targets) {
     Object.keys(targets).forEach(aid => {
       const w = D.battlefield.find(pm => pm.id === Number(targets[aid]) && pm.card.isPlaneswalker);
       if (w && chosen.some(pm => pm.id === Number(aid))) aim[Number(aid)] = w.id;
+      /* v78: a BATTLE aim names a battle on the ATTACKER's own
+         battlefield whose protector is the defending player —
+         the one configuration in which a battle can be attacked
+         (only its controller may attack it, and the protector
+         is who defends it). An entry naming anything else (a
+         battle the defender controls, a battle the attacker
+         protects) is dropped the same way a stale walker entry
+         is. */
+      if (aim[Number(aid)] == null && chosen.some(pm => pm.id === Number(aid))) {
+        const b = P.battlefield.find(pm => pm.id === Number(targets[aid]) && pm.card.isBattle && pm.protector === (who === 'you' ? 'ai' : 'you'));
+        if (b) aim[Number(aid)] = b.id;
+      }
     });
   }
   G.pendingCombat = { attacker: who, defender: who === 'you' ? 'ai' : 'you', attackers: chosen.map(pm => pm.id), targets: aim };
@@ -17424,6 +17659,10 @@ function playDeclareAttackers(G, who, permIds, targets) {
     if (aim[pm.id] != null) {
       const w = G.players[G.pendingCombat.defender].battlefield.find(x => x.id === aim[pm.id]);
       if (w) playLog(G, pm.card.name + ' is attacking ' + w.card.name + ' (the planeswalker — its damage will burn loyalty, not life).');
+      /* v78: the battle being attacked sits on the ATTACKER's
+         own battlefield (its controller is the one attacking). */
+      const b = P.battlefield.find(x => x.id === aim[pm.id] && x.card.isBattle);
+      if (b) playLog(G, pm.card.name + ' is attacking ' + b.card.name + ' (the battle — its damage will remove defense counters, not life).');
     }
   });
   /* v68: attack triggers fire as attackers are declared — each
@@ -17499,6 +17738,12 @@ function playCombatDamageStep(G, pc, firstStep) {
        no longer exists. */
     const aimedAtWalker = !!(pc.targets && pc.targets[a.id] != null);
     const aimWalker = aimedAtWalker ? (D.battlefield.find(pm => pm.id === pc.targets[a.id] && pm.card.isPlaneswalker) || null) : null;
+    /* v78: a BATTLE aim resolves to a battle on the ATTACKER's
+       own battlefield (the attacker controls it; the defender
+       protects it). Same "already gone" rule as a walker: a
+       battle defeated in the first strike step takes the
+       regular step's damage nowhere. */
+    const aimBattle = aimedAtWalker && !aimWalker ? (A.battlefield.find(pm => pm.id === pc.targets[a.id] && pm.card.isBattle) || null) : null;
     if (!declared.length) {
       if (deals) toPlayer = playEffPower(a);
     } else if (deals) {
@@ -17536,8 +17781,16 @@ function playCombatDamageStep(G, pc, firstStep) {
         aimWalker.loyalty = Math.max(0, (aimWalker.loyalty || 0) - toPlayer);
         dealt += toPlayer;
         playLog(G, a.card.name + ' hit ' + aimWalker.card.name + ' for ' + toPlayer + ' — the planeswalker loses that much loyalty (' + aimWalker.loyalty + ' left).');
+      } else if (aimBattle) {
+        /* v78: the damage lands on the battle — defense
+           counters, not life. Exactly the walker's bookkeeping:
+           NOT combat damage to a player (no triggers, no
+           commander damage); lifelink below still counts it. */
+        aimBattle.defense = Math.max(0, (aimBattle.defense || 0) - toPlayer);
+        dealt += toPlayer;
+        playLog(G, a.card.name + ' hit ' + aimBattle.card.name + ' for ' + toPlayer + ' — the battle loses that many defense counters (' + aimBattle.defense + ' left).');
       } else {
-        playLog(G, a.card.name + ' was attacking a planeswalker that is no longer on the battlefield — its damage goes nowhere.');
+        playLog(G, a.card.name + ' was attacking a planeswalker or battle that is no longer on the battlefield — its damage goes nowhere.');
       }
     } else if (toPlayer > 0) {
       D.life -= toPlayer; dealt += toPlayer;
@@ -17666,10 +17919,17 @@ function playAiBlockAssignments(G) {
        the AI's own life. */
     const wTarget = (pc.targets && pc.targets[a.id] != null) ? D.battlefield.find(pm => pm.id === pc.targets[a.id]) : null;
     const walkerDies = !!wTarget && playEffPower(a) >= (wTarget.loyalty || 0);
+    /* v78: an attacker aimed at a BATTLE sits on the ATTACKER's
+       battlefield (the attacker controls it; the AI protects
+       it), so the aim lookup searches there — and an attacker
+       that can defeat the battle outright is worth a chump
+       block, exactly like one that can kill a planeswalker. */
+    const bTarget = (!wTarget && pc.targets && pc.targets[a.id] != null) ? A.battlefield.find(pm => pm.id === pc.targets[a.id] && pm.card.isBattle) : null;
+    const battleDies = !!bTarget && playEffPower(a) >= (bTarget.defense || 0);
     let picks = [];
     if (survivesPick && (behind || playEffPower(a) >= 3)) picks = [survivesPick];
     else if (tradesPick && (behind || playEffPower(a) >= 2)) picks = [tradesPick];
-    else if (D.life <= playEffPower(a) || walkerDies) picks = [cands[0]]; // chump-block to stay alive / save the planeswalker
+    else if (D.life <= playEffPower(a) || walkerDies || battleDies) picks = [cands[0]]; // chump-block to stay alive / save the planeswalker / save the battle
     if (!picks.length) return;
     if (need === 2) {
       const rest = cands.filter(b => b !== picks[0]);
@@ -17765,7 +18025,7 @@ function playAiMain(G, who) {
      staged turn flow resumes it when the stack settles — it never
      plays on through a pending human decision. */
   const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice ||
-    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide); /* v69 pauses join the list; v72 adds the grave pick */
+    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege); /* v69 pauses join the list; v72 adds the grave pick */
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
@@ -17972,6 +18232,27 @@ function playAiChooseAttackers(G) {
 function playAiAttackTargets(G, atkIds) {
   const A = G.players.ai, D = G.players.you;
   const targets = {};
+  /* v78: the AI's own battles (protected by you) are pure
+     upside to defeat — the back face comes free — so the
+     cheapest attacker that can finish one aims at it, and if
+     none can finish it but it is nearly gone (defense 2 or
+     less) the biggest attacker takes it down over two swings'
+     worth of aim. Aimed attackers are spoken for; the rest
+     fall through to the walker logic below. */
+  const aiBattles = A.battlefield.filter(pm => pm.card.isBattle && pm.protector === 'you')
+    .sort((x, y) => (x.defense || 0) - (y.defense || 0));
+  if (aiBattles.length) {
+    const b = aiBattles[0];
+    const free = (atkIds || []).filter(id => targets[id] == null)
+      .map(id => A.battlefield.find(pm => pm.id === id)).filter(Boolean);
+    const finisher = free.filter(a => playEffPower(a) >= (b.defense || 0))
+      .sort((x, y) => playEffPower(x) - playEffPower(y))[0];
+    if (finisher) targets[finisher.id] = b.id;
+    else if ((b.defense || 0) <= 2 && free.length) {
+      targets[free.slice().sort((x, y) => playEffPower(y) - playEffPower(x))[0].id] = b.id;
+    }
+    atkIds = (atkIds || []).filter(id => targets[id] == null);
+  }
   const walkers = D.battlefield.filter(pm => pm.card.isPlaneswalker && pm.loyalty != null);
   if (!walkers.length) return targets;
   (atkIds || []).forEach(id => {
@@ -18058,7 +18339,7 @@ function playAiRunTurn(G) {
   if (G.winner) { G.aiStage = null; return 'done'; }
   if (G.aiStage === 'start') {
     playStartTurn(G, 'ai');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.beginPaused) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingSiege || G.beginPaused) return 'paused';
     if (G.winner) { G.aiStage = null; return 'done'; }
     G.aiStage = 'main1';
   }
@@ -18066,7 +18347,7 @@ function playAiRunTurn(G) {
     playAiMain(G, 'ai');
     if (G.winner) { G.aiStage = null; return 'done'; }
     /* v68: the AI's main can pause on a human event trigger now. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) return 'paused';
     if (playBeginCombat(G)) return 'paused';
     G.aiStage = 'attack';
   }
@@ -18099,7 +18380,7 @@ function playAiFinishTurn(G) {
     playAiMain(G, 'ai');
     /* v68: the second main can pause on a human event trigger;
        resuming re-enters here and goes straight to the end step. */
-    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide)) { G.aiMain2Paused = true; return 'paused'; }
+    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege)) { G.aiMain2Paused = true; return 'paused'; }
     if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   } else if (!G.winner && G.aiMain2Paused) {
     G.aiMain2Paused = false;
@@ -18550,6 +18831,9 @@ function playTileLabel(pm, P) {
   /* v74: a planeswalker's loyalty is its health — it rides the
      tile label like a creature's power/toughness does. */
   if (c.isPlaneswalker) s += ' · ' + (pm.loyalty != null ? pm.loyalty : (c.loyalty || 0)) + ' loyalty';
+  /* v78: a battle's health is its defense counters — shown on
+     the tile exactly like a walker's loyalty. */
+  if (c.isBattle) s += ' · ' + (pm.defense != null ? pm.defense : (c.defense || 0)) + ' defense';
   if (pm.counters) s += ' · +' + pm.counters + ' counter' + (pm.counters > 1 ? 's' : '');
   if (pm.minusCounters) s += ' · -' + pm.minusCounters + ' counter' + (pm.minusCounters > 1 ? 's' : '');
   /* v75: a Saga's lore counters ride the label (chapter
@@ -18635,6 +18919,10 @@ function playFieldHtml(P, side) {
        like a selection — the aim is visible before you commit. */
     if (G && G.step === 'attackers' && side === 'ai' && pm.card.isPlaneswalker && playUI.attackTargets &&
       Object.keys(playUI.attackTargets).some(k => playUI.attackTargets[k] === pm.id)) cls = 'sel';
+    /* v78: the mirror image — a battle on YOUR side that your
+       chosen attackers are aimed at lights up the same way. */
+    if (G && G.step === 'attackers' && side === 'you' && pm.card.isBattle && playUI.attackTargets &&
+      Object.keys(playUI.attackTargets).some(k => playUI.attackTargets[k] === pm.id)) cls = 'sel';
     return playPermTile(pm, side, cls, P);
   }).join('') + '</div>' : '';
   const landsRow = lands.length ? '<div class="play-row play-lands">' + lands.map(pm => playPermTile(pm, side, '', P)).join('') + '</div>' : '';
@@ -18708,6 +18996,7 @@ function renderPlayLook() {
   if (G && G.pendingProliferate) { box.hidden = false; renderPlayProliferate(box); return; } /* v73 */
   if (G && G.pendingMillPick) { box.hidden = false; renderPlayMillPick(box); return; } /* v73 */
   if (G && G.pendingDivide) { box.hidden = false; renderPlayDivide(box); return; } /* v77 */
+  if (G && G.pendingSiege) { box.hidden = false; renderPlaySiege(box); return; } /* v78 */
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
   const cards = playPeekTop(G, 'you', G.pendingLook.n);
   /* v76: pickLand mode — the look-and-take-a-land panel. Tap a
@@ -18833,6 +19122,21 @@ function renderPlayDivide(box) {
     (names ? '<br>So far: ' + names : '') + '</p>' +
     '<div class="play-actions"><button type="button" class="btn" data-pact="btn" data-act="divide-undo"' + (pend.order.length ? '' : ' disabled') + '>Undo last point</button>' +
     '<button type="button" class="btn btn-primary" data-pact="btn" data-act="divide-done"' + (canDone ? '' : ' disabled') + '>Deal the damage</button></div>';
+  box.hidden = false;
+}
+
+/* v78: a defeated Siege's offer panel. The battle is already
+   in exile; the choice is only whether its back face is cast
+   (free) or left there. Both buttons are always enabled — the
+   choice is the whole point of the pause. */
+function renderPlaySiege(box) {
+  const G = playUI.game, pend = G.pendingSiege;
+  const back = pend.card.faces ? pend.card.faces[1] : null;
+  box.innerHTML = '<p><strong>' + esc(pend.card.name) + ' was defeated!</strong> It is in exile. As a Siege, ' +
+    'you may cast its back face — <strong>' + esc(back ? back.name : 'the back face') + '</strong> — ' +
+    'without paying its mana cost. Cast it transformed, or leave the card in exile.</p>' +
+    '<div class="play-actions"><button type="button" class="btn btn-primary" data-pact="btn" data-act="siege-cast">Cast ' + esc(back ? back.name : 'it') + ' for free</button>' +
+    '<button type="button" class="btn" data-pact="btn" data-act="siege-decline">Leave it in exile</button></div>';
   box.hidden = false;
 }
 
@@ -18983,6 +19287,10 @@ function renderPlayActions() {
   } else if (G.pendingDivide) {
     /* v77: the allocation happens in the panel above the hand. */
     html = '<p><strong>' + esc(G.pendingDivide.label) + '</strong> — divide its damage in the panel above your hand: tap targets to assign it, one point per tap.</p>';
+  } else if (G.pendingSiege) {
+    /* v78: the defeated Siege's offer lives in the panel above
+       the hand (renderPlaySiege); this line just points at it. */
+    html = '<p><strong>' + esc(G.pendingSiege.card.name) + ' was defeated</strong> — cast its back face for free, or leave it in exile, in the panel above your hand.</p>';
   } else if (G.pendingStackTarget) {
     /* v66: a trigger of YOURS is on the stack waiting for its
        target — this outranks every other action panel. */
@@ -19036,12 +19344,26 @@ function renderPlayActions() {
     if (G.players.ai.battlefield.some(pm => pm.card.isPlaneswalker)) {
       html += '<p class="muted small">To attack their <strong>planeswalker</strong> instead of them: choose attackers first, then tap the planeswalker — every chosen attacker aims at it (tap it again to aim them back at the player).</p>';
     }
+    /* v78: battle aim — your own battle is the target (the
+       Practice AI protects it, so their creatures do the
+       blocking). */
+    if (you.battlefield.some(pm => pm.card.isBattle && pm.protector === 'ai')) {
+      html += '<p class="muted small">To attack your <strong>battle</strong>: choose attackers first, then tap the battle — every chosen attacker aims at it, and its damage removes defense counters (tap it again to aim them back at the player).</p>';
+    }
     const aimList = Object.keys(playUI.attackTargets || {}).map(aid => {
       const a = you.battlefield.find(pm => pm.id === Number(aid));
       const w = G.players.ai.battlefield.find(pm => pm.id === playUI.attackTargets[aid]);
       return a && w ? a.card.name + ' → ' + w.card.name : '';
     }).filter(Boolean);
     if (aimList.length) html += '<p class="muted small">Aimed at a planeswalker: ' + esc(aimList.join(' · ')) + '</p>';
+    /* v78: battle aims resolve against YOUR battlefield (the
+       battle being attacked is one you control). */
+    const aimBattleList = Object.keys(playUI.attackTargets || {}).map(aid => {
+      const a = you.battlefield.find(pm => pm.id === Number(aid));
+      const b = you.battlefield.find(pm => pm.id === playUI.attackTargets[aid] && pm.card.isBattle);
+      return a && b ? a.card.name + ' → ' + b.card.name : '';
+    }).filter(Boolean);
+    if (aimBattleList.length) html += '<p class="muted small">Aimed at a battle: ' + esc(aimBattleList.join(' · ')) + '</p>';
     html += '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="confirm-attack">Attack with ' + playUI.attackers.size + ' chosen</button>' +
       '<button type="button" class="btn" data-pact="btn" data-act="no-attack">No attacks</button></div>';
     /* v70: instant-speed activated abilities can also be used
@@ -19336,10 +19658,10 @@ function playProceedEndTurn() {
 function playAfterStack() {
   const G = playUI.game;
   if (!G) return;
-  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || (G.stack && G.stack.length)) { renderPlay(); return; }
+  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
@@ -19503,7 +19825,7 @@ function playHandlePermTap(side, pid) {
       return;
     }
     if (pm && eff && (eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any') &&
-      (pm.card.isCreature || (eff.kind === 'damage' && eff.target === 'any' && pm.card.isPlaneswalker))) {
+      (pm.card.isCreature || (eff.kind === 'damage' && eff.target === 'any' && (pm.card.isPlaneswalker || pm.card.isBattle)))) { /* v78: "any target" includes battles */
       /* v67: protection / hexproof / shroud can make a creature an
          illegal target — say so instead of letting it fizzle.
          v74: "any target" damage may also pick a planeswalker. */
@@ -19643,7 +19965,7 @@ function playHandlePermTap(side, pid) {
     }
     /* v74: "any target" damage can also aim at a planeswalker
        (its loyalty burns instead of a life total). */
-    if (!pm || (!pm.card.isCreature && !(eff.kind === 'damage' && eff.target === 'any' && pm.card.isPlaneswalker))) { showNotice('That needs a creature target.'); return; }
+    if (!pm || (!pm.card.isCreature && !(eff.kind === 'damage' && eff.target === 'any' && (pm.card.isPlaneswalker || pm.card.isBattle)))) { showNotice('That needs a creature target.'); return; } /* v78: "any target" includes battles */
     if (eff.kind === 'pump' || eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any') {
       const legal = playTargetLegal(G, 'you', playUI.pendingCast.card, side, pm);
       if (!legal.ok) { showNotice(legal.reason, 4000); return; }
@@ -19687,6 +20009,19 @@ function playHandlePermTap(side, pid) {
     if (!playUI.attackers.size) { showNotice('First tap your creatures to choose attackers, then tap the planeswalker they should attack.', 4000); return; }
     const allOn = Array.from(playUI.attackers).every(id => playUI.attackTargets[id] === pid);
     playUI.attackers.forEach(id => { if (allOn) delete playUI.attackTargets[id]; else playUI.attackTargets[id] = pid; });
+    renderPlay();
+    return;
+  }
+  /* v78: aiming chosen attackers at YOUR OWN BATTLE (the
+     Practice AI protects it). Same all-on/all-off toggle as the
+     planeswalker branch above; a battle you protect (one the
+     AI controls) can never be aimed at by you — the generic
+     branch below treats that tap as a notice, since a battle
+     can't attack. */
+  if (G.step === 'attackers' && side === 'you' && pm && pm.card.isBattle && pm.protector === 'ai') {
+    if (!playUI.attackers.size) { showNotice('First tap your creatures to choose attackers, then tap the battle they should attack.', 4000); return; }
+    const allOnB = Array.from(playUI.attackers).every(id => playUI.attackTargets[id] === pid);
+    playUI.attackers.forEach(id => { if (allOnB) delete playUI.attackTargets[id]; else playUI.attackTargets[id] = pid; });
     renderPlay();
     return;
   }
@@ -19861,7 +20196,7 @@ function playFinishYourCombat() {
   playUI.attackTargets = {}; /* v74 */
   if (G.winner) { renderPlay(); return; }
   /* an end-of-combat trigger of yours may be waiting on a target */
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
   G.step = 'main2';
   playLog(G, 'Second main phase.');
   renderPlay();
@@ -20147,6 +20482,14 @@ function playHandleButton(act, midx, pid, aidx) {
     playAfterStack();
     return;
   }
+  /* v78: a defeated Siege's offer — cast the back face free,
+     or leave the whole card in exile. */
+  if (act === 'siege-cast' || act === 'siege-decline') {
+    const r = playApplySiegeCast(G, act === 'siege-cast');
+    if (!r.ok) { showNotice(r.reason, 4000); renderPlay(); return; }
+    playAfterStack();
+    return;
+  }
   /* v77: the divided-damage panel's Undo / Deal buttons. A
      refused Deal says why on screen (the v71 rule) and the
      panel stays up. */
@@ -20231,7 +20574,7 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
     playFinishYourCombat();
     return;
   }
@@ -20253,7 +20596,7 @@ function playHandleButton(act, midx, pid, aidx) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
