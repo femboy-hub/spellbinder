@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v79'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v80'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -12185,10 +12185,12 @@ function playParseEffect(card) {
      Bolt) — same shared-resolver routing. One honest rider: a
      divided spell whose only other sentence is a plain draw
      (Electrolyze) runs the draw as its follow-up, the same
-     rider treatment proliferate / investigate get. */
-  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover')) {
+     rider treatment proliferate / investigate get. v80: a
+     surveil clause can be a spell's whole job too (Consider),
+     with the same draw rider ("Surveil 1. Draw a card."). */
+  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil')) {
     const restTxt = text.slice(first.length).trim();
-    const drawM = clauseEff.kind === 'divided' ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
+    const drawM = (clauseEff.kind === 'divided' || clauseEff.kind === 'surveil') ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
     if (drawM) clauseEff.after = [{ kind: 'draw', n: playNumWord(drawM[1]) || 1 }];
     else playAttachRest(card, clauseEff, first);
     return clauseEff;
@@ -12368,6 +12370,10 @@ function playParseEtb(card) {
   }
   m = s.match(/\bscry (\d+|one|two|three|four|five)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'scry', n: n }); }
+  /* v80: a surveil enters trigger (Dimir Informant) resolves
+     through the look panel in bin mode, like scry's panel. */
+  m = s.match(/\bsurveil (\d+|one|two|three|four|five)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'surveil', n: n }); }
   m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'draw', n: n }); }
   m = s.match(/gain (\d+) life/i);
@@ -12508,7 +12514,7 @@ function playParseEtb(card) {
   if (!/choose one/i.test(s)) {
     const effPart = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
     const clauses = effPart.split(/\s*,\s*|\s+and\s+/).map(x => x.trim()).filter(Boolean);
-    const OWNED = /(look at the top|scry \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power|explores|amass|incubate|discover)/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above; v79: explore / amass / incubate / discover are owned by the v79 patterns above */
+    const OWNED = /(look at the top|scry \d|surveil \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power|explores|amass|incubate|discover)/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above; v79: explore / amass / incubate / discover are owned by the v79 patterns above; v80: surveil is owned by the ETB pattern above */
     clauses.forEach(cl => {
       if (OWNED.test(cl)) return;
       if (/^(if|unless|where|as long as)\b/i.test(cl)) return;
@@ -12619,6 +12625,12 @@ function playParseTriggerEffectText(clause) {
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'look', n: n }); }
   m = s.match(/\bscry (\d+|one|two|three|four|five)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'scry', n: n }); }
+  /* v80: surveil joins the vocabulary here, so ETBs (their own
+     pattern below), event/step triggers, spells, modal modes,
+     saga chapters and activated abilities all gain it from this
+     one line, exactly as the v79 keyword actions did. */
+  m = s.match(/\bsurveil (\d+|one|two|three|four|five)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'surveil', n: n }); }
   m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'draw', n: n }); }
   m = s.match(/gain (\d+) life/i);
@@ -13233,7 +13245,9 @@ const PLAY_EVENT_LABELS = {
   entersLand: 'landfall', draw: 'draw', gainlife: 'gain-life', loselife: 'lose-life',
   /* v73: milling (rad's home event) and the combined
      enters-or-attacks trigger (The Wise Mothman). */
-  mill: 'mill', entersOrAttacks: 'enters-or-attacks'
+  mill: 'mill', entersOrAttacks: 'enters-or-attacks',
+  /* v80: discarding and sacrificing. */
+  discard: 'discard', sacrifice: 'sacrifice'
 };
 
 function playEventSubtypeHit(card, subtype) {
@@ -13360,6 +13374,63 @@ function playParseEventSentence(card, s) {
   else if ((m = s.match(/^when(?:ever)? (you lose|a player loses|an opponent loses) life\b/i))) {
     d = { event: 'loselife', scope: m[1].toLowerCase() === 'you lose' ? 'yours' : (m[1].toLowerCase().indexOf('opponent') >= 0 ? 'opponents' : 'any') };
   }
+  /* v80: discard watchers. The subject grammar is the PLAYER
+     ("you discard", "a player discards", "an opponent
+     discards"), not the creature-subject grammar above. The
+     "one or more" form is the batch form (fires once per
+     discard batch — Doctor Doom, King of Latveria's land
+     watcher); the plain form is per-card (one firing per
+     matching card, expanded at collection like per-card
+     mill). The printed filter (land / nonland / creature
+     cards) rides the descriptor. A noun phrase naming the
+     card itself ("discard this card") is not an event class
+     and stays unclaimed. */
+  else if ((m = s.match(/^when(?:ever)? (you|a player|an opponent) discards? /i))) {
+    const scopeD = m[1].toLowerCase() === 'you' ? 'yours' : (m[1].toLowerCase() === 'an opponent' ? 'opponents' : 'any');
+    /* the noun phrase can itself contain a comma ("a
+       noncreature, nonland card" — Waste Not), so extend
+       across commas until the phrase names cards (at most
+       two extra commas); a phrase that never names cards is
+       not an event class this branch models. */
+    const tailD = s.slice(m[0].length);
+    const segsD = tailD.split(',');
+    let np = null, consumedD = 0;
+    for (let ci = 0; ci < Math.min(3, segsD.length); ci++) {
+      const cand = segsD.slice(0, ci + 1).join(',');
+      if (/\bcards?\b/i.test(cand)) { np = cand.trim(); consumedD = cand.length; break; }
+    }
+    if (np == null) return null;
+    const npl = np.toLowerCase();
+    if (/\bthis\b/.test(npl)) return null;
+    const onceD = /\bone or more\b/.test(npl);
+    let filterD = null;
+    if (/\bnonland\b/.test(npl)) filterD = 'nonland';
+    else if (/\bland cards?\b/.test(npl)) filterD = 'land';
+    else if (/\bcreature cards?\b/.test(npl)) filterD = 'creature';
+    d = { event: 'discard', scope: scopeD, once: onceD, perCard: !onceD, filter: filterD };
+    m = [s.slice(0, m[0].length + consumedD)]; /* rest0 must start at the effect clause */
+  }
+  /* v80: sacrifice watchers. Same player-subject grammar. The
+     noun is a card TYPE ("a creature", "a permanent") or a
+     capitalised SUBTYPE ("a Food", "a Treasure", "a Goblin")
+     read off the sacrificed card's type line at match time.
+     Only a real sacrifice through playSacrifice ever produces
+     this event — a permanent being destroyed is not one. */
+  else if ((m = s.match(/^when(?:ever)? (you|a player|an opponent) sacrifices? (.+?)(?=,|$)/i))) {
+    const npRaw = m[2].trim();
+    const np = npRaw.toLowerCase();
+    if (/\bthis\b/.test(np)) return null;
+    const onceS = /\bone or more\b/.test(np);
+    let typeFilterS = null, subtypeS = null;
+    const tm = np.match(/\b(creature|artifact|enchantment|land|planeswalker|permanent)s?\b/);
+    if (tm) typeFilterS = tm[1];
+    else {
+      const sm = npRaw.replace(/^(one or more|a|an|another)\s+/i, '').match(/^([A-Z][A-Za-z]+)s?$/);
+      if (sm) subtypeS = sm[1];
+      else return null;
+    }
+    d = { event: 'sacrifice', scope: m[1].toLowerCase() === 'you' ? 'yours' : (m[1].toLowerCase() === 'an opponent' ? 'opponents' : 'any'), once: onceS, typeFilter: typeFilterS, subtype: subtypeS };
+  }
   /* v73: mill watchers. "One or more nonland cards are milled"
      is the batch form (The Wise Mothman — once per mill, however
      many cards it moved; its effect is the counters-milled
@@ -13428,6 +13499,11 @@ function playParseEventSentence(card, s) {
     const filler = leftover.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards|creature|player|opponent|each|equipment|deals)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
     if (filler.length > 3) d.partial = true;
   }
+  /* v80: a discard/sacrifice watcher whose effect clause the
+     vocabulary cannot run at all is partial, never auto — at
+     fire time the engine logs it as a manual note, and the
+     classifier must not claim more than that. */
+  if ((d.event === 'discard' || d.event === 'sacrifice') && !d.effects.length && !d.optional) d.partial = true;
   d.sentence = s;
   return d;
 }
@@ -13531,6 +13607,31 @@ function playEventMatches(d, C, W, evt) {
       if (d.nonlandOnly && !(evt.nonland > 0)) return false;
       return scopeHit(d.scope);
     }
+    /* v80: a discard watcher matches the DISCARDING player.
+       The "one or more" form additionally checks the batch's
+       precomputed filter counts (the batch fires only if it
+       contains a matching card); the per-card form was
+       already expanded to one record per matching card at
+       collection, so a scope hit is the whole test. */
+    case 'discard': {
+      if (!scopeHit(d.scope)) return false;
+      if (d.once) {
+        if (d.filter === 'land') return (evt.land || 0) > 0;
+        if (d.filter === 'nonland') return (evt.nonland || 0) > 0;
+        if (d.filter === 'creature') return (evt.creatureCards || 0) > 0;
+      }
+      return true;
+    }
+    /* v80: a sacrifice watcher matches the SACRIFICING
+       player; the type / subtype filter reads the sacrificed
+       card itself (evt.card, captured before it left). */
+    case 'sacrifice': {
+      if (!scopeHit(d.scope)) return false;
+      if (d.typeFilter && d.typeFilter !== 'permanent' &&
+          !new RegExp('\\b' + d.typeFilter + '\\b', 'i').test((evt.card && evt.card.typeLine) || '')) return false;
+      if (d.subtype && !playEventSubtypeHit(evt.card, d.subtype)) return false;
+      return true;
+    }
   }
   return false;
 }
@@ -13600,8 +13701,17 @@ function playCollectEventItems(G, evt, watchers) {
       };
       /* v73: a per-card mill watcher fires once per qualifying
          card in the mill (Glowing One gains 1 life per nonland
-         card), not once per mill action. */
-      const times = (evt.type === 'mill' && d.perCard) ? Math.max(0, d.nonlandOnly ? (evt.nonland || 0) : (evt.total || 0)) : 1;
+         card), not once per mill action. v80: the same
+         expansion for per-card DISCARD watchers, counting the
+         batch's cards that match the descriptor's filter. */
+      let times = 1;
+      if (evt.type === 'mill' && d.perCard) times = Math.max(0, d.nonlandOnly ? (evt.nonland || 0) : (evt.total || 0));
+      else if (evt.type === 'discard' && d.perCard) {
+        times = Math.max(0, !d.filter ? (evt.total || 0)
+          : d.filter === 'land' ? (evt.land || 0)
+          : d.filter === 'nonland' ? (evt.nonland || 0)
+          : (evt.creatureCards || 0));
+      }
       for (let ti = 0; ti < times; ti++) recs.push(rec);
     });
   });
@@ -13620,6 +13730,11 @@ function playQueueEventItems(G, recs) {
    mix several event sites; the active player's records go on
    first so the other player's resolve first. */
 function playProcessEvents(G) {
+  /* v80: pending discards become discard events first, so the
+     records turned into stack items below include any discard
+     watchers the batch fires (every resolver's closing sweep
+     comes through here). */
+  playFlushDiscardEvents(G);
   if (!G.evQueue || !G.evQueue.length) return;
   const recs = G.evQueue;
   G.evQueue = [];
@@ -13717,6 +13832,12 @@ function playApplyDiscard(G, handIdx) {
       pm.counters += nonland;
       playLog(G, cv.label + ': ' + pm.card.name + ' got ' + nonland + ' +1/+1 counter' + (nonland > 1 ? 's' : '') + ' from conniving.');
     });
+    /* v80: the discard instruction is complete — its watchers
+       go on the stack now and drain with everything else
+       (Doctor Doom's land watcher fires off his own connive
+       through exactly this line). */
+    playFlushDiscardEvents(G);
+    playProcessEvents(G);
     playResolveStack(G);
   }
   return true;
@@ -13767,6 +13888,7 @@ function playDescribeEffect(e) {
   if (e.kind === 'token') return 'create ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '');
   if (e.kind === 'counters') return 'put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '');
   if (e.kind === 'look' || e.kind === 'scry') return (e.kind === 'look' ? 'look at' : 'scry') + ' the top ' + e.n;
+  if (e.kind === 'surveil') return 'surveil ' + e.n; /* v80 */
   if (e.kind === 'lookland') return 'look at the top ' + e.n + ' — you may put a land from among them onto the battlefield tapped, the rest on the bottom';
   /* v68 effect kinds */
   if (e.kind === 'loselife') return (e.who === 'opponent' ? 'an opponent loses ' : e.who === 'each' ? 'each player loses ' : 'you lose ') + e.amount + ' life';
@@ -15163,7 +15285,9 @@ function playResolveTriggerEffects(G, item) {
     } else if (e.kind === 'sacrifice-self') {
       const src = P.battlefield.find(x => x.id === item.sourcePermId);
       if (src) {
-        playRemovePerm(G, item.who, src, 'graveyard');
+        /* v80: through the sacrifice funnel, so sacrifice
+           watchers see an effect sacrifice like a cost one. */
+        playSacrifice(G, item.who, src);
         playLog(G, item.label + ': ' + src.card.name + ' was sacrificed.');
       } else {
         playLog(G, item.label + ': the sacrifice could not happen — ' + item.sourceName + ' is already gone.');
@@ -15191,6 +15315,17 @@ function playResolveTriggerEffects(G, item) {
         playLog(G, item.label + ': look at the top ' + e.n + ' cards of your library — send any of them to the bottom, the rest stay on top.');
       } else {
         playLog(G, item.label + ': ' + P.name + ' looked at the top ' + e.n + ' cards of its library and kept the order.');
+      }
+    } else if (e.kind === 'surveil') {
+      /* v80: surveil — the look panel in bin mode: the human
+         taps cards for the GRAVEYARD and the rest stay on top
+         in their shown order (playApplyLook's surveil branch).
+         The AI resolves at once with its stated heuristic. */
+      if (item.who === 'you') {
+        G.pendingLook = { player: 'you', n: e.n, kind: 'surveil', cardName: item.sourceName };
+        playLog(G, item.label + ': surveil ' + e.n + ' — put any of them into your graveyard, the rest stay on top.');
+      } else {
+        playAiSurveil(G, item.who, e.n, item.label);
       }
     } else if (e.kind === 'lookland') {
       /* v76: look at the top N, MAY put a land from among them
@@ -15661,7 +15796,7 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover'].indexOf(effect.kind) >= 0) {
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover'].indexOf(effect.kind) >= 0) {
     /* v77: fight / bite / connive / divided resolve through the
        shared resolver like every other effect kind. A LINKED
        spell (multi) resolves its two halves in printed order
@@ -15881,14 +16016,29 @@ function playEndStep(G) {
 
 /* The cleanup step's removals (the discard to 7 happens just
    before this, inside the same step — see the turn flows). If a
-   state-based check ends the game here, playCheckEnd says so;
-   anything that would trigger FROM cleanup itself is not parsed
-   in this batch and stays a manual note on the card, as before. */
+   state-based check ends the game here, playCheckEnd says so.
+   v80: the cleanup discard DOES trigger discard watchers —
+   the real rule — so the batch is flushed and drained FIRST;
+   a watcher that pauses for the human returns the drain's
+   pause code and the turn flows hold the hand-off until it
+   settles (the G.aiCleanupPaused / G.humanCleanupPaused
+   continuations), exactly like an end-step trigger. The
+   removals run only once the stack is empty, as printed. */
 function playCleanupStep(G) {
   G.step = 'cleanup';
+  playFlushDiscardEvents(G);
+  playProcessEvents(G);
+  if (G.stack && G.stack.length) {
+    const r = playResolveStack(G);
+    /* 'done' is the drain's all-clear, not a pause — the
+       contract of this function is: a pause code, or null
+       when cleanup completed. */
+    if (r && r !== 'done') return r;
+  }
   playLog(G, 'Cleanup step — damage is removed and “until end of turn” effects end.');
   playCleanup(G);
   playCheckEnd(G);
+  return null;
 }
 
 /* The draw step: the active player draws (the first player skips
@@ -16188,8 +16338,8 @@ const PLAY_SAC_NOUNS = { creature: 'isCreature', artifact: 'isArtifact', enchant
    part of the cost is a shape this batch does not claim. */
 function playParseActivatedCost(costText) {
   const raw = String(costText || '').replace(/\s+/g, ' ').trim();
-  if (!raw || /\{E\}/i.test(raw) || /\{Q\}/i.test(raw)) return null; // energy / untap-symbol costs stay manual
-  const out = { manaCost: null, manaText: '', tapCost: false, sacrifice: null, discard: 0, payLife: 0, removeCounters: null, parts: [] };
+  if (!raw || /\{Q\}/i.test(raw)) return null; // the untap symbol stays manual (v80: {E} is claimed below — energy is a payable cost now)
+  const out = { manaCost: null, manaText: '', tapCost: false, sacrifice: null, discard: 0, payLife: 0, removeCounters: null, energy: 0, parts: [] };
   const chunks = raw.split(/,\s*/).map(s => s.trim()).filter(Boolean);
   if (!chunks.length) return null;
   for (let ci = 0; ci < chunks.length; ci++) {
@@ -16198,22 +16348,32 @@ function playParseActivatedCost(costText) {
     if (/^(\{[^}]+\}\s*)+$/.test(c)) {
       if (c.replace(/\s+/g, '') === '{T}') { out.tapCost = true; out.parts.push('Tap'); continue; }
       if (/\{T\}/.test(c)) return null; // a tap symbol glued to mana symbols is not a printed cost shape
+      /* v80: energy symbols are counted FIRST and stripped.
+         {E} is a real payable cost (spent from the v73 player
+         counter store), but it is not mana — playParseManaCost
+         would price it as 1 generic, the silent misprice the
+         strictness below exists to prevent. What remains after
+         stripping must be plain mana symbols. */
+      const eCount = (c.match(/\{E\}/gi) || []).length;
+      const manaChunk = c.replace(/\{E\}/gi, '').replace(/\s+/g, '');
+      if (eCount) { out.energy += eCount; out.parts.push('Pay ' + c.replace(/\s+/g, '')); }
+      if (!manaChunk) continue;
       /* strictness the spell-cost parser does not need but an
          ACTIVATED cost does: every symbol must be one the
          planner can actually pay — a phyrexian {G/P} or snow
          {S} symbol would otherwise be silently dropped and the
          ability undercharged, so the whole ability stays
          unclaimed instead */
-      const syms = c.match(/\{[^}]+\}/g) || [];
+      const syms = manaChunk.match(/\{[^}]+\}/g) || [];
       for (let si = 0; si < syms.length; si++) {
         if (syms[si] === '{0}') continue;
         const one = playParseManaCost(syms[si]);
         if (!one.generic && !one.pips.length && !one.x) return null;
       }
-      const mc = playParseManaCost(c);
+      const mc = playParseManaCost(manaChunk);
       if (out.manaCost) { out.manaCost.generic += mc.generic; out.manaCost.pips = out.manaCost.pips.concat(mc.pips); out.manaCost.x += mc.x; }
-      else { out.manaCost = mc; out.manaText = c.replace(/\s+/g, ''); }
-      out.parts.push('Pay ' + c.replace(/\s+/g, ''));
+      else { out.manaCost = mc; out.manaText = manaChunk; }
+      if (!eCount) out.parts.push('Pay ' + manaChunk);
       continue;
     }
     if ((m = c.match(/^sacrifice (this [a-z]+|another [a-z]+|an? [a-z]+|two [a-z]+s|three [a-z]+s)$/i))) {
@@ -16252,6 +16412,15 @@ function playParseActivatedCost(costText) {
       if (!n) return null;
       out.removeCounters = { n: n };
       out.parts.push('Remove ' + (n === 1 ? 'a' : n) + ' +1/+1 counter' + (n === 1 ? '' : 's'));
+      continue;
+    }
+    /* v80: the word form of an energy cost — "Pay {E}{E}"
+       (Longtusk Cub). The chunk must be exactly "Pay" followed
+       by energy symbols; any other worded cost stays manual. */
+    if ((m = c.match(/^pay ((?:\{E\}\s*)+)$/i))) {
+      const n = (m[1].match(/\{E\}/gi) || []).length;
+      out.energy += n;
+      out.parts.push('Pay ' + m[1].replace(/\s+/g, ''));
       continue;
     }
     return null; // any other cost shape: the ability stays manual
@@ -16386,7 +16555,7 @@ function playParseActivatedAbilities(card) {
    has not been used this turn, and the FULL cost can be paid
    exactly (the same planner that pays for spells decides the
    mana part). Pure check — nothing is tapped or paid. */
-function playActivatedOptions(G, who, pm, ctx) {
+function playActivatedOptions(G, who, pm, ctx, opts2) {
   const P = G.players[who];
   if (!P || !pm) return [];
   const inMain = G.active === who && (G.step === 'main1' || G.step === 'main2');
@@ -16404,6 +16573,13 @@ function playActivatedOptions(G, who, pm, ctx) {
       }
       if (ab.discard && P.hand.length < ab.discard) return false;
       if (ab.payLife && P.life < ab.payLife) return false;
+      /* v80: an energy cost needs the counters in the player's
+         store — energy is its own pool, never convertible to
+         or from mana. opts2.ignoreEnergy exists for the UI's
+         greyed-out button: it re-runs this same filter with
+         the energy gate lifted, proving energy is the ONLY
+         blocker before the shortfall is shown on the button. */
+      if (ab.energy && !(opts2 && opts2.ignoreEnergy) && playGetPlayerCounter(P, 'energy') < ab.energy) return false;
       if (ab.removeCounters && (pm.counters || 0) < ab.removeCounters.n) return false;
       /* v74: a −N loyalty ability needs N loyalty on the walker
          to pay (a +N or 0 ability is always payable). */
@@ -16461,6 +16637,10 @@ function playActivateAbility(G, who, permId, idx, opts) {
       return { ok: false, reason: 'That ability needs ' + ab.discard + ' card' + (ab.discard > 1 ? 's' : '') + ' discarded from your hand.' };
   }
   if (ab.payLife && P.life < ab.payLife) return { ok: false, reason: 'Not enough life to pay ' + ab.payLife + ' life.' };
+  /* v80: an energy cost is validated up front like every other
+     cost part — a refused activation pays nothing at all. */
+  if (ab.energy && playGetPlayerCounter(P, 'energy') < ab.energy)
+    return { ok: false, reason: pm.card.name + '’s ability costs ' + ab.energy + ' energy — ' + (who === 'you' ? 'you have' : P.name + ' has') + ' ' + playGetPlayerCounter(P, 'energy') + '.' };
   if (ab.removeCounters && (pm.counters || 0) < ab.removeCounters.n)
     return { ok: false, reason: pm.card.name + ' does not have ' + ab.removeCounters.n + ' +1/+1 counter' + (ab.removeCounters.n > 1 ? 's' : '') + ' to remove.' };
   /* v74: a −N loyalty cost needs the loyalty on the walker
@@ -16481,6 +16661,12 @@ function playActivateAbility(G, who, permId, idx, opts) {
     payDesc = pay.desc;
   }
   if (ab.payLife) playLoseLife(G, who, ab.payLife);
+  /* v80: energy is spent only after the mana payment has
+     succeeded, so a mana refusal never spends energy either. */
+  if (ab.energy) {
+    const leftE = playRemovePlayerCounter(G, who, 'energy', ab.energy);
+    playLog(G, P.name + ' paid ' + ab.energy + ' energy (' + leftE + ' left).');
+  }
   /* v74: the loyalty cost is paid on activation — +N adds
      counters, −N removes them. A walker that pays itself to 0
      loyalty is swept to the graveyard when the ability's
@@ -16493,14 +16679,21 @@ function playActivateAbility(G, who, permId, idx, opts) {
   }
   if (ab.removeCounters) pm.counters -= ab.removeCounters.n;
   if (discardIdxs) {
+    /* v80: discarding to pay a cost IS discarding — it routes
+       through playDiscard (the "to pay for" wording rides the
+       why suffix), so discard watchers see it like any other
+       discard. The batch flushes when the ability's own
+       resolution sweep processes events. */
     discardIdxs.sort((a, b) => b - a).forEach(i => {
-      const c = P.hand.splice(i, 1)[0];
-      if (c) { P.graveyard.push(c); playLog(G, P.name + ' discarded ' + c.name + ' to pay for ' + pm.card.name + '’s ability.'); }
+      playDiscard(G, who, i, ' to pay for ' + pm.card.name + '’s ability.');
     });
   }
   if (victim) {
     const vname = victim.card.name;
-    playRemovePerm(G, who, victim, 'graveyard');
+    /* v80: a sacrifice COST goes through playSacrifice, so
+       sacrifice watchers see it (Clue tokens included — the
+       victim is the permanent itself there). */
+    playSacrifice(G, who, victim);
     playLog(G, P.name + ' sacrificed ' + vname + ' to pay for ' + pm.card.name + '’s ability.');
   }
   if (ab.oncePerTurn) { pm.abUsed = pm.abUsed || {}; pm.abUsed[idx] = playTurnStamp(G); }
@@ -16574,7 +16767,7 @@ function playAiPreCombatPumps(G) {
   const P = G.players[who];
   P.battlefield.filter(pm => playCanAttack(pm)).forEach(pm => {
     const opts = playActivatedOptions(G, who, pm, 'combat');
-    const pump = opts.find(o => !o.ab.tapCost && !o.ab.sacrifice && !o.ab.discard && !o.ab.payLife && !o.ab.removeCounters &&
+    const pump = opts.find(o => !o.ab.tapCost && !o.ab.sacrifice && !o.ab.discard && !o.ab.payLife && !o.ab.removeCounters && !o.ab.energy &&
       o.ab.effects.length === 1 && o.ab.effects[0].kind === 'pump' && o.ab.effects[0].target === 'self');
     if (pump) playActivateAbility(G, who, pm.id, pump.idx, {});
   });
@@ -17010,6 +17203,27 @@ function playRefreshEquip(G) {
      that keeps equipment bonuses current now keeps anthems,
      group grants and conditional buffs current too. */
   playRefreshStatics(G);
+}
+
+/* v80: THE sacrifice funnel — the only way a permanent is
+   sacrificed. Sacrifice-event records are collected against
+   the watchers as they stand BEFORE the permanent leaves
+   (inside a death sweep that is the sweep's own snapshot, so
+   simultaneous sacrifices see each other, like deaths), then
+   the removal itself runs through playRemovePerm, which
+   queues its own leaves/dies records after — the sacrifice
+   trigger was caused first, so it is collected first.
+   Exactly three call sites are sacrifices: an activated
+   ability's sacrifice cost (a Clue's self-sacrifice
+   included), the sacrifice-this effect, and a Saga's final
+   chapter. Destroy / exile / bounce effects, totem-armor
+   destruction, battle defeat and aura fall-off are NOT
+   sacrifices and never come through here. */
+function playSacrifice(G, who, pm) {
+  const watchers = G._sweepWatchers || playEventWatchers(G);
+  playQueueEventItems(G, playCollectEventItems(G,
+    { type: 'sacrifice', who: who, pm: pm, card: pm.card, power: playEffPower(pm) }, watchers));
+  playRemovePerm(G, who, pm, 'graveyard');
 }
 
 /* The one way a permanent leaves the battlefield. Attachments fall
@@ -17550,9 +17764,11 @@ function playEnterPermanent(G, who, card, target, xValue) {
     } else if (e.kind === 'counters' && e.target === 'self') {
       pm.counters += e.n;
       playLog(G, card.name + ' put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on itself as it entered.');
-    } else if ((e.kind === 'look' || e.kind === 'scry') && triggerEffects.some(x => x.kind === 'look' || x.kind === 'scry')) {
+    } else if ((e.kind === 'look' || e.kind === 'scry' || e.kind === 'surveil') && triggerEffects.some(x => x.kind === 'look' || x.kind === 'scry' || x.kind === 'surveil')) {
       /* a second look/scry in the same trigger stays folded into
-         the first, as before */
+         the first, as before (v80: surveil joins the fold group
+         — two top-of-library pauses in one trigger would
+         overwrite each other) */
     } else {
       triggerEffects.push(e);
     }
@@ -18007,7 +18223,10 @@ function playSweepDeaths(G) {
           const onStack = (G.stack || []).some(it => it.chapter != null && it.sourcePermId === pm.id);
           if (onStack) return;
           playLog(G, pm.card.name + '’s final chapter is complete — the Saga is sacrificed.');
-          playRemovePerm(G, who, pm, 'graveyard');
+          /* v80: a Saga's end IS a sacrifice (the card says
+             so) — through the funnel, on the sweep's watcher
+             snapshot. */
+          playSacrifice(G, who, pm);
           removedAny = true;
         });
       /* v78: a battle at 0 defense is DEFEATED — the
@@ -18310,15 +18529,56 @@ function playApplyLookLand(G) {
   return true;
 }
 
+/* v80: the AI's surveil, resolved at once with the stated
+   heuristic: bin a land when it already holds four or more
+   lands across hand and battlefield (it does not need
+   another), and bin a nonland card of mana value 6 or more in
+   the first three turns (it cannot cast it soon); keep
+   everything else on top in its shown order. Binned cards go
+   to the graveyard but are NOT milled — surveil is its own
+   action, so mill watchers do not fire for them. */
+function playAiSurveil(G, who, n, label) {
+  const P = G.players[who];
+  const shown = playPeekTop(G, who, n);
+  if (!shown.length) return;
+  const landsHeld = P.hand.filter(c => c.isLand).length + P.battlefield.filter(pm => pm.card.isLand).length;
+  const binned = [], kept = [];
+  shown.forEach(c => {
+    if ((c.isLand && landsHeld >= 4) || (!c.isLand && (c.cmc || 0) >= 6 && (G.turn || 1) <= 3)) binned.push(c);
+    else kept.push(c);
+  });
+  P.library.splice(Math.max(0, P.library.length - shown.length), shown.length);
+  P.library = P.library.concat(kept.slice().reverse());
+  binned.forEach(c => P.graveyard.push(c));
+  playLog(G, (label ? label + ': ' : '') + P.name + ' surveilled ' + shown.length + ' card' + (shown.length > 1 ? 's' : '') +
+    (binned.length ? ' and put ' + binned.map(c => c.name).join(', ') + ' into its graveyard.' : ' and kept them all on top.'));
+}
+
 /* Finish a pending look/scry: bottomPositions are indices into the
    playPeekTop display order (0 = the top card). Bottomed cards go
-   under the whole library; the rest stay on top in the same order. */
+   under the whole library; the rest stay on top in the same order.
+   v80: a pending SURVEIL (pend.kind === 'surveil') sends the
+   marked cards to the graveyard instead of the bottom — the
+   rest still stay on top in their shown order (the stated
+   simple model: no reordering UI). */
 function playApplyLook(G, bottomPositions) {
   const pend = G.pendingLook;
   if (!pend) return false;
   const P = G.players[pend.player];
   const shown = playPeekTop(G, pend.player, pend.n);
   const bottomSet = new Set(bottomPositions || []);
+  if (pend.kind === 'surveil') {
+    const binned = [], kept = [];
+    shown.forEach((c, i) => { if (bottomSet.has(i)) binned.push(c); else kept.push(c); });
+    P.library.splice(Math.max(0, P.library.length - shown.length), shown.length);
+    P.library = P.library.concat(kept.slice().reverse());
+    binned.forEach(c => P.graveyard.push(c));
+    G.pendingLook = null;
+    playLog(G, P.name + ' surveilled ' + shown.length + ' card' + (shown.length > 1 ? 's' : '') +
+      (binned.length ? ': put ' + binned.map(c => c.name).join(', ') + ' into the graveyard' + (kept.length ? ', kept ' + kept.length + ' on top.' : '.') : ' and kept them all on top.'));
+    playResolveStack(G);
+    return true;
+  }
   const bottomed = [], kept = [];
   shown.forEach((c, i) => { if (bottomSet.has(i)) bottomed.push(c); else kept.push(c); });
   P.library.splice(Math.max(0, P.library.length - shown.length), shown.length);
@@ -18683,10 +18943,52 @@ function playCleanup(G) {
   playRefreshStatics(G);
 }
 
-function playDiscard(G, who, handIdx) {
+/* v80: discard-event batching. Every discard through
+   playDiscard is noted into a per-player batch, with the
+   watcher snapshot taken at the batch's first discard;
+   playFlushDiscardEvents turns each batch into ONE discard
+   event for the v68 framework — "one or more" watchers fire
+   once per batch, per-card watchers expand per matching card
+   at collection (playCollectEventItems). Flush points:
+   playProcessEvents (every resolver's closing sweep),
+   playApplyDiscard (a completed discard instruction),
+   playCleanupStep (the cleanup discard), and a flush-only
+   note in playActivateAbility (a cost discard's watchers ride
+   the ability's own resolution sweep, like cost sacrifices).
+   Discards from separate instructions that meet no flush
+   point between them merge into one batch — the same rhythm
+   the sweep gives simultaneous deaths. */
+function playNoteDiscard(G, who, card) {
+  if (!G._discardAcc) G._discardAcc = { you: null, ai: null };
+  if (!G._discardAcc[who]) G._discardAcc[who] = { cards: [], watchers: playEventWatchers(G) };
+  G._discardAcc[who].cards.push(card);
+}
+
+function playFlushDiscardEvents(G) {
+  const acc = G._discardAcc;
+  if (!acc) return;
+  ['you', 'ai'].forEach(who => {
+    const slot = acc[who];
+    if (!slot || !slot.cards.length) return;
+    acc[who] = null;
+    const cards = slot.cards;
+    playQueueEventItems(G, playCollectEventItems(G, {
+      type: 'discard', who: who, cards: cards, total: cards.length,
+      land: cards.filter(c => c.isLand).length,
+      nonland: cards.filter(c => !c.isLand).length,
+      creatureCards: cards.filter(c => c.isCreature).length
+    }, slot.watchers));
+  });
+}
+
+/* Discard one hand card (handIdx) to the graveyard. The
+   optional `why` replaces the log line's ending — the
+   activated-cost path keeps its printed " to pay for …"
+   wording through it; without it the line is unchanged. */
+function playDiscard(G, who, handIdx, why) {
   const P = G.players[who];
   const c = P.hand.splice(handIdx, 1)[0];
-  if (c) { P.graveyard.push(c); playLog(G, P.name + ' discarded ' + c.name + '.'); playRefreshStatics(G); /* v76: graveyard / hand counts track the discard */ }
+  if (c) { P.graveyard.push(c); playLog(G, P.name + ' discarded ' + c.name + (why || '.')); playNoteDiscard(G, who, c); playRefreshStatics(G); /* v76: graveyard / hand counts track the discard */ }
 }
 
 function playCheckEnd(G) {
@@ -19103,7 +19405,7 @@ function playAiRunTurn(G) {
    waiting on its target / a look (G.aiEndPaused; call again once
    the stack settles), otherwise 'done'. */
 function playAiFinishTurn(G) {
-  if (!G.winner && !G.aiEndPaused && !G.aiMain2Paused) {
+  if (!G.winner && !G.aiEndPaused && !G.aiMain2Paused && !G.aiCleanupPaused) {
     G.step = 'main2';
     playLog(G, 'Second main phase.');
     playAiMain(G, 'ai');
@@ -19116,7 +19418,13 @@ function playAiFinishTurn(G) {
     if (playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   }
   G.aiEndPaused = false;
-  if (!G.winner) {
+  if (!G.winner && G.aiCleanupPaused) {
+    /* v80: resuming after a cleanup discard watcher settled —
+       finish the cleanup step (its drain continues), then end
+       the turn as usual. */
+    G.aiCleanupPaused = false;
+    if (playCleanupStep(G)) { G.aiCleanupPaused = true; return 'paused'; }
+  } else if (!G.winner) {
     G.step = 'cleanup';
     const P = G.players.ai;
     while (P.hand.length > 7) {
@@ -19124,7 +19432,10 @@ function playAiFinishTurn(G) {
       if (idx < 0) idx = P.hand.reduce((bi, c, i) => (c.cmc > P.hand[bi].cmc ? i : bi), 0);
       playDiscard(G, 'ai', idx);
     }
-    playCleanupStep(G);
+    /* v80: the AI's cleanup discard can fire a HUMAN discard
+       watcher that needs a choice — hold the turn hand-off
+       until it settles (playAfterStack resumes from here). */
+    if (playCleanupStep(G)) { G.aiCleanupPaused = true; return 'paused'; }
   } else {
     playCleanup(G);
   }
@@ -19762,12 +20073,18 @@ function renderPlayLook() {
     box.hidden = false;
     return;
   }
+  /* v80: a surveil reuses this panel in bin mode — the marked
+     cards go to the GRAVEYARD, not the bottom (playApplyLook's
+     surveil branch), and the wording says so. */
+  const surveilMode = G.pendingLook.kind === 'surveil';
   box.innerHTML = '<p><strong>' + esc(G.pendingLook.cardName) + '</strong> — the top ' + cards.length + ' cards of your library. ' +
-    'Tap any you want on the <strong>bottom</strong>; the rest stay on top in this order.</p>' +
+    (surveilMode
+      ? 'Surveil: tap any you want in your <strong>graveyard</strong>; the rest stay on top in this order.</p>'
+      : 'Tap any you want on the <strong>bottom</strong>; the rest stay on top in this order.</p>') +
     '<div class="play-row">' + cards.map((c, i) =>
       '<button type="button" class="play-tile play-hand-tile' + (playUI.lookBottom.has(i) ? ' sel' : '') + '" data-pact="look" data-idx="' + i + '">' +
       playTileArt(c) +
-      '<span class="play-tile-label">' + esc(c.name) + (playUI.lookBottom.has(i) ? ' · → bottom' : ' · stays on top') + '</span></button>'
+      '<span class="play-tile-label">' + esc(c.name) + (playUI.lookBottom.has(i) ? (surveilMode ? ' · → graveyard' : ' · → bottom') : ' · stays on top') + '</span></button>'
     ).join('') + '</div>' +
     '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="look-done">Done</button></div>';
   box.hidden = false;
@@ -19972,9 +20289,24 @@ function renderPlay() {
    with the reason on screen instead of silence. */
 function playAbilityButtonsHtml(G, pm, ctx) {
   const opts = playActivatedOptions(G, 'you', pm, ctx);
-  if (!opts.length) return '';
-  return opts.map(o => '<button type="button" class="btn btn-accent" data-pact="btn" data-act="activate" data-pid="' + pm.id + '" data-aidx="' + o.idx + '">' +
+  let html = opts.map(o => '<button type="button" class="btn btn-accent" data-pact="btn" data-act="activate" data-pid="' + pm.id + '" data-aidx="' + o.idx + '">' +
     esc(o.ab.label) + (o.ab.partial ? ' <span class="muted">(partly manual)</span>' : '') + '</button>').join('');
+  /* v80: an ability blocked ONLY by energy still shows —
+     disabled, with the shortfall written on it — so a cost
+     short on energy says so on screen instead of the ability
+     silently vanishing (the v71 rule). "Only" is proven, not
+     assumed: the same options filter with the energy gate
+     lifted (ignoreEnergy) must offer it. */
+  const haveE = playGetPlayerCounter(G.players.you, 'energy');
+  if (haveE >= 0) {
+    const offered = new Set(opts.map(o => o.idx));
+    playActivatedOptions(G, 'you', pm, ctx, { ignoreEnergy: true }).forEach(o => {
+      if (offered.has(o.idx) || !o.ab.energy || haveE >= o.ab.energy) return;
+      html += '<button type="button" class="btn" disabled>' + esc(o.ab.label) +
+        ' <span class="muted">(needs ' + o.ab.energy + ' energy — you have ' + haveE + ')</span></button>';
+    });
+  }
+  return html;
 }
 
 /* v70: finish collecting an activated ability's choices and use
@@ -20389,11 +20721,16 @@ function playRunAiTurn() {
 }
 
 /* v66: the human's cleanup step (any discard already happened in
-   the discard step just before), then the AI's whole turn. */
+   the discard step just before), then the AI's whole turn.
+   v80: the cleanup step can pause on a discard watcher that
+   needs a choice — the AI's turn starts only once it settles
+   (playAfterStack sees G.humanCleanupPaused and re-enters
+   here; the step's drain simply continues). */
 function playFinishHumanTurn() {
   const G = playUI.game;
   if (!G || G.winner) { renderPlay(); return; }
-  playCleanupStep(G);
+  if (playCleanupStep(G)) { G.humanCleanupPaused = true; renderPlay(); return; }
+  G.humanCleanupPaused = false;
   if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
   playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null; playUI.modeCast = null;
@@ -20448,6 +20785,12 @@ function playAfterStack() {
      triggers — resume into its end step. */
   if (G.aiMain2Paused) { playAiFinishTurn(G); renderPlay(); return; }
   if (G.aiEndPaused) { playAiFinishTurn(G); renderPlay(); return; }
+  /* v80: the AI's cleanup paused on one of your discard
+     watchers — resume its turn end now that it settled. */
+  if (G.aiCleanupPaused) { playAiFinishTurn(G); renderPlay(); return; }
+  /* v80: YOUR cleanup paused on a discard watcher — finish
+     ending your turn (the AI's turn follows inside). */
+  if (G.humanCleanupPaused) { playFinishHumanTurn(); return; }
   if (G.aiStage) { playRunAiTurn(); return; }
   const cont = playUI.afterStack;
   playUI.afterStack = null;
