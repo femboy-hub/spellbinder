@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v86'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v87'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -11884,6 +11884,10 @@ function playNormalizeCard(raw) {
      the permanent on the battlefield is the front face). */
   norm.isBattle = /\bBattle\b/.test(typeLine);
   norm.isSiege = norm.isBattle && /\bSiege\b/.test(typeLine);
+  /* v87: a Control Point is the playtest battles' subtype —
+     its defeat rider (exile it, return it under the
+     DEFEATER's control) is claimed in playDefeatBattle. */
+  norm.isControlPoint = norm.isBattle && /\bControl Point\b/.test(typeLine);
   /* v79: a Duskmourn Room — an enchantment split card whose
      type line names Room. The whole card carries the flag (for
      the cast chooser and the classifier); each FACE carries it
@@ -12444,8 +12448,43 @@ function playParseLinkedFight(card, text) {
   return out;
 }
 
+/* v87: SPELL-SIDE FORAGE — a spell whose first line makes
+   foraging an ADDITIONAL COST of casting it ("As an
+   additional cost to cast this spell, forage." / "…, forage
+   or pay {B}." — Feed the Cycle, the corpus's only such
+   spell). Returns { payAlt } (payAlt null when no alternative
+   is printed) or null. The forage itself is collected in
+   playCast, before the spell goes on the stack; the printed
+   alternative merges into the mana cost there. */
+function playParseSpellForage(card) {
+  if (!card || !card.oracleText) return null;
+  const firstLine = String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n')
+    .map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean)[0] || '';
+  const m = firstLine.match(/^as an additional cost to cast this spell, forage(?: or pay (\{[^}]*\}(?:\{[^}]*\})*))?\.?$/i);
+  if (!m) return null;
+  let payAlt = null, payAltText = '';
+  if (m[1]) {
+    payAltText = m[1].replace(/\s+/g, '');
+    payAlt = playParseManaCost(payAltText);
+    if (!payAlt || payAlt.x > 0) return null;
+  }
+  return { payAlt: payAlt, payAltText: payAltText };
+}
+
 function playParseEffect(card) {
   if (!card || card.isLand || card.isCreature || card.isSplit) return { kind: 'none' }; // v70: a split card is parsed per face
+  /* v87: a spell-side forage line is a COST, not an effect —
+     it is stripped before the body is read and carried on
+     the descriptor as forageCost, so the body parses on its
+     own merits (Feed the Cycle's destroy reads clean) and
+     playCast collects the forage as the spell is cast. */
+  const forage87 = playParseSpellForage(card);
+  if (forage87) {
+    const clone87 = Object.assign({}, card, { oracleText: String(card.oracleText).replace(/^as an additional cost to cast this spell, forage(?: or pay \{[^}]*\}(?:\{[^}]*\})*)?\.?\s*/im, '') });
+    const eff87 = playParseEffect(clone87);
+    eff87.forageCost = forage87;
+    return eff87;
+  }
   /* v74: a planeswalker's printed text is its LOYALTY lines
      (a "+1: … deals 2 damage" line is NOT the walker dealing
      damage as it is cast) and an aura's job is attaching —
@@ -12525,7 +12564,7 @@ function playParseEffect(card) {
      rider treatment proliferate / investigate get. v80: a
      surveil clause can be a spell's whole job too (Consider),
      with the same draw rider ("Surveil 1. Draw a card."). */
-  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'eachdamage' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate' || clauseEff.kind === 'sacrifice-each' || clauseEff.kind === 'sacrifice-pick' || clauseEff.kind === 'discard' || clauseEff.kind === 'transform')) {
+  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'eachdamage' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate' || clauseEff.kind === 'sacrifice-each' || clauseEff.kind === 'sacrifice-pick' || clauseEff.kind === 'discard' || clauseEff.kind === 'transform' || clauseEff.kind === 'daynight')) { /* v87: daynight joins the clause kinds */
     const restTxt = text.slice(first.length).trim();
     const drawM = (clauseEff.kind === 'divided' || clauseEff.kind === 'surveil') ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
     if (drawM) clauseEff.after = [{ kind: 'draw', n: playNumWord(drawM[1]) || 1 }];
@@ -12682,7 +12721,22 @@ function playParseEtb(card) {
     }
   } else if (!/enters(?: the battlefield)? with [^.]*?\+1\/\+1 counters?[^.]*?\bfor each\b/i.test(text)) {
     m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?/i);
-    if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'counters-self', n: n }); }
+    if (m) {
+      const n = playNumWord(m[1]);
+      if (n) {
+        /* v87: a LEADING kicked condition ("If this creature
+           was kicked, it enters with two +1/+1 counters on
+           it." — Phyrexian Scuta) governs the whole sentence:
+           flag the counters kickCond, like the trailing form
+           above, so they land only on a kicked cast. (While
+           the dash kicker stayed unclaimed the sentence was
+           unreachable as a kick; with it claimed in v87 the
+           condition has to be honoured.) */
+        const frag87 = text.slice(0, m.index).split('. ').pop().replace(/^\([^)]*\)\s*/, '').trim();
+        if (/^if (?:it|this creature|this permanent) was kicked,?\s*(?:it\s*)?$/i.test(frag87)) effects.push({ kind: 'counters-self', n: n, kickCond: true });
+        else effects.push({ kind: 'counters-self', n: n });
+      }
+    }
   }
   /* v67: sentence-split PER LINE of the raw text. A keyword line
      ("Deathtouch") carries no period, so splitting the collapsed
@@ -12719,6 +12773,38 @@ function playParseEtb(card) {
     if (subjRe.test(cand.trim())) { s = cand; sIdx = i; break; }
   }
   if (!s) return effects;
+  /* v87: the "you may forage" reflexive ETB (Bushy Bodyguard,
+     Treetop Sentries, Curious Forager) — claimed BEFORE the
+     optional bail below, because this one "you may" the game
+     DOES run: as a choice at resolution (playResolveTrigger-
+     Effects' mayforage case — a prompt for the human, never
+     auto-yes). The shape is exact: the enters sentence is
+     precisely "…, you may forage." and the NEXT sentence is
+     its rider — "If you do, …" (effects through the shared
+     vocabulary, whole-clause) or "When you do, return target
+     … card from your graveyard to your hand" (the reanimation
+     pick, dest hand). Anything else — a rider the vocabulary
+     cannot read whole — falls through to the bail and stays
+     manual, exactly as before. */
+  if (/^when .+ enters, you may forage\.?$/i.test(s.trim())) {
+    const nxt87 = (sentences[sIdx + 1] || '').trim();
+    const mIf87 = nxt87.match(/^if you do,?\s+(.+?)\.?$/i);
+    const mWhen87 = nxt87.match(/^when you do,?\s+return target ([a-z ]+?) cards? from (your|a) graveyard to (the battlefield|your hand)\.?$/i);
+    let then87 = null;
+    if (mWhen87) {
+      const spec87 = /^permanent$/i.test(mWhen87[1].trim())
+        ? { types: ['isCreature', 'isArtifact', 'isEnchantment', 'isLand', 'isPlaneswalker', 'isBattle'], subtypes: [], historic: false }
+        : playParseGraveSpec(mWhen87[1]);
+      if (spec87) then87 = [{ kind: 'reanimate', spec: spec87, graveScope: mWhen87[2].toLowerCase(), dest: mWhen87[3].toLowerCase() === 'the battlefield' ? 'battlefield' : 'hand' }];
+    } else if (mIf87) {
+      const t87 = playParseTriggerEffectText(mIf87[1].trim());
+      if (t87) {
+        const filler87 = t87.rest.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
+        if (filler87.length <= 3) then87 = [t87.effect];
+      }
+    }
+    if (then87) { effects.push({ kind: 'mayforage', then: then87 }); return effects; }
+  }
   if (/you may/i.test(s)) return effects; // optional triggers stay manual
   /* v84: a kicked enters trigger — "When this creature enters,
      if it was kicked, …". The clause sits INSIDE the sentence;
@@ -13075,6 +13161,19 @@ function playParseTriggerEffectText(clause) {
   };
   let m = s.match(/look at the top (\d+|a|an|one|two|three|four|five) cards? of your library/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'look', n: n }); }
+  /* v87: DAY / NIGHT SETTERS (the Celestus class, deferred at
+     v83) — "it becomes day / night" is an effect now: it starts
+     or switches the v83 tracking through playSetDayNight, which
+     flips daybound / nightbound permanents with the change and
+     fires the day/night-change watchers. The Celestus TOGGLE
+     ("If it's night, it becomes day. Otherwise, it becomes
+     night.") spans two printed sentences and is claimed whole,
+     ahead of the plain form, so neither half is ever read
+     alone. */
+  m = s.match(/if it'?s night, it becomes day\.?\s*otherwise, it becomes night/i);
+  if (m) take(m, { kind: 'daynight', set: 'toggle' });
+  m = s.match(/\bit becomes (day|night)\b/i);
+  if (m) take(m, { kind: 'daynight', set: m[1].toLowerCase() });
   m = s.match(/\bscry (\d+|one|two|three|four|five)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'scry', n: n }); }
   /* v80: surveil joins the vocabulary here, so ETBs (their own
@@ -13664,6 +13763,14 @@ function playParseStepTrigger(card) {
     let condM = clause.match(/^if no spells were cast last turn,\s*/i);
     if (condM) { cond = 'noSpellsLastTurn'; clause = clause.slice(condM[0].length); }
     else { condM = clause.match(/^if a player cast two or more spells last turn,\s*/i); if (condM) { cond = 'twoSpellsLastTurn'; clause = clause.slice(condM[0].length); } }
+    /* v87: Tovolar's pack condition — "if you control three or
+       more Wolves and/or Werewolves, it becomes night" — is a
+       board count this game checks exactly, so it joins the
+       honest intervening-ifs as cond 'wolves3' (checked in
+       playCollectStepTriggers against the controller's real
+       battlefield). The transform sentence that follows it is
+       a separate continuation and stays a named note. */
+    if (!cond) { condM = clause.match(/^if you control three or more wolves and\/or werewolves,\s*/i); if (condM) { cond = 'wolves3'; clause = clause.slice(condM[0].length); } }
     /* v86: a self-transform printed with the card's own NAME
        ("…transform Ulrich of the Krallenhorde", "…transform
        Ulrich" on the back face) reads as the pronoun form the
@@ -13679,6 +13786,18 @@ function playParseStepTrigger(card) {
     }
     const parts = [];
     const addSentence = (sent, clauseText) => {
+      /* v87: "you may forage" as a step trigger's whole clause
+         (Corpseberry Cultivator, at the beginning of combat)
+         is claimed as the mayforage effect — the may is the
+         player's choice AT RESOLUTION (a prompt for the
+         human, never auto-yes), which is exactly what the
+         effect kind means; it is not the optional-note path
+         below. */
+      if (/^you may forage\.?$/i.test(clauseText.trim())) {
+        const mf87 = { kind: 'mayforage', then: [] };
+        parts.push({ sentence: sent, effect: mf87, effects: [mf87], partial: false });
+        return;
+      }
       if (/^you may\b/i.test(clauseText) || /\byou may\b/i.test(sent) && parts.length === 0) {
         parts.push({ sentence: sent, effect: null, partial: false, optional: true });
         return;
@@ -13884,7 +14003,10 @@ const PLAY_EVENT_LABELS = {
   cycle: 'cycle', cycleOrDiscard: 'cycle-or-discard',
   /* v86: conniving, being dealt damage (the enrage family),
      and being turned face up — the watchers batch. */
-  connive: 'connive', dealtDamage: 'dealt-damage', faceup: 'turned-face-up'
+  connive: 'connive', dealtDamage: 'dealt-damage', faceup: 'turned-face-up',
+  /* v87: foraging (Corpseberry Cultivator's watcher) and the
+     day/night change itself (the Celestus class of watchers). */
+  forage: 'forage', daynight: 'day-becomes-night'
 };
 
 function playEventSubtypeHit(card, subtype) {
@@ -14148,6 +14270,19 @@ function playParseEventSentence(card, s) {
      zone condition ("…if this creature is in your graveyard" —
      Infesting Radroach) is NOT claimed: its subject is not on
      the battlefield, so no watcher could ever see it honestly. */
+  /* v87: FORAGE watchers (Corpseberry Cultivator: "Whenever you
+     forage, …"). The event's actor is the foraging player; every
+     forage payment in the game — an activated cost (v81), a
+     spell's additional cost, a kicker / cycling component, or a
+     "you may forage" rider the player took — emits it through
+     the one payment helper (playPayForage87). */
+  else if ((m = s.match(/^when(?:ever)? you forage\b/i))) d = { event: 'forage', scope: 'yours' };
+  /* v87: DAY / NIGHT change watchers (the Celestus class:
+     "Whenever day becomes night or night becomes day, …"). The
+     change has no single actor, so playSetDayNight emits one
+     record per player and the 'yours' scope matches each
+     watcher's own controller, exactly as printed. */
+  else if ((m = s.match(/^when(?:ever)? day becomes night or night becomes day\b/i))) d = { event: 'daynight', scope: 'yours' };
   else if ((m = s.match(/^when(?:ever)? one or more nonland cards are milled\b/i))) d = { event: 'mill', scope: 'any', once: true, nonlandOnly: true };
   else if ((m = s.match(/^when(?:ever)? (a player|an opponent|you) mills? (?:an? |one or more )?(nonland )?cards?\b/i))) {
     if (/if this/i.test(s)) return null;
@@ -14229,6 +14364,8 @@ function playParseEventSentence(card, s) {
      the same honesty rule — a watcher sentence whose effect
      the vocabulary cannot run at all is partial, never auto. */
   if ((d.event === 'connive' || d.event === 'dealtDamage' || d.event === 'faceup') && !d.effects.length && !d.optional) d.partial = true;
+  /* v87: the forage / day-night watchers join the same rule. */
+  if ((d.event === 'forage' || d.event === 'daynight') && !d.effects.length && !d.optional) d.partial = true;
   /* v86: in a TURNED-FACE-UP watcher sentence, the printed
      "it" of the effect clause is the FLIPPED permanent, not
      the watcher (Secret Plans is an enchantment; Salt Road
@@ -14403,6 +14540,12 @@ function playEventMatches(d, C, W, evt) {
        conniving creature itself rides the event as its
        subject, for "that creature" effects. */
     case 'connive': return scopeHit(d.scope);
+    /* v87: a forage watcher matches the FORAGING player; a
+       day/night watcher matches on the per-player record
+       playSetDayNight emits (evt.who is the watcher's own
+       controller for that record, so 'yours' is the whole
+       test, exactly as printed). */
+    case 'forage': case 'daynight': return scopeHit(d.scope);
     /* v86: a dealt-damage watcher (the enrage family) matches
        like a dies watcher — self, host, another, subtype,
        scope — against the creature that was dealt the damage
@@ -14740,6 +14883,9 @@ function playDescribeEffect(e) {
   if (e.kind === 'counters-minus') return 'put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + (e.target === 'creature' ? ' on a creature' : '');
   if (e.kind === 'sacrifice-self') return 'sacrifice this permanent';
   if (e.kind === 'transform') return e.target === 'creature' ? 'transform ' + (e.upTo ? 'up to one ' : '') + 'target ' + (e.subtype ? e.subtype + ' ' : '') + 'creature' + (e.ownOnly ? ' you control' : '') + ' to its other face' : 'transform this permanent to its other face'; /* v83 self form; v86 targeted form */
+  /* v87: the day/night setter and the may-forage choice. */
+  if (e.kind === 'daynight') return e.set === 'toggle' ? 'it becomes day if it is night, and night otherwise' : 'it becomes ' + e.set;
+  if (e.kind === 'mayforage') return 'you may forage' + ((e.then && e.then.length) ? ' — if you do, ' + e.then.map(playDescribeEffect).join(', then ') : '');
   /* v82: the edict family and the controller's own sacrifice pick. */
   if (e.kind === 'sacrifice-each') return (e.who === 'each' ? 'each player sacrifices ' : 'each opponent sacrifices ') + playSpecNoun(e.spec) + (e.qualifier ? ' with the ' + (e.qualifier === 'cmc' ? 'greatest mana value' : 'greatest ' + e.qualifier) : ''); /* v86: the qualified form names its bar */
   if (e.kind === 'sacrifice-pick') return 'sacrifice ' + playSpecNoun(e.spec);
@@ -15366,6 +15512,7 @@ function playDealDamageFrom(G, who, srcPm, srcCard, target, amount, label) {
        pays out: the source DID deal damage. The death sweep
        reads defense 0 as defeated. */
     pm.defense = Math.max(0, (pm.defense || 0) - amount);
+    if (amount > 0) pm.defeater = who; /* v87: a Control Point's rider needs the player who defeated it */
     playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + pm.card.name + ' — it loses that many defense counters (' + pm.defense + ' left).');
   } else if (srcInfect || srcWither) {
     /* v83: the damage is dealt as -1/-1 counters — permanent
@@ -15644,6 +15791,92 @@ function playApplyExplore(G, toGrave) {
     playLog(G, 'You put the revealed ' + top.name + ' into your graveyard.');
   } else if (top) {
     playLog(G, 'You leave the revealed ' + top.name + ' on top of your library.');
+  }
+  playResolveStack(G);
+  return true;
+}
+
+/* ================= v87 (Play abilities batch 22): the shared
+   FORAGE payment =================
+   One payment helper for every forage the game charges from
+   here on: a spell's additional cost (Feed the Cycle), a
+   kicker / cycling component, and a "you may forage" rider the
+   player chose to take. (The v81 activated-ability forage keeps
+   its own inline payment — same two routes, validated the same
+   way — and emits the same event from its site.) Paying is a
+   CHOICE of route, collected by the caller: sacrifice a Food
+   (a real sacrifice through playSacrifice, so sacrifice
+   watchers see it) or exile exactly three cards from the
+   graveyard. With no route supplied (the AI, headless callers)
+   the default is a Food if one is controlled, else the three
+   most recent graveyard cards — the v81 default. A refused
+   payment pays nothing and says why. Every successful forage
+   emits the 'forage' EVENT (Corpseberry Cultivator's watcher)
+   through the standard collector — queued or fired by the
+   caller's context, never resolved inline here. */
+function playPayForage87(G, who, opts, whyText) {
+  opts = opts || {};
+  const P = G.players[who];
+  const why = whyText ? ' for ' + whyText : '';
+  const mode = opts.forageMode || (P.battlefield.some(x => playCardIsFood(x.card)) ? 'food' : 'exile');
+  if (mode === 'food') {
+    const food = opts.forageFoodId != null
+      ? P.battlefield.find(x => x.id === opts.forageFoodId)
+      : P.battlefield.find(x => playCardIsFood(x.card));
+    if (!food || !playCardIsFood(food.card))
+      return { ok: false, reason: 'Foraging that way needs a Food to sacrifice — ' + (who === 'you' ? 'you do' : P.name + ' does') + ' not control one.' };
+    const fname = food.card.name;
+    playSacrifice(G, who, food);
+    playLog(G, P.name + ' foraged — sacrificed ' + fname + why + '.');
+  } else {
+    let idxs = (opts.forageGraveIdxs || []).slice();
+    if (!idxs.length) idxs = P.graveyard.map((c, i) => i).slice(-3);
+    if (idxs.length !== 3 || new Set(idxs).size !== 3 || idxs.some(i => !P.graveyard[i]))
+      return { ok: false, reason: 'Foraging that way needs three cards in the graveyard to exile.' };
+    const names = idxs.slice().sort((a, b) => b - a).map(i => {
+      const c = P.graveyard.splice(i, 1)[0];
+      P.exile.push(c);
+      return c.name;
+    });
+    playLog(G, P.name + ' foraged — exiled ' + names.join(', ') + ' from the graveyard' + why + '.');
+  }
+  /* the forage event is QUEUED, not fired: paid as a cost, the
+     watcher belongs on the stack ABOVE the spell or ability
+     being paid for (which the caller pushes next, and whose
+     resolution sweep then processes the queue — the correct
+     order); paid at a trigger's resolution, the resolver's
+     own closing sweep processes it the same way. */
+  playQueueEventItems(G, playCollectEventItems(G, { type: 'forage', who: who }, playEventWatchers(G)));
+  return { ok: true };
+}
+
+/* v87: the human's answer to a "you may forage" rider
+   (G.pendingMayForage, set by the trigger resolver). choice:
+   { answer: 'no' } or { answer: 'food', foodId } or
+   { answer: 'exile', graveIdxs }. "No" — or a payment that
+   turns out unpayable — simply ends the rider: the "if you
+   do" effects folded into the effect's `then` never run. A
+   paid forage runs them at once, on a synthetic item carrying
+   the original trigger's identity (so a "when you do" pick —
+   Curious Forager's graveyard return — pauses and resumes
+   exactly like any other trigger's). Either way the pause
+   clears and the stack keeps draining. */
+function playApplyMayForage(G, choice) {
+  const pend = G.pendingMayForage;
+  if (!pend) return false;
+  G.pendingMayForage = null;
+  const item = pend.item, e = pend.effect;
+  if (choice && choice.answer && choice.answer !== 'no') {
+    const paid = playPayForage87(G, item.who, choice.answer === 'food'
+      ? { forageMode: 'food', forageFoodId: choice.foodId }
+      : { forageMode: 'exile', forageGraveIdxs: choice.graveIdxs }, item.sourceName);
+    if (!paid.ok) {
+      playLog(G, item.label + ': the forage could not be paid (' + paid.reason + ') — the rest does not happen.');
+    } else if (e.then && e.then.length) {
+      playResolveTriggerEffects(G, { kind: 'trigger', who: item.who, sourceName: item.sourceName, sourceCard: item.sourceCard, sourcePermId: item.sourcePermId, label: item.label, effects: e.then, target: item.target || null, partial: false });
+    }
+  } else {
+    playLog(G, item.label + ': ' + G.players[item.who].name + ' chose not to forage.');
   }
   playResolveStack(G);
   return true;
@@ -16088,6 +16321,11 @@ function playResolveTriggerEffects(G, item) {
   const mainEffects = (item.effects || []).filter(e => e.kind !== 'reanimate');
   const reanimateEffects = (item.effects || []).filter(e => e.kind === 'reanimate');
   mainEffects.forEach(rawE => {
+    /* v87: a may-forage choice is waiting on the human — the
+       rest of this item waits with it (the attested shapes
+       carry the may-forage as the item's only main effect,
+       its "if you do" riders folded inside it). */
+    if (G.pendingMayForage) return;
     /* v73: an X-scaling effect is materialised with the stack
        item's chosen X before it resolves (non-X effects pass
        through untouched). */
@@ -16554,6 +16792,40 @@ function playResolveTriggerEffects(G, item) {
         } else {
           playLog(G, item.label + ' fizzled — the creature it would regenerate is gone.');
         }
+      }
+    } else if (e.kind === 'daynight') {
+      /* v87: a day/night SETTER (the Celestus class) — start or
+         switch the v83 tracking on demand. playSetDayNight
+         does the whole job: the log line, the daybound /
+         nightbound flips, and the change watchers. The toggle
+         form reads the CURRENT state (night → day; anything
+         else, including not-yet-tracked, → night), exactly as
+         The Celestus prints it. */
+      const to87 = e.set === 'toggle' ? (G.dayNight === 'night' ? 'day' : 'night') : e.set;
+      if (G.dayNight === to87) playLog(G, item.label + ': it is already ' + to87 + ' — nothing changes.');
+      else playSetDayNight(G, to87);
+    } else if (e.kind === 'mayforage') {
+      /* v87: a "you may forage" rider (Bushy Bodyguard,
+         Treetop Sentries, Curious Forager; Corpseberry
+         Cultivator's combat trigger). The may is the PLAYER's
+         choice at resolution — never auto-yes: the human is
+         asked through G.pendingMayForage (the drain pauses on
+         it); the AI takes it whenever it can pay, by its
+         stated heuristic (the payoff is the rider's own "if
+         you do" effect or its forage watchers). An unpayable
+         forage simply does not happen, and the "if you do"
+         effects (folded into e.then at parse time) do not
+         happen either. */
+      if (!playCanForage(P)) {
+        playLog(G, item.label + ': ' + P.name + ' could not forage — no Food to sacrifice and fewer than three cards in the graveyard — so the rest does not happen.');
+      } else if (item.who === 'ai') {
+        const paid87 = playPayForage87(G, item.who, {}, item.label);
+        if (paid87.ok && e.then && e.then.length) {
+          playResolveTriggerEffects(G, { kind: 'trigger', who: item.who, sourceName: item.sourceName, sourceCard: item.sourceCard, sourcePermId: item.sourcePermId, label: item.label, effects: e.then, target: item.target || null, partial: false });
+        }
+      } else {
+        G.pendingMayForage = { item: item, effect: e };
+        playLog(G, item.label + ': you may forage — the game is waiting on your choice (in the panel above your hand).');
       }
     } else if (e.kind === 'lookland') {
       /* v76: look at the top N, MAY put a land from among them
@@ -17122,7 +17394,7 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'eachdamage', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate', 'sacrifice-each', 'sacrifice-pick', 'transform'].indexOf(effect.kind) >= 0) {
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'eachdamage', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate', 'sacrifice-each', 'sacrifice-pick', 'transform', 'daynight'].indexOf(effect.kind) >= 0) { /* v87: a day/night setter spell routes through the shared resolver too */
     /* v77: fight / bite / connive / divided resolve through the
        shared resolver like every other effect kind. A LINKED
        spell (multi) resolves its two halves in printed order
@@ -17231,6 +17503,7 @@ function playResolveStack(G) {
     if (G.pendingDiscover) return 'discover'; /* v79 */
     if (G.pendingManifest) return 'manifest'; /* v81 */
     if (G.pendingDread) return 'dread'; /* v81 */
+    if (G.pendingMayForage) return 'mayforage'; /* v87 */
     if (G.pendingLook) return 'look';
     if (G.pendingDiscard) return 'discard'; /* v68 */
     if (G.pendingSearch) return 'search'; /* v69 */
@@ -17307,6 +17580,10 @@ function playCollectStepTriggers(G, when) {
           const lt = G.spellsCastLastTurn || { you: 0, ai: 0 };
           if (tr.cond === 'noSpellsLastTurn' && (lt.you || 0) + (lt.ai || 0) > 0) return;
           if (tr.cond === 'twoSpellsLastTurn' && Math.max(lt.you || 0, lt.ai || 0) < 2) return;
+          /* v87: Tovolar's pack count, checked against the
+             CONTROLLER's real battlefield (Wolves and
+             Werewolves both count, as printed). */
+          if (tr.cond === 'wolves3' && G.players[who].battlefield.filter(x => /\b(wolf|wolves|werewolf|werewolves)\b/i.test(x.card.typeLine || '')).length < 3) return;
         }
         found.push({ who: who, pm: pm, tr: tr });
       });
@@ -17350,7 +17627,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread || G.pendingSacrifice);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -17359,7 +17636,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread || G.pendingSacrifice);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -17404,7 +17681,7 @@ function playDrawStep(G, who) {
        itself) and drain with them. */
     playProcessEvents(G);
     playFireStepTriggers(G, 'draw');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { G.beginPaused = 'main1'; return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice) { G.beginPaused = 'main1'; return; }
   }
   G.beginPaused = null;
   if (!G.winner) {
@@ -17428,7 +17705,7 @@ function playDrawStep(G, who) {
    playContinueBeginTurn picks it back up. */
 function playPrecombatPaused(G) {
   return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch ||
-    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice);
+    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice);
 }
 function playFirePrecombatMain(G, who) {
   if (G.winner) return;
@@ -17811,6 +18088,36 @@ function playSetDayNight(G, dn) {
       if ((dn === 'night' && face === 'day') || (dn === 'day' && face === 'night')) playTransformPerm(G, w, pm);
     });
   });
+  /* v87: the CHANGE fires the day/night watchers (the Celestus
+     class: "Whenever day becomes night or night becomes
+     day, …"). The change has no single actor, so one record
+     per player is queued and each watcher's 'yours' scope
+     matches its own controller's record. QUEUED only, like
+     every event raised mid-resolution — the records process
+     at the surrounding resolver's closing sweep. The very
+     first setting (tracking starts from unset) is a change
+     too: a daybound permanent entering IS what makes it day. */
+  const watchers87 = playEventWatchers(G);
+  ['you', 'ai'].forEach(w => {
+    playQueueEventItems(G, playCollectEventItems(G, { type: 'daynight', who: w }, watchers87));
+  });
+}
+
+/* v87: the ENTERS-STATIC day/night setter (the Celestus class,
+   deferred at v83): "If it's neither day nor night, it becomes
+   day as this creature enters." — a static that starts the
+   tracking as the permanent enters, read off the card itself
+   (Sunrise Cavalier, Celestus Sanctifier, Vadrik, The Celestus,
+   Firmament Sage…). Returns 'day' / 'night' / null. Only the
+   plain self form is claimed; a setter printed any other way
+   (a named source is fine — "as Vadrik enters" — because the
+   shape is anchored on the condition, not the subject) parses
+   by the same rule. */
+function playParseEntersDayNight(card) {
+  if (!card) return null;
+  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  const m = text.match(/if it'?s neither day nor night, it becomes (day|night) as .+? enters/i);
+  return m ? m[1].toLowerCase() : null;
 }
 
 /* v83: per-turn spell counting — the werewolf intervening-if
@@ -18074,6 +18381,23 @@ function playParseKicker(card) {
     if (!toks.length || cost.x > 0 || syms !== toks.length) return null;
     return { cost: cost, costText: costText, multi: /^multikicker$/i.test(m[1]) };
   }
+  /* v87: the DASH form of kicker — a cost list mixing mana
+     with life / a sacrifice / a discard / a forage
+     ("Kicker—Sacrifice a land", "Kicker—{2}{B}, Discard a
+     creature card", "Kicker—Forage"). The whole list must
+     parse through playParseExtraCost; a shape it cannot pay
+     exactly (two lands, a return-to-hand cost, a tap cost)
+     leaves the kicker unclaimed, never undercharged. The
+     "and/or" form (Torch Slinger class) is a different
+     grammar and stays unclaimed. */
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li].replace(/\s+/g, ' ').trim();
+    const dm = line.match(/^kicker[—–-]\s*(.+?)\.?$/i);
+    if (!dm) continue;
+    const x = playParseExtraCost(dm[1]);
+    if (x) return { cost: x.cost, costText: x.text, multi: false, extra: x };
+    return null;
+  }
   return null;
 }
 
@@ -18160,6 +18484,19 @@ function playMaxKick(G, who, card, baseCost) {
   const kick = playParseKicker(card);
   if (!kick || !baseCost) return 0;
   const P = G.players[who];
+  /* v87: a dash-cost kicker caps at ONE kick (no dash
+     multikicker is printed), and only when its non-mana
+     components are payable at all — the stepper never offers
+     a kick whose sacrifice / discard / forage cannot be
+     supplied. (The cast card itself may not be discarded to
+     pay; the supply check counts the hand as it stands, and
+     playCast re-validates with the cast card excluded.) */
+  if (kick.extra) {
+    const xc = playCheckExtraCost(G, who, kick.extra, {});
+    if (!xc.ok) return 0;
+    const cost1 = { generic: (baseCost.generic || 0) + (kick.cost.generic || 0), pips: (baseCost.pips || []).concat(kick.cost.pips || []), x: 0 };
+    return playPlanPayment(P, playReducedCost(G, who, card, cost1), { G: G, who: who, payFor: { kind: 'spell', card: card } }) ? 1 : 0;
+  }
   let cap = 0;
   playManaSources(P).forEach(s => { cap += Math.max.apply(null, s.options.map(o => o.mana.length).concat([1])); });
   cap = Math.min(cap, 20);
@@ -18178,6 +18515,11 @@ function playAiChooseKicks(G, who, card, baseCost) {
   const kick = playParseKicker(card);
   if (!kick) return 0;
   if (!playKickMatters(card)) return 0;
+  /* v87: a dash-cost kicker also has to pass the AI's cost
+     heuristic — a life total it protects, a permanent it will
+     not feed, a hand it will not gut — before the one kick is
+     even considered. */
+  if (kick.extra && !playAiExtraOpts(G, who, kick.extra)) return 0;
   const max = playMaxKick(G, who, card, baseCost);
   return kick.multi ? max : Math.min(1, max);
 }
@@ -18225,6 +18567,20 @@ function playParseCycling(card) {
     }
     return null;
   }
+  /* v87: the DASH form of PLAIN cycling — "Cycling—Pay 2
+     life" (Street Wraith) and "Cycling—Sacrifice a land"
+     (Edge of Autumn). Only the plain word is claimed here:
+     the prefixed searches keep their mana-only grammar (a
+     "Wizardcycling—…" list stays unclaimed). The whole list
+     must parse through playParseExtraCost. */
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li].replace(/\s+/g, ' ').trim();
+    const dm = line.match(/^cycling[—–-]\s*(.+?)\.?$/i);
+    if (!dm) continue;
+    const x = playParseExtraCost(dm[1]);
+    if (x) return { cost: x.cost, costText: x.text, kind: 'draw', extra: x };
+    return null;
+  }
   return null;
 }
 
@@ -18243,14 +18599,29 @@ function playParseCycling(card) {
    both sets of triggers land on the stack ON TOP of the
    ability, as they should. Validated before anything is
    paid: an unpayable cycle pays nothing and says why. */
-function playCycleCard(G, who, handIdx) {
+function playCycleCard(G, who, handIdx, opts) {
+  opts = opts || {};
   const P = G.players[who];
   const card = P.hand[handIdx];
   if (!card) return { ok: false, reason: 'No card there.' };
   const cy = playParseCycling(card);
   if (!cy) return { ok: false, reason: card.name + ' has no cycling cost the game can pay.' };
+  /* v87: a dash-cost cycling's non-mana components are
+     checked before anything is paid (the card being cycled
+     itself may not be discarded to pay them). */
+  if (cy.extra) {
+    const xc = playCheckExtraCost(G, who, cy.extra, Object.assign({}, opts, { excludeHandIdx: handIdx }));
+    if (!xc.ok) return { ok: false, reason: xc.reason };
+  }
   const pay = playPayCost(G, who, cy.cost, { payFor: { kind: 'ability', card: card } });
   if (!pay) return { ok: false, reason: 'Not enough mana to cycle ' + card.name + ' (' + cy.costText + ').' };
+  /* v87: …and paid right after the mana succeeds, through the
+     funnels (life logged and shown, sacrifice and discard
+     firing their watchers like any payment). */
+  if (cy.extra) {
+    const xp = playPayExtraCost(G, who, cy.extra, Object.assign({}, opts, { excludeHandIdx: handIdx }), card.name + '’s cycling');
+    if (!xp.ok) return { ok: false, reason: xp.reason };
+  }
   playLog(G, P.name + ' cycle' + (who === 'you' ? '' : 's') + ' ' + card.name + ' for ' + cy.costText + pay.desc + '.');
   const watchers = playEventWatchers(G);
   playDiscard(G, who, handIdx, ' to cycle it.');
@@ -18414,6 +18785,247 @@ function playCastFaceDown(G, who, handIdx) {
    Flashback / retrace / jump-start are claimed only on
    instants and sorceries — the only cards they are printed
    on; escape is claimed on anything that prints it. */
+
+/* ================= v87 (Play abilities batch 22): NON-MANA
+   COST COMPONENTS =================
+   One reader for a printed cost that MIXES mana symbols with
+   other payments — the dash forms of flashback / kicker /
+   cycling deferred across v82/v84 ("Flashback—{1}{U}, Pay 3
+   life", "Kicker—Sacrifice a land", "Cycling—Pay 2 life").
+   The cost text after the dash is a comma list of chunks; each
+   chunk must be a shape the funnels can pay EXACTLY:
+   - mana symbols (strict: plain, hybrid and monocolour-hybrid
+     symbols only — a phyrexian symbol, a snow symbol, or an X
+     anywhere leaves the whole cost UNCLAIMED, never
+     undercharged; phyrexian mana stays deferred, named in
+     "How it plays");
+   - "Pay N life" (paid through playLoseLife, logged and
+     shown — life is never paid silently);
+   - "Sacrifice a/an <noun>" — ONE permanent, a type noun, a
+     subtype noun ("a Mountain"), or a type-or-subtype pair
+     ("an artifact or Goblin"); two-or-more sacrifices stay
+     unclaimed (the choice flow picks one victim);
+   - "Discard a card" / "Discard a <type> card" (through
+     playDiscard, so discard watchers see it);
+   - "Forage" (through playPayForage87).
+   Anything else — tap-a-creature costs, return-to-hand costs,
+   behold, remove-counters, energy — returns null and the
+   mode stays unclaimed, exactly as the activated-cost parser
+   treats its own unclaimed shapes. */
+function playParseExtraCost(text) {
+  const raw = String(text || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  if (!raw) return null;
+  const out = { cost: null, costText: '', payLife: 0, sacrifice: null, discard: null, forage: false, parts: [] };
+  const chunks = raw.split(/,\s*/).map(x => x.trim()).filter(Boolean);
+  if (!chunks.length) return null;
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const c = chunks[ci];
+    let m = null;
+    if (/^\{/.test(c)) {
+      /* a mana chunk: EVERY symbol strictly validated */
+      const syms = c.replace(/\s+/g, '').match(/\{[^}]*\}/g) || [];
+      if (!syms.length || syms.join('') !== c.replace(/\s+/g, '')) return null;
+      for (let si = 0; si < syms.length; si++) {
+        const body = syms[si].slice(1, -1).toUpperCase();
+        if (!(/^(\d+|X|C|[WUBRG]|[WUBRG]\/[WUBRG]|\d+\/[WUBRG])$/.test(body))) return null;
+        if (body === 'X') return null; /* an X in an alternate cost stays unclaimed (Conflagrate class) */
+      }
+      const mc = playParseManaCost(c);
+      if (mc.x > 0) return null;
+      if (out.cost) { out.cost.generic += mc.generic; out.cost.pips = out.cost.pips.concat(mc.pips); }
+      else out.cost = mc;
+      out.costText += c.replace(/\s+/g, '');
+      out.parts.push(c.replace(/\s+/g, ''));
+      continue;
+    }
+    if ((m = c.match(/^pay (\d+) life$/i))) {
+      if (out.payLife) return null;
+      out.payLife = parseInt(m[1], 10);
+      out.parts.push('Pay ' + out.payLife + ' life');
+      continue;
+    }
+    if ((m = c.match(/^sacrifice (an?|one) (.+)$/i))) {
+      if (out.sacrifice) return null;
+      const spec = playParseSacCostNoun(m[2].trim());
+      if (!spec) return null;
+      out.sacrifice = spec;
+      out.parts.push('Sacrifice ' + playSacSpecNoun(spec).replace(/^an? /, ''));
+      continue;
+    }
+    if ((m = c.match(/^discard (a|an|one|\d+) (?:(.+?) )?cards?$/i))) {
+      if (out.discard) return null;
+      const n = playNumWord(m[1]) || parseInt(m[1], 10);
+      if (!n) return null;
+      let filter = null;
+      if (m[2]) {
+        filter = playParseGraveSpec(m[2].trim());
+        if (!filter) return null;
+      }
+      out.discard = { n: n, filter: filter };
+      out.parts.push('Discard ' + (n === 1 ? 'a' : n) + (m[2] ? ' ' + m[2].trim() : '') + ' card' + (n > 1 ? 's' : ''));
+      continue;
+    }
+    if (/^forage$/i.test(c)) {
+      if (out.forage) return null;
+      out.forage = true;
+      out.parts.push('Forage');
+      continue;
+    }
+    return null; /* a chunk shape the funnels cannot pay exactly */
+  }
+  if (!out.cost) out.cost = { generic: 0, pips: [], x: 0 };
+  out.text = out.parts.join(', ');
+  return out;
+}
+
+/* The noun phrase of a dash-cost sacrifice ("a creature",
+   "a Mountain", "an artifact or Goblin", "a creature or
+   planeswalker") → a playSacMatches spec, or null. A type
+   word reads as a type; any other single word reads as a
+   SUBTYPE (capitalised in print, matched on the type line);
+   a pair may mix the two. "permanent" alone is any permanent;
+   inside a pair it would swallow the other word, so it is
+   refused there (the activated-cost rule). */
+function playParseSacCostNoun(phrase) {
+  const words = String(phrase || '').toLowerCase().split(/\s+or\s+/).map(x => x.trim()).filter(Boolean);
+  if (!words.length || words.length > 2) return null;
+  const types = [], subtypes = [];
+  for (let wi = 0; wi < words.length; wi++) {
+    const w = words[wi];
+    if (w === 'permanent') { if (words.length > 1) return null; return { scope: 'any', types: null }; }
+    if (PLAY_SAC_NOUNS[w]) types.push(w);
+    else if (/^[a-z]+$/.test(w)) subtypes.push(w.charAt(0).toUpperCase() + w.slice(1));
+    else return null;
+  }
+  return { scope: 'any', types: types.length ? types : null, subtypes: subtypes.length ? subtypes : null };
+}
+
+/* Can `who` pay the NON-MANA components of an extra-cost
+   descriptor right now — and if not, why not, in plain words
+   (the v71 rule: a shown cost names its blocker). Pure check;
+   pays nothing. opts carries the caller's collected choices
+   (sacPermId, discardIdxs, forage route); with none supplied
+   (the AI / headless path) the check is supply-only: a legal
+   victim exists, enough matching cards are in hand, a forage
+   route exists. excludeHandIdx names a hand card that may
+   not be discarded (the spell being cast itself). */
+function playCheckExtraCost(G, who, x, opts) {
+  opts = opts || {};
+  const P = G.players[who];
+  if (!x) return { ok: true };
+  if (x.payLife && P.life < x.payLife)
+    return { ok: false, reason: 'That costs ' + x.payLife + ' life — ' + (who === 'you' ? 'you have' : P.name + ' has') + ' only ' + P.life + '.' };
+  if (x.sacrifice) {
+    if (opts.sacPermId != null) {
+      const v = P.battlefield.find(pm => pm.id === opts.sacPermId);
+      if (!v || !playSacMatches(x.sacrifice, v))
+        return { ok: false, reason: 'That needs ' + playSacSpecNoun(x.sacrifice) + ' to sacrifice.' };
+    } else if (!P.battlefield.some(pm => playSacMatches(x.sacrifice, pm))) {
+      return { ok: false, reason: 'That needs ' + playSacSpecNoun(x.sacrifice) + ' to sacrifice — ' + (who === 'you' ? 'you control none.' : P.name + ' controls none.') };
+    }
+  }
+  if (x.discard) {
+    const pool = P.hand.filter((c, i) => i !== opts.excludeHandIdx && (!x.discard.filter || playGraveSpecMatches(x.discard.filter, c)));
+    if (opts.discardIdxs) {
+      const idxs = opts.discardIdxs;
+      if (idxs.length !== x.discard.n || new Set(idxs).size !== idxs.length ||
+          idxs.some(i => i === opts.excludeHandIdx || !P.hand[i] || (x.discard.filter && !playGraveSpecMatches(x.discard.filter, P.hand[i]))))
+        return { ok: false, reason: 'That needs ' + x.discard.n + ' matching card' + (x.discard.n > 1 ? 's' : '') + ' chosen from your hand to discard.' };
+    } else if (pool.length < x.discard.n) {
+      return { ok: false, reason: 'That needs ' + x.discard.n + ' card' + (x.discard.n > 1 ? 's' : '') + ' in hand to discard.' };
+    }
+  }
+  if (x.forage && !playCanForage(P))
+    return { ok: false, reason: 'That needs a forage — no Food to sacrifice and fewer than three cards in the graveyard.' };
+  return { ok: true };
+}
+
+/* Pay the NON-MANA components of an extra-cost descriptor,
+   through the funnels (life via playLoseLife, logged and
+   shown; the sacrifice via playSacrifice; the discard via
+   playDiscard; the forage via playPayForage87). Callers
+   validate FIRST (playCheckExtraCost) and pay the mana part
+   before calling — a refused overall payment never reaches
+   here, so a component is never half-paid. With no choices
+   supplied (the AI / headless path) the picks are the stated
+   defaults: the least valuable matching permanent (lowest
+   mana value, then lowest power), the least valuable
+   matching hand cards, the default forage route. `why` names
+   what is being paid for, for the log. */
+function playPayExtraCost(G, who, x, opts, why) {
+  opts = opts || {};
+  const P = G.players[who];
+  if (!x) return { ok: true };
+  if (x.payLife) {
+    playLoseLife(G, who, x.payLife);
+    playLog(G, P.name + ' paid ' + x.payLife + ' life' + (why ? ' for ' + why : '') + ' (' + P.life + ' life left).');
+  }
+  if (x.sacrifice) {
+    let victim = opts.sacPermId != null ? P.battlefield.find(pm => pm.id === opts.sacPermId) : null;
+    if (!victim) {
+      const cands = P.battlefield.filter(pm => playSacMatches(x.sacrifice, pm));
+      cands.sort((a, b) => ((a.card.cmc || 0) - (b.card.cmc || 0)) || ((a.card.power || 0) - (b.card.power || 0)));
+      victim = cands[0] || null;
+    }
+    if (victim) {
+      const vname = victim.card.name;
+      playSacrifice(G, who, victim);
+      playLog(G, P.name + ' sacrificed ' + vname + (why ? ' for ' + why : '') + '.');
+    }
+  }
+  if (x.discard) {
+    let idxs = (opts.discardIdxs || []).slice();
+    if (!idxs.length) {
+      idxs = P.hand.map((c, i) => ({ c: c, i: i }))
+        .filter(o => o.i !== opts.excludeHandIdx && (!x.discard.filter || playGraveSpecMatches(x.discard.filter, o.c)))
+        .sort((a, b) => (a.c.cmc || 0) - (b.c.cmc || 0)).slice(0, x.discard.n).map(o => o.i);
+    }
+    idxs.sort((a, b) => b - a).forEach(i => {
+      if (P.hand[i]) playDiscard(G, who, i, why ? ' to pay for ' + why + '.' : '.');
+    });
+    playFlushDiscardEvents(G);
+  }
+  if (x.forage) {
+    const fr = playPayForage87(G, who, opts, why);
+    if (!fr.ok) return fr;
+  }
+  return { ok: true };
+}
+
+/* The AI's collected choices for an extra-cost descriptor
+   (the same stated defaults playPayExtraCost would take), or
+   null when the AI should not pay this cost at all: it never
+   pays life at 10 or less, never sacrifices its best
+   permanent for a side cost (a victim must be worth less
+   than the thing being paid for, roughly — mana value 3 or
+   less, or a land beyond the fourth), and never discards its
+   last two cards. Conservative by design, like every AI cost
+   heuristic in the game. */
+function playAiExtraOpts(G, who, x, forValue) {
+  const P = G.players[who];
+  if (!x) return {};
+  const out = { sacPermId: null, discardIdxs: null, forageMode: null, forageFoodId: null, forageGraveIdxs: null };
+  if (x.payLife && P.life <= 10) return null;
+  if (x.sacrifice) {
+    const cands = P.battlefield.filter(pm => playSacMatches(x.sacrifice, pm))
+      .sort((a, b) => ((a.card.cmc || 0) - (b.card.cmc || 0)) || ((a.card.power || 0) - (b.card.power || 0)));
+    if (!cands.length) return null;
+    const v = cands[0];
+    const lands = P.battlefield.filter(pm => pm.card.isLand).length;
+    if (!((v.card.cmc || 0) <= 3 || (v.card.isLand && lands > 4))) return null;
+    out.sacPermId = v.id;
+  }
+  if (x.discard) {
+    if (P.hand.length - x.discard.n < 2) return null;
+    out.discardIdxs = P.hand.map((c, i) => ({ c: c, i: i }))
+      .filter(o => (!x.discard.filter || playGraveSpecMatches(x.discard.filter, o.c)))
+      .sort((a, b) => (a.c.cmc || 0) - (b.c.cmc || 0)).slice(0, x.discard.n).map(o => o.i);
+    if (out.discardIdxs.length !== x.discard.n) return null;
+  }
+  if (x.forage && !playCanForage(P)) return null;
+  return out;
+}
+
 function playParseGraveModes(card) {
   if (!card) return [];
   const modes = [];
@@ -18445,6 +19057,22 @@ function playParseGraveModes(card) {
     const c = manaOnly(m[1]);
     if (c) modes.push({ kind: 'flashback', label: 'Flashback', costText: m[1].replace(/\s+/g, ''), cost: c,
       castCard: card, wholeCard: card, exileAfter: true, discardLand: 0, discardCard: 0, exileOthers: 0, escapeCounters: 0 });
+  }
+  /* v87: the DASH form of flashback — a cost list that may mix
+     mana with life / a sacrifice / a discard / a forage
+     (Cabal Therapy's "Flashback—Sacrifice a creature", Deep
+     Analysis's "Flashback—{1}{U}, Pay 3 life", Twinned
+     Vision's hybrid-plus-discard). The whole list must parse
+     through playParseExtraCost; any chunk it cannot pay
+     exactly (three sacrifices, an X, a tap cost) leaves the
+     mode unclaimed, never undercharged. */
+  if (!modes.some(mm => mm.kind === 'flashback') && (card.isInstant || card.isSorcery)) {
+    const dm = clean.match(/^flashback[—–-]\s*(.+?)\.?$/im);
+    if (dm) {
+      const x = playParseExtraCost(dm[1]);
+      if (x) modes.push({ kind: 'flashback', label: 'Flashback', costText: x.text, cost: x.cost, extra: x,
+        castCard: card, wholeCard: card, exileAfter: true, discardLand: 0, discardCard: 0, exileOthers: 0, escapeCounters: 0 });
+    }
   }
   if (/^retrace\b/im.test(clean) && (card.isInstant || card.isSorcery)) {
     modes.push({ kind: 'retrace', label: 'Retrace', costText: card.manaCost || '', cost: card.cost,
@@ -18492,6 +19120,19 @@ function playParseGraveModes(card) {
 function playGraveModeCheck(G, who, card, mode) {
   const P = G.players[who];
   if (!mode) return { ok: false, reason: 'That graveyard cast is not one the game can run.' };
+  /* v87: a dash-cost mode's non-mana components are checked
+     like every other supply — before the mana, and by name. */
+  if (mode.extra) {
+    const xc = playCheckExtraCost(G, who, mode.extra, {});
+    if (!xc.ok) return { ok: false, reason: xc.reason };
+  }
+  /* v87: a PERMISSION mode (Muldrotha class) lives only while
+     its source does and its per-turn usage lasts — rechecked
+     here so a stale button says why it went dark. */
+  if (mode.kind === 'permission') {
+    const pc = playGravePermissionModeCheck(G, who, card, mode);
+    if (!pc.ok) return pc;
+  }
   if (mode.discardLand && !P.hand.some(c => c.isLand)) return { ok: false, reason: mode.label + ' needs a land card in your hand to discard — you have none.' };
   if (mode.discardCard && !P.hand.length) return { ok: false, reason: mode.label + ' needs a card in your hand to discard — your hand is empty.' };
   if (mode.exileOthers && P.graveyard.filter(c => c !== card).length < mode.exileOthers) {
@@ -18521,7 +19162,10 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
   const P = G.players[who];
   const card = P.graveyard[graveIdx];
   if (!card) return { ok: false, reason: 'That card is no longer in the graveyard.' };
-  const mode = playParseGraveModes(card).find(mm => mm.kind === modeKind);
+  /* v87: a PERMISSION cast (Muldrotha class) arrives with its
+     mode built by playGravePermissionCastMode — the card
+     itself prints no graveyard mode. */
+  const mode = opts.modeOverride || playParseGraveModes(card).find(mm => mm.kind === modeKind);
   if (!mode) return { ok: false, reason: card.name + ' cannot be cast from the graveyard that way.' };
   const castCard = mode.castCard;
   const isPerm = !!(castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker || castCard.isBattle);
@@ -18584,6 +19228,20 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
       exileCards.push(P.graveyard[idxs[ii]]);
     }
   }
+  /* v87: a dash-cost mode's non-mana components are re-checked
+     with the caller's collected choices before anything is
+     paid, like every other supply above. */
+  if (mode.extra) {
+    const xc = playCheckExtraCost(G, who, mode.extra, opts);
+    if (!xc.ok) return { ok: false, reason: xc.reason };
+  }
+  /* v87: a permission mode is re-validated at cast time (the
+     source may have left, or the per-turn usage been spent,
+     since the offer was built). */
+  if (mode.kind === 'permission') {
+    const pc = playGravePermissionModeCheck(G, who, card, mode);
+    if (!pc.ok) return { ok: false, reason: pc.reason };
+  }
   /* X, then the mana (paid only now that everything checks out) */
   const xValue = mode.cost.x > 0 ? Math.max(0, Math.min(opts.xValue != null ? opts.xValue : 0, playMaxX(G, who, castCard, mode.cost))) : 0;
   const paid = playPayCost(G, who, mode.cost, { payFor: { kind: 'spell', card: castCard }, xValue: xValue });
@@ -18601,6 +19259,17 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
     });
     playLog(G, P.name + ' exiled ' + exileCards.length + ' card' + (exileCards.length > 1 ? 's' : '') + ' from their graveyard to pay ' + card.name + '’s escape cost.');
   }
+  /* v87: pay a dash-cost mode's non-mana components now that
+     the mana has succeeded — the funnels log and fire their
+     watchers like any other payment. */
+  if (mode.extra) {
+    const xp = playPayExtraCost(G, who, mode.extra, opts, card.name + '’s ' + mode.label.toLowerCase());
+    if (!xp.ok) playLog(G, card.name + '’s extra cost could not be paid in full (' + xp.reason + ') — check the board by hand.');
+  }
+  /* v87: a permission cast spends its per-turn usage (the
+     Muldrotha per-type slot, or the once-form's single use)
+     as the cast is made. */
+  if (mode.kind === 'permission') playMarkGravePermissionUsed(G, who, mode, castCard);
   const item = { kind: 'spell', who: who, card: castCard, wholeCard: (castCard === card ? null : card),
     label: castCard.name + ' (' + mode.label.toLowerCase() + ')', effect: effect, target: target, target2: opts.target2 || null,
     modeText: opts.modeText || null, isPerm: isPerm,
@@ -18611,6 +19280,275 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
   G.stack.push(item);
   playLog(G, P.name + ' cast ' + castCard.name + ' from the graveyard (' + mode.label + ' ' + (mode.costText || '') + ').');
   playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: castCard }, playEventWatchers(G)));
+  playResolveStack(G);
+  return { ok: true };
+}
+
+/* ================= v87 (Play abilities batch 22): STATIC
+   PLAY-FROM-GRAVEYARD PERMISSIONS (the Muldrotha class) =====
+   A permanent on the battlefield can let its controller play
+   cards out of the graveyard for their normal costs — a
+   STATIC permission, not a mode printed on the graveyard card
+   (deferred since v72/v82). The shapes claimed, each read
+   exactly off the granting card:
+   - Muldrotha: "During each of your turns, you may play a
+     land and cast a permanent spell of each permanent type
+     from your graveyard." — one land play plus one cast of
+     EACH permanent type per turn (a multi-type card spends
+     every type it has, the printed rule: "choose one as you
+     play it" is the player's pick of which slot it fills —
+     this game spends all of them, the conservative reading,
+     since the card IS each of those types);
+   - "You may play lands from your graveyard." (Crucible of
+     Worlds, Ramunap Excavator), including a subtype form
+     ("You may play Forests from your graveyard.");
+   - "You may play lands and cast <type/subtype> spells from
+     your graveyard." (the Insect form — no per-turn limit);
+   - "Once during each of your turns, you may cast a <phrase>
+     spell from your graveyard." (Karador's creature spells,
+     Gisa and Geralf's Zombie creature spells, Kess's instant
+     or sorcery spells — with her exile-instead rider — and
+     Lurrus's permanent spells of mana value 2 or less).
+   The permission lives only while the source is on the
+   battlefield; usage is tracked per player per turn on
+   P.permUsed87, keyed by playTurnStamp. Casts ride the normal
+   graveyard cast path with a synthetic mode (kind
+   'permission'); land plays share the one-land-per-turn
+   counter with hand plays — a permission is not an extra
+   land drop. NOT claimed, named in "How it plays":
+   self-permissions printed on the graveyard card itself
+   (Gravecrawler class — a different family), historic-filter
+   permissions (The Eighth Doctor), permissions with their
+   own additional costs (Osteomancer Adept), granted
+   flashback / retrace, and one-turn play-from-graveyard
+   effects (Yawgmoth's Will class). */
+const PLAY_PERM_TYPES87 = ['isCreature', 'isArtifact', 'isEnchantment', 'isPlaneswalker', 'isBattle', 'isLand'];
+const PLAY_PERM_TYPE_NAMES87 = { isCreature: 'creature', isArtifact: 'artifact', isEnchantment: 'enchantment', isPlaneswalker: 'planeswalker', isBattle: 'battle', isLand: 'land' };
+
+/* The type phrase of a once-form permission ("creature",
+   "Zombie creature", "instant or sorcery", "permanent spell
+   with mana value 2 or less" — the caller has stripped the
+   trailing "spell(s)") → { spellTypes, spellSubtypes, maxCmc }
+   or null when a word is not a type or subtype the game can
+   match (a "historic" phrase lands here and refuses). */
+function playParsePermSpellPhrase(phraseRaw) {
+  let phrase = String(phraseRaw || '').toLowerCase().trim();
+  let maxCmc = null;
+  const mm = phrase.match(/\bwith mana value (\d+) or less$/);
+  if (mm) { maxCmc = parseInt(mm[1], 10); phrase = phrase.slice(0, mm.index).trim(); }
+  if (phrase === 'permanent') return { spellTypes: ['isCreature', 'isArtifact', 'isEnchantment', 'isPlaneswalker', 'isBattle'], spellSubtypes: [], maxCmc: maxCmc };
+  const words = phrase.split(/\s+or\s+|\s+/).map(x => x.trim()).filter(Boolean);
+  const types = [], subtypes = [];
+  /* the spell-type words join the permanent-type nouns here
+     (a permission phrase can name instants and sorceries —
+     Kess — which the sacrifice-noun table has no use for). */
+  const TYPEFLAGS87 = Object.assign({}, PLAY_SAC_NOUNS, { instant: 'isInstant', sorcery: 'isSorcery' });
+  for (let wi = 0; wi < words.length; wi++) {
+    const w = words[wi];
+    if (w === 'historic') return null; /* a historic filter is not a type match — The Eighth Doctor stays out */
+    if (TYPEFLAGS87[w] && w !== 'permanent') types.push(TYPEFLAGS87[w]);
+    else if (/^[a-z]+$/.test(w)) subtypes.push(w.charAt(0).toUpperCase() + w.slice(1));
+    else return null;
+  }
+  if (!types.length && !subtypes.length) return null;
+  return { spellTypes: types, spellSubtypes: subtypes, maxCmc: maxCmc };
+}
+
+/* Does a graveyard card match a permission's spell phrase?
+   A phrase with both a type and a subtype (Zombie creature)
+   needs both; a mana-value cap applies on top. */
+function playPermSpellMatches(desc, card) {
+  if (!desc || !card) return false;
+  const hasT = !!(desc.spellTypes && desc.spellTypes.length), hasS = !!(desc.spellSubtypes && desc.spellSubtypes.length);
+  if (!hasT && !hasS) return false;
+  if (hasT && !desc.spellTypes.some(f => !!card[f])) return false;
+  if (hasS && !desc.spellSubtypes.some(st => playSubtypeIn(card.typeLine, st.toLowerCase()))) return false;
+  if (desc.maxCmc != null && (card.cmc || 0) > desc.maxCmc) return false;
+  return true;
+}
+
+/* Read a card's static graveyard permission (see the section
+   header for the claimed shapes). Returns a descriptor
+   { source, perType?, lands?, landSubtype?, spellTypes?,
+   spellSubtypes?, maxCmc?, once?, exileInstead? } or null. */
+function playParseGravePermission(card) {
+  if (!card || card.isSplit) return null;
+  const lines = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ').split('\n')
+    .map(l => l.replace(/\s+/g, ' ').trim().replace(/^[•·]\s*/, '').replace(/^[a-z][a-z' ]{0,30}?\s+—\s+/i, ''))
+    .filter(Boolean);
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    let m = null;
+    if (/^during each of your turns, you may play a land and cast a permanent spell of each permanent type from your graveyard\.?$/i.test(line))
+      return { perType: true, source: card.name };
+    if (/^you may play lands from your graveyard\.?$/i.test(line))
+      return { lands: true, source: card.name };
+    if ((m = line.match(/^you may play ([a-z]+)s from your graveyard\.?$/i)))
+      return { lands: true, landSubtype: m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase(), source: card.name };
+    if ((m = line.match(/^you may play lands and cast ([a-z]+) spells? from your graveyard\.?$/i))) {
+      const w = m[1].toLowerCase();
+      const d = { lands: true, source: card.name };
+      if (PLAY_SAC_NOUNS[w] && w !== 'permanent') d.spellTypes = [PLAY_SAC_NOUNS[w]];
+      else { d.spellTypes = []; d.spellSubtypes = [w.charAt(0).toUpperCase() + w.slice(1)]; }
+      return d;
+    }
+    if ((m = line.match(/^once during each of your turns, you may cast an? (.+?) spells?(?: with mana value (\d+) or less)? from your graveyard\.\s*(.*)$/i))) {
+      const d = playParsePermSpellPhrase(m[1]);
+      if (!d) return null;
+      if (m[2]) d.maxCmc = parseInt(m[2], 10); /* Lurrus: the cap rides AFTER the word "spell" */
+      const rest = (m[3] || '').trim();
+      if (rest) {
+        /* Kess's rider is the one follow-on sentence claimed;
+           any other trailing text (an additional cost, a
+           granted rider) leaves the whole permission out. */
+        if (/^if a spell cast this way would be put into your graveyard, exile it instead\.?$/i.test(rest)) d.exileInstead = true;
+        else return null;
+      }
+      d.once = true;
+      d.source = card.name;
+      return d;
+    }
+  }
+  return null;
+}
+
+/* Every graveyard permission `who` currently has: the
+   battlefield permanents whose own text grants one. */
+function playGravePermSources(G, who) {
+  const out = [];
+  (G.players[who].battlefield || []).forEach(pm => {
+    const d = playParseGravePermission(pm.card);
+    if (d) out.push({ pm: pm, desc: d });
+  });
+  return out;
+}
+
+/* This turn's permission usage for a player, reset whenever
+   the turn stamp moves on. Keys: 'land', 't:<typeFlag>' (the
+   Muldrotha per-type slots), 'once:<sourcePermId>'. */
+function playPermUsedMap(G, who) {
+  const P = G.players[who];
+  const stamp = playTurnStamp(G);
+  if (!P.permUsed87 || P.permUsed87.stamp !== stamp) P.permUsed87 = { stamp: stamp, keys: {} };
+  return P.permUsed87.keys;
+}
+
+/* Build the synthetic graveyard-cast mode a permission offers
+   for `card`, or null when no active permission covers it
+   (wrong type, or the per-turn usage is spent — the check
+   function below names which, for the panel's reason line). */
+function playGravePermissionCastMode(G, who, card) {
+  if (!card || card.isLand) return null;
+  const used = playPermUsedMap(G, who);
+  const sources = playGravePermSources(G, who);
+  for (let si = 0; si < sources.length; si++) {
+    const d = sources[si].desc;
+    if (d.perType) {
+      const types = PLAY_PERM_TYPES87.filter(f => f !== 'isLand' && !!card[f]);
+      if (!types.length) continue;
+      if (types.some(f => used['t:' + f])) continue;
+    } else if (d.once) {
+      if (used['once:' + sources[si].pm.id]) continue;
+      if (!playPermSpellMatches(d, card)) continue;
+    } else if (d.spellTypes || d.spellSubtypes) {
+      if (!playPermSpellMatches(d, card)) continue;
+    } else continue;
+    return { kind: 'permission', label: 'via ' + d.source, costText: card.manaCost || '', cost: card.cost,
+      castCard: card, wholeCard: card, exileAfter: !!d.exileInstead, discardLand: 0, discardCard: 0, exileOthers: 0, escapeCounters: 0,
+      permDesc: d, permSourceId: sources[si].pm.id };
+  }
+  return null;
+}
+
+/* Why a permission cast cannot happen right now (the source
+   left, or the usage is spent) — { ok } when it can. Judges
+   the MODE's own source and descriptor, so a panel offer and
+   the cast itself agree. */
+function playGravePermissionModeCheck(G, who, card, mode) {
+  const P = G.players[who];
+  const src = P.battlefield.find(pm => pm.id === mode.permSourceId);
+  if (!src) return { ok: false, reason: (mode.permDesc ? mode.permDesc.source : 'The permission’s source') + ' is no longer on the battlefield — the permission is gone.' };
+  const d = mode.permDesc;
+  const used = playPermUsedMap(G, who);
+  if (d && d.perType) {
+    const spent = PLAY_PERM_TYPES87.find(f => f !== 'isLand' && !!card[f] && used['t:' + f]);
+    if (spent) return { ok: false, reason: d.source + ' has already let you cast a ' + PLAY_PERM_TYPE_NAMES87[spent] + ' spell from your graveyard this turn — one of each permanent type per turn.' };
+  }
+  if (d && d.once && used['once:' + mode.permSourceId])
+    return { ok: false, reason: d.source + ' lets you cast from your graveyard only once each turn — already used this turn.' };
+  return { ok: true };
+}
+
+/* Spend a permission cast's per-turn usage, as the cast is
+   made (playCastFromGraveyard calls this on its success
+   path). A Muldrotha cast spends EVERY permanent type the
+   cast card has; a once-form spends its single use. */
+function playMarkGravePermissionUsed(G, who, mode, castCard) {
+  const d = mode.permDesc;
+  if (!d) return;
+  const used = playPermUsedMap(G, who);
+  if (d.perType) PLAY_PERM_TYPES87.forEach(f => { if (f !== 'isLand' && castCard[f]) used['t:' + f] = mode.permSourceId; });
+  if (d.once) used['once:' + mode.permSourceId] = true;
+}
+
+/* The land-play offer a permission makes for a graveyard
+   land: { source, desc, pm } when one is live, { reason }
+   when a permission exists but its land slot is spent, null
+   when no permission covers lands at all. */
+function playGravePermissionLandOffer(G, who, card) {
+  if (!card || !card.isLand) return null;
+  const used = playPermUsedMap(G, who);
+  const sources = playGravePermSources(G, who);
+  let spentReason = null;
+  for (let si = 0; si < sources.length; si++) {
+    const d = sources[si].desc;
+    if (d.perType) {
+      if (used['land']) { spentReason = d.source + ' has already let you play a land from your graveyard this turn.'; continue; }
+      return { source: d.source, desc: d, pm: sources[si].pm };
+    }
+    if (d.lands) {
+      if (d.landSubtype && !playSubtypeIn(card.typeLine, d.landSubtype.toLowerCase())) continue;
+      return { source: d.source, desc: d, pm: sources[si].pm };
+    }
+  }
+  return spentReason ? { reason: spentReason } : null;
+}
+
+/* Play a land from the graveyard under a permission —
+   playPlayLand's twin: the same one-land-per-turn counter
+   (a permission is not an extra land drop), the same
+   enters-tapped evaluation, chosen-type pick, day/night
+   start, land ETB and landfall plumbing. The permission's
+   land slot (Muldrotha form) is spent as the land is played. */
+function playPlayLandFromGraveyard(G, who, graveIdx) {
+  const P = G.players[who];
+  const card = P.graveyard[graveIdx];
+  if (!card) return { ok: false, reason: 'That card is no longer in the graveyard.' };
+  if (!card.isLand) return { ok: false, reason: 'That is not a land.' };
+  const offer = playGravePermissionLandOffer(G, who, card);
+  if (!offer) return { ok: false, reason: 'No permanent you control lets you play lands from your graveyard.' };
+  if (offer.reason) return { ok: false, reason: offer.reason };
+  if (P.landsPlayed >= 1) return { ok: false, reason: 'Already played a land this turn.' };
+  const et = playEvalEntersTapped(G, who, card);
+  P.graveyard.splice(P.graveyard.indexOf(card), 1);
+  const pm = playNewPerm(G, card);
+  if (et.tapped) pm.tapped = true;
+  P.battlefield.push(pm);
+  P.landsPlayed++;
+  if (offer.desc.perType) playPermUsedMap(G, who)['land'] = offer.pm.id;
+  playChooseLandTypeOnEnter(G, who, pm);
+  playLog(G, P.name + ' played ' + card.name + ' from the graveyard (' + offer.source + '’s permission)' + (et.tapped ? ' (it entered tapped, as printed)' : '') + '.');
+  if (et.note) playLog(G, et.note);
+  if (!G.dayNight) { const dnFace = playParseDayNight(card); if (dnFace) playSetDayNight(G, dnFace); }
+  if (!G.dayNight) { const dnSet87 = playParseEntersDayNight(card); if (dnSet87) playSetDayNight(G, dnSet87); }
+  const landEtb = playParseEtb(card);
+  if (landEtb.length) {
+    if (!G.stack) G.stack = [];
+    G.stack.push({ kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: pm.id,
+      label: card.name + '’s enter-the-battlefield trigger', effects: landEtb, target: null, partial: false, needsTarget: false });
+    playLog(G, 'On the stack: ' + card.name + '’s enter-the-battlefield trigger (' + landEtb.map(playDescribeEffect).join(', ') + ').');
+  }
+  playFireEventItems(G, playCollectEventItems(G, { type: 'enters', who: who, pm: pm, card: card }, playEventWatchers(G)));
   playResolveStack(G);
   return { ok: true };
 }
@@ -18687,6 +19625,14 @@ function playAiGraveWants(G, who, card, mode) {
       .sort((a, b) => (a.c.cmc || 0) - (b.c.cmc || 0));
     if (others.length < mode.exileOthers + 1) return null; /* conservative: keep a spare */
     out.exileIdxs = others.slice(0, mode.exileOthers).map(x => x.i);
+  }
+  /* v87: a dash-cost mode's components get the AI's stated
+     cost heuristic (playAiExtraOpts) — a cost it would not
+     pay means the cast does not happen. */
+  if (mode.extra) {
+    const ao = playAiExtraOpts(G, who, mode.extra);
+    if (!ao) return null;
+    Object.assign(out, ao);
   }
   if (mode.cost.x > 0) out.xValue = playMaxX(G, who, mode.castCard, mode.cost);
   const castCard = mode.castCard;
@@ -18848,8 +19794,25 @@ function playTurnStamp(G) { return G.turn + ':' + G.active; }
    null types = any permanent. */
 function playSacMatches(spec, pm) {
   if (!spec || !pm) return false;
-  if (!spec.types) return true;
-  return spec.types.some(t => !!pm.card[PLAY_SPEC_TYPES[t]]);
+  if (!spec.types && !spec.subtypes) return true;
+  if (spec.types && spec.types.some(t => !!pm.card[PLAY_SPEC_TYPES[t]])) return true;
+  /* v87: a SUBTYPE alternative ("Sacrifice a Mountain",
+     "Sacrifice an artifact or Goblin" — the dash-cost forms)
+     matches on the type line, as an additional way in. Specs
+     parsed before v87 carry no subtypes and are unaffected. */
+  if (spec.subtypes && spec.subtypes.some(st => playSubtypeIn(pm.card.typeLine, String(st).toLowerCase()))) return true;
+  return false;
+}
+
+/* v87: a sacrifice spec in words, for prompts and refusals
+   ("a creature", "a Mountain", "an artifact or Goblin"). */
+function playSacSpecNoun(spec) {
+  if (!spec) return 'a permanent';
+  const bits = [];
+  (spec.types || []).forEach(t => bits.push(t));
+  (spec.subtypes || []).forEach(t => bits.push(t));
+  if (!bits.length) return 'a permanent';
+  return 'a' + (/^[aeiou]/i.test(bits[0]) ? 'n ' : ' ') + bits.join(' or ');
 }
 
 const PLAY_SAC_NOUNS = { creature: 'isCreature', artifact: 'isArtifact', enchantment: 'isEnchantment', land: 'isLand', planeswalker: 'isPlaneswalker', permanent: 'isPermanent' };
@@ -19287,6 +20250,13 @@ function playActivateAbility(G, who, permId, idx, opts) {
     });
     playLog(G, P.name + ' foraged — exiled ' + names.join(', ') + ' from the graveyard to pay for ' + pm.card.name + '’s ability.');
   }
+  /* v87: a paid forage is a forage, whichever route paid it —
+     the 'forage' event (Corpseberry Cultivator's watcher) is
+     queued here like at every other payment site, so it lands
+     on the stack above this ability. */
+  if (forageFood || forageExile) {
+    playQueueEventItems(G, playCollectEventItems(G, { type: 'forage', who: who }, playEventWatchers(G)));
+  }
   if (ab.oncePerTurn) { pm.abUsed = pm.abUsed || {}; pm.abUsed[idx] = playTurnStamp(G); }
   if (!G.stack) G.stack = [];
   const item = {
@@ -19534,7 +20504,7 @@ function playFireRadTrigger(G, who) {
   G.stack.push(item);
   playLog(G, 'On the stack: ' + item.label + ' (' + rad + ' rad counter' + (rad === 1 ? '' : 's') + ' — mill ' + rad + ', then lose 1 life and remove a rad counter for each nonland card milled).');
   playResolveStack(G);
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) {
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice) {
     G.beginPaused = 'rad';
   }
 }
@@ -19580,6 +20550,9 @@ function playNewGame(youCards, aiCards, opts) {
        and a manifest dread waiting on the human's choice of
        which of the top two cards goes to the graveyard. */
     pendingManifest: null, pendingDread: null,
+    /* v87: a "you may forage" rider waiting on the human's
+       yes/no (see playResolveTriggerEffects' mayforage case). */
+    pendingMayForage: null,
     /* v82: the human's own edict pick (see playResolveTriggerEffects). */
     pendingSacrifice: null,
     /* v75: Adventure cards waiting in exile — { who, card }
@@ -19660,7 +20633,7 @@ function playStartTurn(G, who) {
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { G.beginPaused = 'draw'; return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice) { G.beginPaused = 'draw'; return; }
   playDrawStep(G, who);
 }
 
@@ -20388,6 +21361,8 @@ function playPlayLand(G, who, handIdx, faceIdx) {
      and the one land ETB the engine reads — the energy gain —
      goes on the stack like any other ETB. */
   if (!G.dayNight) { const dnFace = playParseDayNight(landCard); if (dnFace) playSetDayNight(G, dnFace); }
+  /* v87: a land can carry the printed enters-static setter too. */
+  if (!G.dayNight) { const dnSet87 = playParseEntersDayNight(landCard); if (dnSet87) playSetDayNight(G, dnSet87); }
   const landEtb = playParseEtb(landCard);
   if (landEtb.length) {
     if (!G.stack) G.stack = [];
@@ -20463,6 +21438,11 @@ function playEnterPermanent(G, who, card, target, xValue, kicks, readAheadChapte
      daybound permanent enters; a nightbound face arriving
      face-up starts the game at night). */
   if (!G.dayNight) { const dnFace = playParseDayNight(card); if (dnFace) playSetDayNight(G, dnFace); }
+  /* v87: the printed ENTERS-STATIC setter (the Celestus class):
+     "If it's neither day nor night, it becomes day as this
+     creature enters" starts the tracking the same way, on any
+     permanent that prints it — daybound or not. */
+  if (!G.dayNight) { const dnSet87 = playParseEntersDayNight(card); if (dnSet87) playSetDayNight(G, dnSet87); }
   /* v68: other permanents' enters watchers see this entry. The
      records queue only (matched against the battlefield as it now
      stands, the new permanent included — it still never matches
@@ -20824,10 +21804,26 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
      entwine join the total BEFORE reducers apply — the real
      order: choose the extras, work out the total, then reduce. */
   let kicks = 0;
+  /* v87: the collected choices for a dash-cost kicker's
+     non-mana components (the human's arrive in castOpts; the
+     AI's are derived below). */
+  let kickExtraOpts87 = (castOpts && castOpts.extraOpts) || null;
   if (kickInfo) {
     if (castOpts && typeof castOpts.kicks === 'number') kicks = Math.max(0, Math.floor(castOpts.kicks));
     else if (who === 'ai') kicks = playAiChooseKicks(G, who, castCard, costWithX);
     if (!kickInfo.multi) kicks = Math.min(kicks, 1);
+    /* v87: a dash-cost kicker never takes more than one kick
+       (no dash multikicker is printed), and the AI pays its
+       non-mana components only under the stated cost
+       heuristic (playAiExtraOpts) — a refusal there means no
+       kick, never a silently cheaper one. */
+    if (kickInfo.extra) {
+      kicks = Math.min(kicks, 1);
+      if (who === 'ai' && kicks > 0 && !kickExtraOpts87) {
+        kickExtraOpts87 = playAiExtraOpts(G, who, kickInfo.extra);
+        if (!kickExtraOpts87) kicks = 0;
+      }
+    }
   }
   let costWithExtras = costWithX;
   if (kicks > 0 || entwineInfo) {
@@ -20836,14 +21832,68 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
     if (kickInfo) for (let ki = 0; ki < kicks; ki++) (kickInfo.cost.pips || []).forEach(p => costWithExtras.pips.push(p));
     if (entwineInfo) (entwineInfo.cost.pips || []).forEach(p => costWithExtras.pips.push(p));
   }
+  /* v87: SPELL-SIDE FORAGE (Feed the Cycle class) — the
+     forage is an additional cost collected as the spell is
+     cast, before it goes on the stack. The route arrives as
+     castOpts.forageRoute ('forage' or 'payalt'); with no
+     route supplied (the AI, or a headless call) the stated
+     default is: forage when a forage is payable, else the
+     printed alternative, else refuse. The alternative merges
+     into the mana cost here so it is paid exactly once, by
+     the one payment below; the forage itself is paid right
+     after the mana succeeds (playPayForage87), so an
+     unpayable forage refuses the cast with its reason and
+     nothing is half-paid. */
+  const forage87 = fuseMode ? null : playParseSpellForage(castCard);
+  let forageRoute87 = null;
+  if (forage87) {
+    forageRoute87 = (castOpts && castOpts.forageRoute) ||
+      (playCanForage(P) ? 'forage' : (forage87.payAlt ? 'payalt' : null));
+    if (!forageRoute87 || (forageRoute87 === 'forage' && !playCanForage(P)))
+      return { ok: false, reason: castCard.name + ' needs a forage to cast — no Food to sacrifice and fewer than three cards in the graveyard.' };
+    if (forageRoute87 === 'payalt') {
+      if (!forage87.payAlt) return { ok: false, reason: castCard.name + ' prints no alternative to foraging.' };
+      costWithExtras = { generic: (costWithExtras.generic || 0) + (forage87.payAlt.generic || 0),
+        pips: (costWithExtras.pips || []).concat(forage87.payAlt.pips || []), x: 0 };
+    }
+  }
   /* v72: a cost reducer on the caster's battlefield lowers the
      GENERIC part of the cost (never a coloured pip); the
      reduction and its sources are logged, never silent. */
   const effCost = playReducedCost(G, who, castCard, costWithExtras);
+  /* v87: a dash-cost kicker's non-mana components are checked
+     against the collected choices before the mana is touched
+     — the cast card itself may not be discarded to pay them. */
+  if (kickInfo && kickInfo.extra && kicks > 0) {
+    const xc = playCheckExtraCost(G, who, kickInfo.extra, Object.assign({}, kickExtraOpts87 || {}, { excludeHandIdx: handIdx }));
+    if (!xc.ok) return { ok: false, reason: xc.reason };
+  }
   const pay = playPayCost(G, who, effCost, { payFor: { kind: 'spell', card: castCard } });
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (castCard.manaCost || 'its cost') +
     (kicks > 0 ? ' kicked ' + (kicks === 1 ? 'once' : kicks + ' times') + ' (' + kickInfo.costText + ' each)' : '') +
     (entwineInfo ? ' with entwine (' + entwineInfo.costText + ')' : '') + '.' };
+  /* v87: the kicker's non-mana components are paid now the
+     mana has succeeded — BEFORE the card leaves the hand,
+     because a discard component is chosen from the hand as it
+     stands (the cast card itself excluded). The components
+     were validated above with these same choices, so the
+     payment cannot come up short; the hand is then re-found
+     by identity, since a discard may have shifted it. */
+  if (kickInfo && kickInfo.extra && kicks > 0) {
+    const xp = playPayExtraCost(G, who, kickInfo.extra, Object.assign({}, kickExtraOpts87 || {}, { excludeHandIdx: handIdx }), castCard.name + '’s kicker');
+    if (!xp.ok) return { ok: false, reason: xp.reason };
+    const cur87 = P.hand.indexOf(card);
+    if (cur87 >= 0) handIdx = cur87;
+  }
+  /* v87: the forage payment itself, now the mana has
+     succeeded — the collected route (a tapped Food, or the
+     three most recent graveyard cards) rides in castOpts. */
+  if (forage87 && forageRoute87 === 'forage') {
+    const fp = playPayForage87(G, who, castOpts || {}, castCard.name);
+    if (!fp.ok) return { ok: false, reason: fp.reason };
+    const cur87 = P.hand.indexOf(card);
+    if (cur87 >= 0) handIdx = cur87;
+  }
   P.hand.splice(handIdx, 1);
   playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one face of ' + card.name + ' — the other face does not happen)' : '') + (hasX ? ' with X = ' + xv : '') +
     (fuseMode ? ' — BOTH halves together (fuse)' : '') +
@@ -21020,6 +22070,7 @@ function playApplyEffect(G, who, card, effect, target) {
        touches a life total. */
     if (pm.card.isBattle) {
       pm.defense = Math.max(0, (pm.defense || 0) - effect.amount);
+      if (effect.amount > 0) pm.defeater = who; /* v87: a Control Point's rider needs the player who defeated it */
       playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + ' — it loses that many defense counters (' + pm.defense + ' left).');
       if (playCardHasKw(card, 'lifelink')) {
         playGainLife(G, who, effect.amount);
@@ -21272,6 +22323,31 @@ function playSweepDeaths(G) {
 function playDefeatBattle(G, who, pm) {
   const P = G.players[who];
   const whole = pm.wholeCard || pm.card;
+  /* v87: a CONTROL POINT's printed defeat rider — "When this
+     permanent is defeated, exile it. If you do, return it to
+     the battlefield under the control of the player who
+     defeated it." — claimed for the two playtest printings:
+     the shape is the subtype itself, the way the Siege door
+     keys off its subtype. The defeater is the player whose
+     damage removed the last defense counter (pm.defeater,
+     recorded at the damage sites); with no recorded defeater
+     the protector keeps it — the conservative fallback. The
+     card re-enters at its printed defense under its new
+     controller, who becomes the player attacking it (this
+     engine's battle model: a battle is attacked by its
+     controller, and its protector is the other player). The
+     generic "printed defeat text" note below does NOT print
+     for a Control Point — its text is run, not noted. */
+  if (pm.card.isControlPoint) {
+    const defeater = (pm.defeater && G.players[pm.defeater]) ? pm.defeater : (pm.protector || who);
+    playLog(G, pm.card.name + ' is DEFEATED — its last defense counter is gone. As printed, it is exiled and returns to the battlefield under the control of the player who defeated it (' + G.players[defeater].name + ').');
+    playRemovePerm(G, who, pm, 'exile');
+    const ix87 = G.players[who].exile.indexOf(whole);
+    if (ix87 >= 0) G.players[who].exile.splice(ix87, 1);
+    const fresh87 = playEnterPermanent(G, defeater, whole, {});
+    if (fresh87) playLog(G, whole.name + ' returns under ' + G.players[defeater].name + '’s control at its printed defense (' + (whole.defense || 0) + '), protected by ' + G.players[fresh87.protector].name + '.');
+    return;
+  }
   const back = (pm.card.isSiege && whole.faces && whole.faces.length >= 2) ? whole.faces[1] : null;
   if (!back) {
     playLog(G, pm.card.name + ' is DEFEATED — its last defense counter is gone, and it goes to the graveyard.');
@@ -21745,6 +22821,7 @@ function playCombatDamageStep(G, pc, firstStep) {
            NOT combat damage to a player (no triggers, no
            commander damage); lifelink below still counts it. */
         aimBattle.defense = Math.max(0, (aimBattle.defense || 0) - toPlayer);
+        if (toPlayer > 0) aimBattle.defeater = pc.attacker; /* v87: a Control Point's rider needs the player who defeated it */
         dealt += toPlayer;
         playLog(G, a.card.name + ' hit ' + aimBattle.card.name + ' for ' + toPlayer + ' — the battle loses that many defense counters (' + aimBattle.defense + ' left).');
       } else {
@@ -22095,7 +23172,7 @@ function playAiMain(G, who) {
      staged turn flow resumes it when the stack settles — it never
      plays on through a pending human decision. */
   const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice ||
-    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice); /* v69 pauses join the list; v72 adds the grave pick */
+    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice); /* v69 pauses join the list; v72 adds the grave pick */
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
@@ -22167,6 +23244,27 @@ function playAiMain(G, who) {
           if (!wants) continue;
           const res = playCastFromGraveyard(G, who, gi, gModes[mi].kind, wants);
           if (res.ok) { actedGrave = true; playResolveStack(G); }
+        }
+        /* v87: a static PERMISSION cast (Muldrotha class) —
+           the graveyard card prints no mode for it, so the
+           permission builder is asked directly and the
+           synthetic mode rides the normal path. */
+        if (!actedGrave) {
+          const permMode87 = playGravePermissionCastMode(G, who, gc);
+          if (permMode87) {
+            const pres = playCastFromGraveyard(G, who, gi, 'permission', { modeOverride: permMode87 });
+            if (pres.ok) { actedGrave = true; playResolveStack(G); }
+          }
+        }
+        /* v87: a permission land play — only when the AI holds
+           no land in hand (a permission land is the fallback
+           drop, never a reason to skip a hand land). */
+        if (!actedGrave && gc.isLand && !P.landsPlayed && !P.hand.some(c => c.isLand)) {
+          const offer87 = playGravePermissionLandOffer(G, who, gc);
+          if (offer87 && !offer87.reason) {
+            const lres = playPlayLandFromGraveyard(G, who, gi);
+            if (lres.ok) { actedGrave = true; playResolveStack(G); }
+          }
         }
       }
       if (!actedGrave) break;
@@ -22537,7 +23635,7 @@ function playAiRunTurn(G) {
     playAiMain(G, 'ai');
     if (G.winner) { G.aiStage = null; return 'done'; }
     /* v68: the AI's main can pause on a human event trigger now. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice) return 'paused';
     if (playBeginCombat(G)) return 'paused';
     G.aiStage = 'attack';
   }
@@ -22570,7 +23668,7 @@ function playAiFinishTurn(G) {
     playAiMain(G, 'ai');
     /* v68: the second main can pause on a human event trigger;
        resuming re-enters here and goes straight to the end step. */
-    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice)) { G.aiMain2Paused = true; return 'paused'; }
+    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice)) { G.aiMain2Paused = true; return 'paused'; }
     if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   } else if (!G.winner && G.aiMain2Paused) {
     G.aiMain2Paused = false;
@@ -22664,6 +23762,18 @@ const playUI = {
   /* v85: sagaCast = the read-ahead chapter chooser open for a
      cast (the starting chapter rides the cast like kicks do). */
   sagaCast: null,
+  /* v87: the extra-cost collection panels — a dash cycling /
+     kicker / flashback cost with a sacrifice, discard or
+     forage component collects its picks BEFORE anything is
+     paid (the same discipline as graveCast): cycleCost
+     { handIdx, extra, sacId, discardIdxs, forageMode,
+     forageFoodId, forageStage }; kickCost { idx, card, kick,
+     kicks, faceIdx, …same picks }; graveCost { graveIdx,
+     modeKind, modeIdx, extra, …same picks }; forageCast = a
+     spell-side forage route being chosen ({ idx, card,
+     forage, route, foodId, stage }) — its choice rides the
+     cast like kicks do. */
+  cycleCost: null, kickCost: null, graveCost: null, forageCast: null, pendingGraveExtra: null,
   selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {},
   /* v66: what to do once a paused stack fully settles
      ('attackers' after begin-combat triggers, 'end-turn' after
@@ -22976,7 +24086,7 @@ async function playStartGame() {
       '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).' + modeNote;
     playUI.game.log.push(playUI.deckSizeNote);
     playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null; playUI.modeCast = null;
-    playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null;
+    playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
     playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
     $('#play-game').hidden = false;
@@ -23027,7 +24137,7 @@ function playLockScroll(on) {
 function playQuitGame() {
   playUI.game = null;
   playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
   playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
   const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
   const look = $('#play-look'); if (look) look.hidden = true;
@@ -23366,6 +24476,14 @@ function renderPlayGravePanel(box) {
     '. A card with a graveyard cast shows its button under it, with the full cost written on the button; the extra choices (which land to discard, which cards to exile) are asked for before anything is paid.</p>';
   you.graveyard.map((c, i) => ({ c: c, i: i })).reverse().forEach(x => {
     const modes = playParseGraveModes(x.c);
+    /* v87: a static PERMISSION offer (Muldrotha class) rides
+       beside the printed modes, labelled with its granting
+       source; a permission LAND play gets its own button
+       below. Both live only while the source does and the
+       per-turn usage lasts — the check names which. */
+    const permMode87 = playGravePermissionCastMode(G, 'you', x.c);
+    if (permMode87) modes.push(permMode87);
+    const landOffer87 = x.c.isLand ? playGravePermissionLandOffer(G, 'you', x.c) : null;
     html += '<div class="row wrap gap" style="align-items:flex-start;margin-top:6px;">' +
       '<div class="play-tile play-hand-tile">' + playTileArt(x.c) + '<span class="play-tile-label">' + esc(x.c.name) + '</span></div>' +
       '<div>' + (modes.length ? modes.map(mode => {
@@ -23382,7 +24500,9 @@ function renderPlayGravePanel(box) {
             'Cast — ' + esc(mode.label) + ' ' + esc(mode.costText || '') + esc(extra) + '</button>';
         }
         return '<div class="row wrap gap">' + btns + (chk.ok ? '' : '<span class="muted small">' + esc(chk.reason) + '</span>') + '</div>';
-      }).join('') : '<span class="muted small">No graveyard cast.</span>') + '</div></div>';
+      }).join('') : (landOffer87 ? '' : '<span class="muted small">No graveyard cast.</span>')) +
+      (landOffer87 ? '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="grave-play-land" data-midx="' + x.i + '">Play land — via ' + esc(landOffer87.source || 'a permission') + '</button>' +
+        (landOffer87.reason ? '<span class="muted small">' + esc(landOffer87.reason) + '</span>' : (you.landsPlayed >= 1 ? '<span class="muted small">Already played a land this turn.</span>' : '')) + '</div>' : '') + '</div></div>';
   });
   box.innerHTML = html;
   box.hidden = false;
@@ -23401,8 +24521,14 @@ function playBeginGraveCast(graveIdx, modeKind, modeIdx) {
   const you = G.players.you;
   const card = you.graveyard[graveIdx];
   if (!card) { renderPlay(); return; }
-  const mode = playParseGraveModes(card).find(mm => mm.kind === modeKind);
+  /* v87: a PERMISSION cast's mode comes from its builder (the
+     card prints none); a dash-cost mode's collected picks
+     arrive stashed in playUI.pendingGraveExtra. */
+  const mode = playParseGraveModes(card).find(mm => mm.kind === modeKind) ||
+    (modeKind === 'permission' ? playGravePermissionCastMode(G, 'you', card) : null);
   if (!mode) { showNotice('That graveyard cast is not one the game can run.', 4000); renderPlay(); return; }
+  const extraOpts87 = playUI.pendingGraveExtra || null;
+  playUI.pendingGraveExtra = null;
   const chk = playGraveModeCheck(G, 'you', card, mode);
   if (!chk.ok) { showNotice(chk.reason, 4500); renderPlay(); return; }
   const castCard = mode.castCard;
@@ -23420,7 +24546,8 @@ function playBeginGraveCast(graveIdx, modeKind, modeIdx) {
     { kind: 'aura', auraSpec: castCard.auraTarget || playParseAuraTarget(castCard) } : null;
   const gc = { graveIdx: graveIdx, modeKind: modeKind, mode: mode, card: card, castCard: castCard,
     effect: aura || effect, modeEffect: modeEffect, modeText: modeText, aura: !!aura,
-    stage: null, discardIdx: null, exileIdxs: [], x: 0, max: 0, target: null, target2: null, target1: null };
+    stage: null, discardIdx: null, exileIdxs: [], x: 0, max: 0, target: null, target2: null, target1: null,
+    extraOpts: extraOpts87 };
   if (mode.discardLand || mode.discardCard) gc.stage = 'discard';
   else if (mode.exileOthers) gc.stage = 'exile';
   else if (mode.cost.x > 0) { gc.stage = 'x'; gc.max = playMaxX(G, 'you', castCard, mode.cost); }
@@ -23443,7 +24570,14 @@ function playFinishGraveCast() {
   playUI.graveCast = null;
   const res = playCastFromGraveyard(G, 'you', gc.graveIdx, gc.modeKind, {
     target: gc.target, target2: gc.target2, modeEffect: gc.modeEffect, modeText: gc.modeText,
-    xValue: gc.x, discardIdx: gc.discardIdx, exileIdxs: gc.exileIdxs
+    xValue: gc.x, discardIdx: gc.discardIdx, exileIdxs: gc.exileIdxs,
+    /* v87: the mode as built (a permission mode exists only
+       as this object) and a dash-cost mode's collected picks. */
+    modeOverride: gc.mode,
+    sacPermId: gc.extraOpts ? gc.extraOpts.sacPermId : null,
+    discardIdxs: gc.extraOpts ? gc.extraOpts.discardIdxs : null,
+    forageMode: gc.extraOpts ? gc.extraOpts.forageMode : null,
+    forageFoodId: gc.extraOpts ? gc.extraOpts.forageFoodId : null
   });
   if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4500);
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -23720,6 +24854,20 @@ function renderPlayActions() {
       '<div class="row wrap gap">' +
       opts.map(o => '<button type="button" class="btn btn-accent" data-pact="btn" data-act="counter-cast" data-midx="' + o.idx + '">Counter with ' + esc(o.card.name) + (o.card.manaCost ? ' (' + esc(o.card.manaCost) + ')' : '') + '</button>').join('') +
       '<button type="button" class="btn" data-pact="btn" data-act="counter-pass">Let it resolve</button></div>';
+  } else if (G.pendingMayForage) {
+    /* v87: a "you may forage" rider waits on the human's
+       yes/no — the may is the player's choice at resolution,
+       never auto-yes (and never auto-no: the panel stands
+       until they answer). */
+    const pmf = G.pendingMayForage, P = G.players.you;
+    html = '<p><strong>' + esc(pmf.item.sourceName) + '</strong> — you may forage.' +
+      (pmf.effect.then && pmf.effect.then.length ? ' If you do: ' + pmf.effect.then.map(playDescribeEffect).join(', ') + '.' : '') +
+      ' Foraging is your choice; the game never forages for you.</p>' +
+      (pmf.stage === 'food' ? '<p class="muted">Tap the Food you want to sacrifice.</p>' : '') +
+      '<div class="row wrap gap">' +
+      (P.battlefield.filter(pm => playCardIsFood(pm.card)).length ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="mayforage-food">Forage — sacrifice a Food</button>' : '') +
+      (P.graveyard.length >= 3 ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="mayforage-exile">Forage — exile 3 graveyard cards</button>' : '') +
+      '<button type="button" class="btn" data-pact="btn" data-act="mayforage-no">Don’t forage</button></div>';
   } else if (G.pendingModeChoice) {
     /* v69: your modal enters-the-battlefield trigger is on the
        stack waiting for its mode. Resolvable modes are solid;
@@ -24005,6 +25153,38 @@ function renderPlayActions() {
         }).join('') +
         (scFuse ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-fuse">Both halves — fuse (' + esc(scFuse.f0.manaCost || '') + ' + ' + esc(scFuse.f1.manaCost || '') + ')</button>' : '') +
         '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
+    } else if (playUI.forageCast) {
+      /* v87: the spell-side forage chooser (Feed the Cycle) —
+         the route is picked before the cast continues; an
+         unpayable route simply is not offered, and the
+         confirm button says what is still needed. */
+      const fc = playUI.forageCast, P = you;
+      html = '<p><strong>' + esc(fc.card.name) + '</strong> — as an additional cost to cast it, you must forage' +
+        (fc.forage.payAlt ? ', or pay ' + esc(fc.forage.payAltText) + ' instead' : '') +
+        '. The forage is collected as the spell is cast, before it goes on the stack.</p>';
+      if (fc.route === 'payalt') html += '<p>Paying ' + esc(fc.forage.payAltText) + ' instead of foraging.</p>';
+      else if (fc.route === 'exile') html += '<p>Foraging by exiling the three most recent cards of your graveyard.</p>';
+      else if (fc.route === 'food') html += '<p>' + (fc.foodId != null ? 'Foraging by sacrificing your Food.' : 'Tap the Food you want to sacrifice.') + '</p>';
+      html += '<div class="row wrap gap">' +
+        (P.battlefield.filter(pm => playCardIsFood(pm.card)).length ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="foragecast-food">Forage — sacrifice a Food</button>' : '') +
+        (P.graveyard.length >= 3 ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="foragecast-exile">Forage — exile 3 graveyard cards</button>' : '') +
+        (fc.forage.payAlt ? '<button type="button" class="btn" data-pact="btn" data-act="foragecast-payalt">Pay ' + esc(fc.forage.payAltText) + ' instead</button>' : '') +
+        '<button type="button" class="btn btn-accent" data-pact="btn" data-act="foragecast-confirm">Cast ' + esc(fc.card.name) + '</button>' +
+        '<button type="button" class="btn" data-pact="btn" data-act="foragecast-cancel">Cancel</button></div>';
+      if (!fc.route) html += '<p class="muted">Still needed: choose how to pay the forage' + (fc.forage.payAlt ? ' (or pay the alternative)' : '') + '.</p>';
+      else if (fc.route === 'food' && fc.foodId == null) html += '<p class="muted">Still needed: tap the Food to sacrifice.</p>';
+    } else if (playUI.cycleCost) {
+      /* v87: the dash cycling collection panel. */
+      html = playRenderCostPanel87(playUI.cycleCost, 'cycle',
+        '<p><strong>' + esc(playUI.cycleCost.cardName) + '</strong> — cycling it costs more than mana.</p>');
+    } else if (playUI.kickCost) {
+      /* v87: the dash kicker collection panel. */
+      html = playRenderCostPanel87(playUI.kickCost, 'kick',
+        '<p><strong>' + esc(playUI.kickCost.card.name) + '</strong> — kicking it costs more than mana.</p>');
+    } else if (playUI.graveCost) {
+      /* v87: the dash flashback collection panel. */
+      html = playRenderCostPanel87(playUI.graveCost, 'grave',
+        '<p><strong>' + esc(playUI.graveCost.cardName) + '</strong> — casting it from your graveyard costs more than mana.</p>');
     } else if (playUI.kickCast) {
       /* v84: the kicker chooser — a stepper for multikicker
          (capped at what the planner can actually pay), a plain
@@ -24290,7 +25470,7 @@ function playFinishHumanTurn() {
   if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
   playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
@@ -24331,7 +25511,7 @@ function playAfterStack() {
   if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
@@ -24414,19 +25594,21 @@ function playContinueCastWithKicks(kc) {
   const G = playUI.game;
   const card = kc.card, idx = kc.idx, kicks = kc.kicks || 0;
   playUI.kickCast = null;
+  /* v87: a dash kicker's collected picks ride along too. */
+  const xo87 = kc.extraOpts || null;
   if (card.cost && card.cost.x > 0) {
-    playUI.xCast = { idx: idx, card: card, x: 0, max: playMaxX(G, 'you', card), faceIdx: kc.faceIdx, kicks: kicks };
+    playUI.xCast = { idx: idx, card: card, x: 0, max: playMaxX(G, 'you', card), faceIdx: kc.faceIdx, kicks: kicks, extraOpts: xo87 };
     renderPlay();
     return;
   }
   const eff = playParseEffect(card);
   if (card.isAura && card.auraTarget) {
-    playUI.pendingCast = { idx: idx, card: card, effect: { kind: 'aura', auraSpec: card.auraTarget }, aura: true, kicks: kicks, faceIdx: kc.faceIdx };
+    playUI.pendingCast = { idx: idx, card: card, effect: { kind: 'aura', auraSpec: card.auraTarget }, aura: true, kicks: kicks, faceIdx: kc.faceIdx, extraOpts: xo87 };
     renderPlay();
     return;
   }
   if (eff.kind === 'modal') {
-    playUI.modeCast = { idx: idx, card: card, modal: eff, faceIdx: kc.faceIdx, kicks: kicks };
+    playUI.modeCast = { idx: idx, card: card, modal: eff, faceIdx: kc.faceIdx, kicks: kicks, extraOpts: xo87 };
     renderPlay();
     return;
   }
@@ -24436,17 +25618,17 @@ function playContinueCastWithKicks(kc) {
     return;
   }
   if (playSpellNeedsTarget(eff)) {
-    playUI.pendingCast = { idx: idx, card: card, effect: eff, kicks: kicks, faceIdx: kc.faceIdx };
+    playUI.pendingCast = { idx: idx, card: card, effect: eff, kicks: kicks, faceIdx: kc.faceIdx, extraOpts: xo87 };
     renderPlay();
     return;
   }
   const etbT = playEtbTargetForKicks(card, kicks);
   if (etbT) {
-    playUI.pendingCast = { idx: idx, card: card, effect: etbT, etb: true, kicks: kicks, faceIdx: kc.faceIdx };
+    playUI.pendingCast = { idx: idx, card: card, effect: etbT, etb: true, kicks: kicks, faceIdx: kc.faceIdx, extraOpts: xo87 };
     renderPlay();
     return;
   }
-  const res = playCast(G, 'you', idx, null, null, kc.faceIdx, undefined, null, { kicks: kicks });
+  const res = playCast(G, 'you', idx, null, null, kc.faceIdx, undefined, null, { kicks: kicks, extraOpts: xo87 });
   if (!res.ok) showNotice(res.reason, 4000);
   playUI.selHand = -1;
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -24482,6 +25664,119 @@ function playContinueCastWithChapter(sc, n) {
   renderPlay();
 }
 
+/* v87: what a collected extra-cost choice set still lacks,
+   in plain words — null when it is complete. The collection
+   panels show it, and their confirm buttons repeat it when
+   tapped early (the v71 rule: a shown-but-unusable button
+   says why). */
+function playExtraCostMissing(st, x) {
+  if (!x) return null;
+  if (x.sacrifice && st.sacId == null) return 'choose the permanent to sacrifice — tap one that matches (' + playSacSpecNoun(x.sacrifice) + ')';
+  if (x.discard && (st.discardIdxs || []).length !== x.discard.n) return 'choose the ' + x.discard.n + ' card' + (x.discard.n > 1 ? 's' : '') + ' to discard — tap ' + (x.discard.n > 1 ? 'them' : 'it') + ' in your hand';
+  if (x.forage && !st.forageMode) return 'choose how to forage — sacrifice a Food, or exile three graveyard cards';
+  if (x.forage && st.forageMode === 'food' && st.forageFoodId == null) return 'tap the Food you want to sacrifice';
+  return null;
+}
+
+/* The engine opts a collection state hands to a payment. */
+function playExtraCostOpts(st) {
+  return { sacPermId: st.sacId != null ? st.sacId : null, discardIdxs: (st.discardIdxs || []).slice(),
+    forageMode: st.forageMode || null, forageFoodId: st.forageFoodId != null ? st.forageFoodId : null, forageGraveIdxs: null };
+}
+
+/* v87: one renderer for the three extra-cost collection
+   panels (dash cycling / dash kicker / dash flashback) —
+   they differ only in title, confirm label and state.
+   Returns the panel HTML. */
+function playRenderCostPanel87(st, kind, titleHtml) {
+  const G = playUI.game;
+  const P = G.players.you;
+  const x = st.extra;
+  const missing = playExtraCostMissing(st, x);
+  let html = titleHtml;
+  html += '<p class="muted">Its cost also includes: <strong>' + esc(x.text) + '</strong>. Nothing is paid until you confirm.</p>';
+  if (x.payLife) html += '<p>Paying ' + x.payLife + ' life is part of it (you have ' + P.life + ') — paid at confirm, and logged. Life is never paid silently.</p>';
+  if (x.sacrifice) {
+    const v = st.sacId != null ? P.battlefield.find(pm => pm.id === st.sacId) : null;
+    html += '<p>' + (v ? 'Sacrificing: <strong>' + esc(v.card.name) + '</strong> — tap a different matching permanent to change it.' : 'Tap one of your permanents that matches (' + esc(playSacSpecNoun(x.sacrifice)) + ') to choose the sacrifice.') + '</p>';
+  }
+  if (x.discard) html += '<p>' + ((st.discardIdxs || []).length >= x.discard.n ? 'Discard chosen — tap a chosen card again to unchoose it.' : 'Tap ' + x.discard.n + ' card' + (x.discard.n > 1 ? 's' : '') + ' in your hand to discard' + (x.discard.filter ? ' (matching the printed type)' : '') + ' — ' + (st.discardIdxs || []).length + ' of ' + x.discard.n + ' chosen.') + '</p>';
+  if (x.forage) {
+    html += '<p>' + (st.forageMode === 'exile' ? 'Foraging by exiling the three most recent cards of your graveyard.' : st.forageMode === 'food' ? (st.forageFoodId != null ? 'Foraging by sacrificing your Food.' : 'Tap the Food you want to sacrifice.') : 'Choose how to forage:') + '</p>';
+    html += '<div class="play-actions">' +
+      (P.battlefield.filter(pm => playCardIsFood(pm.card)).length ? '<button data-act="' + kind + 'cost-forage-food">Forage — sacrifice a Food</button>' : '') +
+      (P.graveyard.length >= 3 ? '<button data-act="' + kind + 'cost-forage-exile">Forage — exile 3 graveyard cards</button>' : '') + '</div>';
+  }
+  html += '<div class="play-actions">' +
+    '<button data-act="' + kind + 'cost-confirm">' + (kind === 'cycle' ? 'Cycle it' : kind === 'kick' ? 'Cast it kicked' : 'Cast it') + '</button>' +
+    (kind === 'kick' ? '<button data-act="kickcost-unkicked">Cast it unkicked instead</button>' : '') +
+    '<button data-act="' + kind + 'cost-cancel">Cancel</button></div>';
+  if (missing) html += '<p class="muted">Still needed: ' + esc(missing) + '.</p>';
+  return html;
+}
+
+/* v87: a chosen kick whose cost carries a sacrifice /
+   discard / forage component detours through the kickCost
+   collection panel before the cast continues. Returns true
+   when the panel opened (the caller stops there). */
+function playUIOpenKickCost(kc) {
+  const x = kc.kick && kc.kick.extra;
+  if (!kc.kicks || !x || !(x.sacrifice || x.discard || x.forage)) return false;
+  playUI.kickCast = null;
+  playUI.kickCost = { idx: kc.idx, card: kc.card, kick: kc.kick, kicks: kc.kicks, faceIdx: kc.faceIdx,
+    extra: x, sacId: null, discardIdxs: [], forageMode: null, forageFoodId: null, forageStage: null };
+  renderPlay();
+  return true;
+}
+
+/* v87: the cast flow AFTER a spell-side forage route is
+   chosen — mirrors playContinueCastWithKicks (X, modes,
+   targets) with the forage choice riding every branch into
+   playCast's castOpts. */
+function playContinueCastWithForage(fc, fopts) {
+  const G = playUI.game;
+  const card = fc.card, idx = fc.idx;
+  playUI.forageCast = null;
+  if (card.cost && card.cost.x > 0) {
+    playUI.xCast = { idx: idx, card: card, x: 0, max: playMaxX(G, 'you', card), forageOpts: fopts };
+    renderPlay();
+    return;
+  }
+  const eff = playParseEffect(card);
+  if (card.isAura && card.auraTarget) {
+    playUI.pendingCast = { idx: idx, card: card, effect: { kind: 'aura', auraSpec: card.auraTarget }, aura: true, forageOpts: fopts };
+    renderPlay();
+    return;
+  }
+  if (eff.kind === 'modal') {
+    playUI.modeCast = { idx: idx, card: card, modal: eff, forageOpts: fopts };
+    renderPlay();
+    return;
+  }
+  if (eff.kind === 'counter') {
+    showNotice('That counters a spell — cast it while a spell is on the stack (use the Resolve / Cast buttons there).', 4500);
+    renderPlay();
+    return;
+  }
+  if (playSpellNeedsTarget(eff)) {
+    playUI.pendingCast = { idx: idx, card: card, effect: eff, forageOpts: fopts };
+    renderPlay();
+    return;
+  }
+  const etbT = playEtbTargetEffect(card);
+  if (etbT) {
+    playUI.pendingCast = { idx: idx, card: card, effect: etbT, etb: true, forageOpts: fopts };
+    renderPlay();
+    return;
+  }
+  const res = playCast(G, 'you', idx, null, null, undefined, undefined, null,
+    { forageRoute: fopts.forageRoute, forageFoodId: fopts.forageFoodId, forageMode: fopts.forageMode });
+  if (!res.ok) showNotice(res.reason, 4000);
+  playUI.selHand = -1;
+  if (G.pendingLook) playUI.lookBottom = new Set();
+  renderPlay();
+}
+
 function playResolvePendingCast(target) {
   const G = playUI.game;
   const pc = playUI.pendingCast;
@@ -24497,7 +25792,14 @@ function playResolvePendingCast(target) {
      options through as playCast's 9th argument. */
   const t1 = pc.fuse ? (pc.fuseT1 || null) : (pc.target1 || target);
   const t2 = pc.fuse ? (pc.fuseStage === 1 ? target : null) : (pc.target1 ? target : null);
-  const castOpts84 = pc.fuse ? { fuse: true } : (pc.entwine ? { entwine: true } : (typeof pc.kicks === 'number' ? { kicks: pc.kicks } : (typeof pc.readAhead === 'number' ? { readAhead: pc.readAhead } : undefined))); /* v85: a read-ahead chapter rides along too */
+  let castOpts84 = pc.fuse ? { fuse: true } : (pc.entwine ? { entwine: true } : (typeof pc.kicks === 'number' ? { kicks: pc.kicks } : (typeof pc.readAhead === 'number' ? { readAhead: pc.readAhead } : undefined))); /* v85: a read-ahead chapter rides along too */
+  /* v87: a dash kicker's collected picks and a spell-side
+     forage route ride the targeted cast the same way. */
+  if (pc.extraOpts || pc.forageOpts) {
+    castOpts84 = Object.assign({}, castOpts84 || {},
+      pc.extraOpts ? { extraOpts: pc.extraOpts } : {},
+      pc.forageOpts ? { forageRoute: pc.forageOpts.forageRoute, forageFoodId: pc.forageOpts.forageFoodId, forageMode: pc.forageOpts.forageMode } : {});
+  }
   if (pc.commander) res = playCastCommander(G, 'you', target, pc.xValue);
   else if (pc.adventureCard) res = playCastFromExile(G, 'you', pc.adventureCard, target); /* v75: a creature cast from exile, off an adventure */
   else res = playCast(G, 'you', pc.idx, t1, pc.modeEffect || null, pc.faceIdx, pc.xValue, t2, castOpts84); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too; v77: a second target rides along; v84: fuse / entwine / kicks ride along */
@@ -24868,6 +26170,42 @@ function playHandlePermTap(side, pid) {
     }
     return;
   }
+  /* v87: while an extra-cost collection panel stands (dash
+     cycling / kicker / flashback), your permanent taps ARE
+     its picks — the Food for a chosen forage route, or the
+     sacrifice victim. A wrong tap says why. The same goes
+     for the spell-side forage chooser's Food stage and a
+     paused "you may forage" prompt's Food stage. */
+  {
+    const costTap87 = playUI.cycleCost || playUI.kickCost || playUI.graveCost;
+    if (costTap87 && side === 'you' && pm) {
+      if (costTap87.forageStage === 'food') {
+        if (playCardIsFood(pm.card)) { costTap87.forageFoodId = pid; costTap87.forageStage = null; }
+        else showNotice('Foraging with a Food needs a Food — tap one of your Food permanents.', 3500);
+        renderPlay();
+        return;
+      }
+      if (costTap87.extra && costTap87.extra.sacrifice) {
+        if (playSacMatches(costTap87.extra.sacrifice, pm)) costTap87.sacId = pid;
+        else showNotice('That permanent doesn’t match the cost — it needs ' + playSacSpecNoun(costTap87.extra.sacrifice) + '.', 3500);
+        renderPlay();
+        return;
+      }
+    }
+    if (playUI.forageCast && playUI.forageCast.stage === 'food' && side === 'you' && pm) {
+      if (playCardIsFood(pm.card)) { playUI.forageCast.foodId = pid; playUI.forageCast.stage = null; }
+      else showNotice('Foraging with a Food needs a Food — tap one of your Food permanents.', 3500);
+      renderPlay();
+      return;
+    }
+    if (G.pendingMayForage && G.pendingMayForage.stage === 'food' && side === 'you' && pm) {
+      if (playCardIsFood(pm.card)) {
+        playApplyMayForage(G, { answer: 'food', foodId: pid });
+      } else showNotice('Foraging with a Food needs a Food — tap one of your Food permanents.', 3500);
+      renderPlay();
+      return;
+    }
+  }
   /* v75: picking the crew — taps on your creatures toggle them
      in the crew list (the panel shows the running power total);
      "Crew it" in the panel confirms. v85: the blockers step is
@@ -25106,6 +26444,27 @@ function playHandleHandTap(idx) {
     playAdvanceGraveCast();
     return;
   }
+  /* v87: a hand tap can be the DISCARD pick of an extra-cost
+     collection panel (dash cycling / kicker / flashback) —
+     toggled, capped at the printed count, type-checked
+     against the printed filter, and the card being cast or
+     cycled itself is never a legal pick. */
+  {
+    const costHand87 = playUI.cycleCost || playUI.kickCost || playUI.graveCost;
+    if (costHand87 && costHand87.extra && costHand87.extra.discard) {
+      const hc = you.hand[idx];
+      if (!hc) return;
+      const selfIdx87 = costHand87 === playUI.cycleCost ? costHand87.handIdx : (costHand87 === playUI.kickCost ? costHand87.idx : -1);
+      if (idx === selfIdx87) { showNotice('That card is the one being cast — it can’t be discarded to pay its own cost.', 3500); return; }
+      if (costHand87.extra.discard.filter && !playGraveSpecMatches(costHand87.extra.discard.filter, hc)) { showNotice('That discard has to match the printed type — ' + hc.name + ' doesn’t.', 3500); return; }
+      const di = costHand87.discardIdxs.indexOf(idx);
+      if (di >= 0) costHand87.discardIdxs.splice(di, 1);
+      else if (costHand87.discardIdxs.length < costHand87.extra.discard.n) costHand87.discardIdxs.push(idx);
+      else showNotice('Only ' + costHand87.extra.discard.n + ' discard' + (costHand87.extra.discard.n > 1 ? 's are' : ' is') + ' part of this cost — tap a chosen card to unchoose it first.', 3500);
+      renderPlay();
+      return;
+    }
+  }
   if (G.step === 'discard') {
     playDiscard(G, 'you', idx);
     if (you.hand.length <= 7) playFinishHumanTurn(); else renderPlay();
@@ -25141,7 +26500,7 @@ function playFinishYourCombat() {
   playUI.attackTargets = {}; /* v74 */
   if (G.winner) { renderPlay(); return; }
   /* an end-of-combat trigger of yours may be waiting on a target */
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
   G.step = 'main2';
   playLog(G, 'Second main phase.');
   renderPlay();
@@ -25158,6 +26517,101 @@ function playHandleButton(act, midx, pid, aidx) {
   if (act === 'counter-pass') { playApplyCounter(G, null); playAfterStack(); return; }
   if (act === 'stack-mode') { playApplyModeChoice(G, Number(midx)); playAfterStack(); return; }
   if (act === 'search-done') { playApplySearch(G); playAfterStack(); return; }
+  /* v87: the shared forage-route buttons of the three
+     extra-cost collection panels — the route is a choice the
+     player makes, never a default taken for them. */
+  if (/^(cyclecost|kickcost|gravecost)-forage-(food|exile)$/.test(act)) {
+    const st87 = act.indexOf('cyclecost') === 0 ? playUI.cycleCost : act.indexOf('kickcost') === 0 ? playUI.kickCost : playUI.graveCost;
+    if (st87) {
+      if (act.slice(-4) === 'food') { st87.forageMode = 'food'; st87.forageStage = 'food'; st87.forageFoodId = null; }
+      else { st87.forageMode = 'exile'; st87.forageStage = null; st87.forageFoodId = null; }
+      renderPlay();
+    }
+    return;
+  }
+  /* v87: the cycling collection panel's confirm — the picks
+     ride into playCycleCard, which validates and pays
+     everything at once. A refusal keeps the panel (the picks
+     may just need adjusting) and says why. */
+  if (act === 'cyclecost-confirm') {
+    const cc = playUI.cycleCost;
+    if (!cc) return;
+    const missing = playExtraCostMissing(cc, cc.extra);
+    if (missing) { showNotice('Still needed: ' + missing + '.', 4000); return; }
+    const res = playCycleCard(G, 'you', cc.handIdx, playExtraCostOpts(cc));
+    if (!res.ok) { showNotice(res.reason, 4000); return; }
+    playUI.cycleCost = null;
+    playUI.selHand = -1;
+    if (G.pendingLook) playUI.lookBottom = new Set();
+    renderPlay();
+    return;
+  }
+  if (act === 'cyclecost-cancel') { playUI.cycleCost = null; renderPlay(); return; }
+  /* v87: the kicker collection panel's confirm — the picks
+     ride the normal cast flow as the kicker's extraOpts. */
+  if (act === 'kickcost-confirm') {
+    const kc2 = playUI.kickCost;
+    if (!kc2) return;
+    const missing = playExtraCostMissing(kc2, kc2.extra);
+    if (missing) { showNotice('Still needed: ' + missing + '.', 4000); return; }
+    playUI.kickCost = null;
+    playContinueCastWithKicks({ idx: kc2.idx, card: kc2.card, kicks: kc2.kicks, faceIdx: kc2.faceIdx, extraOpts: playExtraCostOpts(kc2) });
+    return;
+  }
+  if (act === 'kickcost-unkicked') {
+    const kc2 = playUI.kickCost;
+    if (!kc2) return;
+    playUI.kickCost = null;
+    playContinueCastWithKicks({ idx: kc2.idx, card: kc2.card, kicks: 0, faceIdx: kc2.faceIdx });
+    return;
+  }
+  if (act === 'kickcost-cancel') { playUI.kickCost = null; renderPlay(); return; }
+  /* v87: the graveyard collection panel's confirm — the picks
+     are stashed for playBeginGraveCast to hand to the engine
+     with the rest of the cast's choices. */
+  if (act === 'gravecost-confirm') {
+    const gc2 = playUI.graveCost;
+    if (!gc2) return;
+    const missing = playExtraCostMissing(gc2, gc2.extra);
+    if (missing) { showNotice('Still needed: ' + missing + '.', 4000); return; }
+    playUI.graveCost = null;
+    playUI.pendingGraveExtra = playExtraCostOpts(gc2);
+    playBeginGraveCast(gc2.graveIdx, gc2.modeKind, gc2.modeIdx);
+    return;
+  }
+  if (act === 'gravecost-cancel') { playUI.graveCost = null; renderPlay(); return; }
+  /* v87: the spell-side forage chooser (Feed the Cycle) —
+     the route is chosen here; the forage itself is collected
+     by playCast as the spell is cast. */
+  if (act === 'foragecast-food') { const fc = playUI.forageCast; if (fc) { fc.route = 'food'; fc.stage = 'food'; fc.foodId = null; renderPlay(); } return; }
+  if (act === 'foragecast-exile') { const fc = playUI.forageCast; if (fc) { fc.route = 'exile'; fc.stage = null; renderPlay(); } return; }
+  if (act === 'foragecast-payalt') { const fc = playUI.forageCast; if (fc) { fc.route = 'payalt'; fc.stage = null; renderPlay(); } return; }
+  if (act === 'foragecast-confirm') {
+    const fc = playUI.forageCast;
+    if (!fc) return;
+    if (!fc.route) { showNotice('Choose how to pay the forage first — sacrifice a Food, exile three graveyard cards, or pay the printed alternative.', 4500); return; }
+    if (fc.route === 'food' && fc.foodId == null) { showNotice('Tap the Food you want to sacrifice.', 3500); return; }
+    const fopts = fc.route === 'payalt' ? { forageRoute: 'payalt' }
+      : { forageRoute: 'forage', forageMode: fc.route === 'food' ? 'food' : 'exile', forageFoodId: fc.foodId };
+    playContinueCastWithForage(fc, fopts);
+    return;
+  }
+  if (act === 'foragecast-cancel') { playUI.forageCast = null; renderPlay(); return; }
+  /* v87: the "you may forage" prompt's answers — the may is
+     the player's; "Don't forage" is a real answer, applied
+     like any other (playApplyMayForage). */
+  if (act === 'mayforage-food') { if (G.pendingMayForage) { G.pendingMayForage.stage = 'food'; renderPlay(); } return; }
+  if (act === 'mayforage-exile') { if (G.pendingMayForage) { playApplyMayForage(G, { answer: 'exile' }); renderPlay(); } return; }
+  if (act === 'mayforage-no') { if (G.pendingMayForage) { playApplyMayForage(G, null); renderPlay(); } return; }
+  /* v87: play a land from the graveyard under a permission —
+     the engine names the refusal (no permission, slot spent,
+     land already played). */
+  if (act === 'grave-play-land') {
+    const res = playPlayLandFromGraveyard(G, 'you', Number(midx));
+    if (!res.ok) showNotice(res.reason, 4500);
+    renderPlay();
+    return;
+  }
   /* v84: the kicker chooser's buttons — the stepper for
      multikicker, kick-one for a single kicker, and the shared
      confirm, which hands the chosen count to the normal cast
@@ -25174,12 +26628,15 @@ function playHandleButton(act, midx, pid, aidx) {
     const kc = playUI.kickCast;
     if (!kc) return;
     kc.kicks = 1;
+    /* v87: a dash-cost kicker collects its picks first. */
+    if (playUIOpenKickCost(kc)) return;
     playContinueCastWithKicks(kc);
     return;
   }
   if (act === 'kick-confirm') {
     const kc = playUI.kickCast;
     if (!kc) return;
+    if (playUIOpenKickCost(kc)) return;
     playContinueCastWithKicks(kc);
     return;
   }
@@ -25237,6 +26694,18 @@ function playHandleButton(act, midx, pid, aidx) {
      goes on the stack (draw, or the search for the typed
      forms). A refusal says why on screen. */
   if (act === 'cycle') {
+    /* v87: a dash cycling cost with a sacrifice / discard /
+       forage component collects its picks first (a life-only
+       cost — Street Wraith's — needs no picks: it is named on
+       the button and in the log, and paid by the engine). */
+    const cycCard87 = G.players.you.hand[playUI.selHand];
+    const cy87 = cycCard87 ? playParseCycling(cycCard87) : null;
+    if (cy87 && cy87.extra && (cy87.extra.sacrifice || cy87.extra.discard || cy87.extra.forage)) {
+      playUI.cycleCost = { handIdx: playUI.selHand, cardName: cycCard87.name, extra: cy87.extra,
+        sacId: null, discardIdxs: [], forageMode: null, forageFoodId: null, forageStage: null };
+      renderPlay();
+      return;
+    }
     const res = playCycleCard(G, 'you', playUI.selHand);
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     playUI.selHand = -1;
@@ -25251,7 +26720,13 @@ function playHandleButton(act, midx, pid, aidx) {
     playUI.modeCast = null;
     if (!mode) { renderPlay(); return; }
     /* v84: a kick count chosen earlier rides the mode cast. */
-    const mcOpts = typeof mc.kicks === 'number' ? { kicks: mc.kicks } : undefined;
+    let mcOpts = typeof mc.kicks === 'number' ? { kicks: mc.kicks } : undefined;
+    /* v87: so do a dash kicker's picks and a forage route. */
+    if (mc.extraOpts || mc.forageOpts) {
+      mcOpts = Object.assign({}, mcOpts || {},
+        mc.extraOpts ? { extraOpts: mc.extraOpts } : {},
+        mc.forageOpts ? { forageRoute: mc.forageOpts.forageRoute, forageFoodId: mc.forageOpts.forageFoodId, forageMode: mc.forageOpts.forageMode } : {});
+    }
     if (!mode.effect) {
       /* a manual mode: cast it as-is — resolution logs the note */
       const res = playCast(G, 'you', mc.idx, null, { kind: 'manual', text: mode.text }, mc.faceIdx, mc.xValue, null, mcOpts);
@@ -25261,7 +26736,7 @@ function playHandleButton(act, midx, pid, aidx) {
       return;
     }
     if (playSpellNeedsTarget(mode.effect)) {
-      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text, faceIdx: mc.faceIdx, xValue: mc.xValue, kicks: mc.kicks };
+      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text, faceIdx: mc.faceIdx, xValue: mc.xValue, kicks: mc.kicks, extraOpts: mc.extraOpts, forageOpts: mc.forageOpts };
       renderPlay();
     } else {
       const res = playCast(G, 'you', mc.idx, null, mode.effect, mc.faceIdx, mc.xValue, null, mcOpts);
@@ -25386,6 +26861,16 @@ function playHandleButton(act, midx, pid, aidx) {
          land from there). v75: an Adventure card opens it too —
          creature face, or the Adventure/Omen spell face. */
       playUI.splitCast = { idx: idx, card: card };
+      renderPlay();
+      return;
+    }
+    /* v87: a spell-side forage (Feed the Cycle) collects its
+       route first — forage, or the printed alternative — and
+       the choice rides every later step of the cast, exactly
+       like a kick count. */
+    const forage87 = playParseSpellForage(card);
+    if (forage87) {
+      playUI.forageCast = { idx: idx, card: card, forage: forage87, route: null, foodId: null, stage: null };
       renderPlay();
       return;
     }
@@ -25613,6 +27098,21 @@ function playHandleButton(act, midx, pid, aidx) {
     return;
   }
   if (act === 'grave-cast') {
+    /* v87: a dash-cost mode (a flashback with a sacrifice /
+       discard / forage component) collects its picks in the
+       graveCost panel first — the graveyard view closes so
+       the battlefield and hand are tappable. A PERMISSION
+       mode is looked up through its builder, like the engine. */
+    const gCard87 = G.players.you.graveyard[Number(midx)];
+    const gMode87 = gCard87 ? (playParseGraveModes(gCard87).find(mm => mm.kind === pid) ||
+      (pid === 'permission' ? playGravePermissionCastMode(G, 'you', gCard87) : null)) : null;
+    if (gMode87 && gMode87.extra && (gMode87.extra.sacrifice || gMode87.extra.discard || gMode87.extra.forage)) {
+      playUI.graveCost = { graveIdx: Number(midx), modeKind: pid, modeIdx: Number(aidx), cardName: gCard87.name, extra: gMode87.extra,
+        sacId: null, discardIdxs: [], forageMode: null, forageFoodId: null, forageStage: null };
+      playUI.graveView = false;
+      renderPlay();
+      return;
+    }
     playBeginGraveCast(Number(midx), pid, Number(aidx));
     return;
   }
@@ -25727,15 +27227,21 @@ function playHandleButton(act, midx, pid, aidx) {
     }
     const eff = playParseEffect(xc.card);
     /* v84: a kick count chosen before the X picker rides on. */
-    const xcOpts = typeof xc.kicks === 'number' ? { kicks: xc.kicks } : undefined;
+    let xcOpts = typeof xc.kicks === 'number' ? { kicks: xc.kicks } : undefined;
+    /* v87: so do a dash kicker's picks and a forage route. */
+    if (xc.extraOpts || xc.forageOpts) {
+      xcOpts = Object.assign({}, xcOpts || {},
+        xc.extraOpts ? { extraOpts: xc.extraOpts } : {},
+        xc.forageOpts ? { forageRoute: xc.forageOpts.forageRoute, forageFoodId: xc.forageOpts.forageFoodId, forageMode: xc.forageOpts.forageMode } : {});
+    }
     if (eff.kind === 'modal') {
-      playUI.modeCast = { idx: xc.idx, card: xc.card, modal: eff, faceIdx: xc.faceIdx, xValue: xc.x, kicks: xc.kicks };
+      playUI.modeCast = { idx: xc.idx, card: xc.card, modal: eff, faceIdx: xc.faceIdx, xValue: xc.x, kicks: xc.kicks, extraOpts: xc.extraOpts, forageOpts: xc.forageOpts };
       renderPlay();
       return;
     }
     const etbT = playEtbTargetForKicks(xc.card, xc.kicks || 0);
     if (playSpellNeedsTarget(eff) || etbT) {
-      playUI.pendingCast = { idx: xc.idx, card: xc.card, effect: playSpellNeedsTarget(eff) ? eff : etbT, faceIdx: xc.faceIdx, xValue: xc.x, kicks: xc.kicks };
+      playUI.pendingCast = { idx: xc.idx, card: xc.card, effect: playSpellNeedsTarget(eff) ? eff : etbT, faceIdx: xc.faceIdx, xValue: xc.x, kicks: xc.kicks, extraOpts: xc.extraOpts, forageOpts: xc.forageOpts };
       renderPlay();
       return;
     }
@@ -25762,7 +27268,7 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
     playFinishYourCombat();
     return;
   }
@@ -25784,7 +27290,7 @@ function playHandleButton(act, midx, pid, aidx) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingSacrifice) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread || G.pendingMayForage || G.pendingSacrifice) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
