@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v76'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v77'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -12026,6 +12026,43 @@ function playParseXSpell(card) {
    spell must never be read as its first damage mode), then
    counterspells, the v60 damage/destroy/pump/draw shapes, the
    new removal family, damage sweeps, and library search. */
+/* v77: the LINKED two-sentence spells (the Hunt the Weak
+   class): sentence one puts a +1/+1 counter on, or pumps, a
+   target creature you control; sentence two has THAT creature
+   fight or bite a second target. The pair resolves as one
+   'multi' effect whose inner effects share the spell's two
+   targets (the pumped creature is target 1, its victim target
+   2), in printed order — the counter lands BEFORE the fight,
+   exactly as printed. The check is strict: the whole text must
+   be exactly those two sentences, plus optionally a leading
+   "This spell costs {N} less to cast if…" line (Savage Stomp)
+   — that reduction is not modelled by the cost machinery for
+   a self-referential condition, so it is carried as the
+   effect's partial remainder rather than silently dropped.
+   Before v77 the plain pump reader claimed sentence one and
+   silently dropped the fight — an over-claim this removes. */
+function playParseLinkedFight(card, text) {
+  const sentences = (String(text || '').match(/[^.]+\./g) || []).map(x => x.trim()).filter(Boolean);
+  let i = 0, partial = false, restText = '';
+  if (sentences.length && /^this spell costs \{?\d+\}? less to cast if/i.test(sentences[0])) { partial = true; restText = sentences[0]; i = 1; }
+  if (sentences.length - i !== 2) return null;
+  const s1 = sentences[i], s2 = sentences[i + 1];
+  let first = null, m = null;
+  m = s1.match(/^put (a|an|one|\d+) \+1\/\+1 counters? on target creature you control\.?$/i);
+  if (m) first = { kind: 'counters', n: playNumWord(m[1]) || 1, target: 'creature' };
+  if (!first) { m = s1.match(/^target creature(?: you control)? gets \+(\d+)\/\+(\d+) until end of turn\.?$/i); if (m) first = { kind: 'pump', p: parseInt(m[1], 10), t: parseInt(m[2], 10), target: 'creature' }; }
+  if (!first) return null;
+  const second = playParseTriggerEffectText(s2.replace(/^then\s+/i, ''));
+  if (!second || second.rest.replace(/[^a-z0-9]/gi, '')) return null;
+  const se = second.effect;
+  if (se.kind !== 'fight' && se.kind !== 'bite') return null;
+  const linked = { kind: se.kind, self: false, linked: true, victim: se.victim || 'opp' };
+  if (se.victimWalker) linked.victimWalker = true;
+  const out = { kind: 'multi', effects: [first, linked] };
+  if (partial) { out.partial = true; out.restText = restText; }
+  return out;
+}
+
 function playParseEffect(card) {
   if (!card || card.isLand || card.isCreature || card.isSplit) return { kind: 'none' }; // v70: a split card is parsed per face
   /* v74: a planeswalker's printed text is its LOYALTY lines
@@ -12052,6 +12089,11 @@ function playParseEffect(card) {
     const xs = playParseXSpell(card);
     if (xs) return xs;
   }
+  /* v77: the linked fight/bite spells (Hunt the Weak class)
+     are read as a pair before any single-sentence reader can
+     claim the first sentence and drop the second. */
+  const linkedEff = playParseLinkedFight(card, text);
+  if (linkedEff) return linkedEff;
   const dot = text.indexOf('. ');
   const first = dot >= 0 ? text.slice(0, dot + 1) : text;
   let m = first.match(/^counter target spell\.?$/i);
@@ -12092,6 +12134,19 @@ function playParseEffect(card) {
      (Square Up) — same shared-resolver routing. */
   if (clauseEff && (clauseEff.kind === 'baseset' || clauseEff.kind === 'basesetall')) {
     playAttachRest(card, clauseEff, first);
+    return clauseEff;
+  }
+  /* v77: a fight, bite, connive or divided-damage clause can
+     BE a spell's whole job too (Prey Upon, Rabid Bite, Forked
+     Bolt) — same shared-resolver routing. One honest rider: a
+     divided spell whose only other sentence is a plain draw
+     (Electrolyze) runs the draw as its follow-up, the same
+     rider treatment proliferate / investigate get. */
+  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided')) {
+    const restTxt = text.slice(first.length).trim();
+    const drawM = clauseEff.kind === 'divided' ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
+    if (drawM) clauseEff.after = [{ kind: 'draw', n: playNumWord(drawM[1]) || 1 }];
+    else playAttachRest(card, clauseEff, first);
     return clauseEff;
   }
   const search = playParseSearchSentence(first);
@@ -12278,6 +12333,23 @@ function playParseEtb(card) {
     const t = m[2].toLowerCase();
     effects.push({ kind: 'damage', amount: parseInt(m[1], 10), target: t === 'any target' ? 'any' : (t === 'target creature' ? 'creature' : 'player') });
   }
+  /* v77: fight / bite / connive / divided-damage ETBs. Every
+     ETB fight in the corpus is a SELF or HOST form (the
+     two-target form never enters tapped with a target to
+     collect twice), so these collect at most one target — the
+     victim — through playEtbTargetEffect, like a damage ETB. */
+  m = s.match(/\b(?:this creature|it) fights (up to one )?target creature(?: (you don't control|an opponent controls))?/i);
+  if (m) effects.push({ kind: 'fight', self: true, upTo: !!m[1], victim: m[2] ? 'opp' : 'any' });
+  m = s.match(/\benchanted creature fights (up to one )?target creature(?: (you don't control|an opponent controls))?/i);
+  if (m) effects.push({ kind: 'fight', self: 'host', upTo: !!m[1], victim: m[2] ? 'opp' : 'any' });
+  m = s.match(/\b(?:this creature|it|that creature) deals damage equal to its power to (any target|target creature or planeswalker you don't control|target creature you don't control|target creature an opponent controls|target creature|target planeswalker)/i);
+  if (m) { const v = m[1].toLowerCase(); effects.push({ kind: 'bite', self: true, victim: v === 'any target' ? 'any' : ((v.indexOf("don't control") >= 0 || v.indexOf('opponent controls') >= 0) ? 'opp' : 'creature'), victimWalker: v.indexOf('planeswalker') >= 0 }); }
+  m = s.match(/\bdeals (\d+) damage divided as you choose among (.+?)\.?$/i);
+  if (m) { const ph = playParseDividedPhrase(m[2]); if (ph) effects.push(Object.assign({ kind: 'divided', amount: parseInt(m[1], 10) }, ph)); }
+  m = s.match(/\b(?:this creature|it) connives\b(?: (\d+|X))?/i);
+  if (m) effects.push({ kind: 'connive', n: m[1] && /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : 1, self: true });
+  m = s.match(/\btarget (?:attacking )?creature(?: you control)? connives\b/i);
+  if (m) effects.push({ kind: 'connive', n: 1, target: 'creature' });
   m = s.match(/create (\d+|a|an|one|two|three|four|five) (\d+)\/(\d+) ([a-z ]*?)creature tokens?/i);
   if (m && !/for each/i.test(m[4])) {
     const n = playNumWord(m[1]);
@@ -12363,7 +12435,7 @@ function playParseEtb(card) {
   if (!/choose one/i.test(s)) {
     const effPart = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
     const clauses = effPart.split(/\s*,\s*|\s+and\s+/).map(x => x.trim()).filter(Boolean);
-    const OWNED = /(look at the top|scry \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?)/i; /* v73: the targeted rad ETB is owned by the pattern above */
+    const OWNED = /(look at the top|scry \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power)/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above */
     clauses.forEach(cl => {
       if (OWNED.test(cl)) return;
       if (/^(if|unless|where|as long as)\b/i.test(cl)) return;
@@ -12398,6 +12470,11 @@ function playEtbTargetEffect(card) {
     if (etb[i].kind === 'exile-linked') return etb[i];
     if (etb[i].kind === 'counters' && etb[i].target === 'creature') return etb[i];
     if (etb[i].kind === 'rad' && etb[i].who === 'targetPlayer') return etb[i]; /* v73 */
+    /* v77: a self/host fight or bite ETB collects its VICTIM
+       at cast time, like a damage ETB; a targeted connive ETB
+       collects the conniving creature. */
+    if (etb[i].kind === 'fight' || etb[i].kind === 'bite') return etb[i];
+    if (etb[i].kind === 'connive' && etb[i].target === 'creature') return etb[i];
   }
   return null;
 }
@@ -12412,6 +12489,39 @@ function playEtbTargetEffect(card) {
    the HUMAN must choose a target (G.pendingStackTarget — the item
    stays on top of the stack) or order a look/scry (the existing
    G.pendingLook). */
+
+/* v77 (Play abilities batch 12): the target phrase of a
+   divided-damage effect — what follows "deals N damage divided
+   as you choose among …". Returns { target, min, max } or null:
+   target is 'any' (any target — creatures, planeswalkers and
+   players), 'creature', 'creatureWalker', or
+   'attackingCreature'; min/max bound how many DISTINCT targets
+   the printed text allows ("one or two" → 1–2, "any number" →
+   1–99, "up to five" → 0–5). X-divided shapes ("divided as you
+   choose among any number of targets" on an X spell), kicked
+   forms and fixed-per-target forms (Cone of Flame) never reach
+   here — their amounts are not a plain printed number, so the
+   caller's damage pattern does not match them. */
+function playParseDividedPhrase(raw) {
+  let p = String(raw || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '').trim();
+  if (!p) return null;
+  let min = 1, max = null, mm = null;
+  if (/^any number of /.test(p)) { min = 1; max = 99; p = p.replace(/^any number of /, ''); }
+  else if ((mm = p.match(/^up to (one|two|three|four|five|six|\d+) /))) { min = 0; max = playNumWord(mm[1]); p = p.slice(mm[0].length); }
+  else if ((mm = p.match(/^((?:one|two|three|four|five|six|\d+)(?:,?\s*(?:or\s+)?(?:one|two|three|four|five|six|\d+))*)\s+/))) {
+    const nums = mm[1].split(/,|\s+or\s+|\s+/).map(x => playNumWord(x.trim())).filter(x => x != null);
+    if (!nums.length) return null;
+    min = Math.min.apply(null, nums); max = Math.max.apply(null, nums);
+    p = p.slice(mm[0].length);
+  } else return null;
+  p = p.trim();
+  if (max == null) return null;
+  if (/^targets?$/.test(p)) return { target: 'any', min: min, max: max };
+  if (/^target creatures?( and\/or| or) planeswalkers?$/.test(p)) return { target: 'creatureWalker', min: min, max: max };
+  if (/^target attacking creatures?$/.test(p)) return { target: 'attackingCreature', min: min, max: max };
+  if (/^target creatures?$/.test(p)) return { target: 'creature', min: min, max: max };
+  return null;
+}
 
 /* Parse ONE simple effect out of a trigger clause (the words after
    "At the beginning of your upkeep,"). Same conservative shapes as
@@ -12586,6 +12696,71 @@ function playParseTriggerEffectText(clause) {
       if (spec) take(m, { kind: m[1].toLowerCase(), spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm' });
     }
   }
+  /* v77 additions (batch 12) — FIGHT, BITE, CONNIVE and DIVIDED
+     DAMAGE join the shared vocabulary, so spells (through
+     playParseClauseEffect), ETB fallbacks, event/step triggers,
+     saga chapters and activated abilities all read them the
+     same way. Shapes are strict, mirroring the corpus:
+     - fight, two-target: "target creature you control fights
+       (another) target creature (you don't control)" — the
+       fighter is target 1, the victim target 2; victim 'opp'
+       when the printed text restricts it to an opponent's
+       creature, 'another' otherwise (any other creature).
+     - fight, self: "(this creature|it) fights (up to one)
+       target creature…" — the fighter is the source itself;
+       "up to one" makes the victim a real choice (declinable).
+     - fight, host: the Aura ETB form ("enchanted creature
+       fights…") — the fighter is the aura's host.
+     - fight/bite, linked: "that creature fights / deals
+       damage…" — the second sentence of the Hunt the Weak
+       class, where "that creature" is the spell's first
+       target (playParseLinkedFight owns that pairing).
+     - bite mirrors fight with one direction of damage; the
+       antecedent shape ("that creature deals damage equal to
+       its power to THIS creature") is deliberately NOT
+       matched — its target is the source itself, a reflexive
+       shape this batch does not claim.
+     - connive: the keyword action (draw N, discard N, a
+       +1/+1 counter per nonland card discarded). The two
+       printed X forms whose X the engine can know are claimed
+       with their where-clause consumed: Raffine's "connives X,
+       where X is the number of attacking creatures" (baked at
+       collection from the declare-attackers event). Mask of
+       the Schemer's damage-defined X lives in a separate
+       sentence the event parser never attaches to its
+       trigger, and Doctor Doom's connive rides a
+       multi-sentence step trigger whose first sentence is
+       outside this vocabulary — both stay manual, named.
+     - divided damage: "deals N damage divided as you choose
+       among <phrase>" — targets are chosen at RESOLUTION
+       through the allocation panel (the engine's
+       choice-at-resolution pattern, like proliferate); the
+       subject before "deals" is the caller's leftover to
+       judge, exactly like the plain damage pattern above. */
+  m = s.match(/^target creature you control fights (another )?target creature(?: (you don't control|an opponent controls))?/i);
+  if (m) take(m, { kind: 'fight', self: false, victim: m[2] ? 'opp' : 'another' });
+  m = s.match(/^(?:then )?(this creature|it) fights (up to one )?target creature(?: (you don't control|an opponent controls))?/i);
+  if (m) take(m, { kind: 'fight', self: true, upTo: !!m[2], victim: m[3] ? 'opp' : 'any' });
+  m = s.match(/^enchanted creature fights (up to one )?target creature(?: (you don't control|an opponent controls))?/i);
+  if (m) take(m, { kind: 'fight', self: 'host', upTo: !!m[1], victim: m[2] ? 'opp' : 'any' });
+  m = s.match(/^that creature fights target creature(?: (you don't control|an opponent controls))?/i);
+  if (m) take(m, { kind: 'fight', self: false, linked: true, victim: m[1] ? 'opp' : 'any' });
+  m = s.match(/^target creature you control deals damage equal to its power to (target creature or planeswalker you don't control|target creature you don't control|target creature an opponent controls|another target creature|target creature)/i);
+  if (m) { const v = m[1].toLowerCase(); take(m, { kind: 'bite', self: false, victim: (v.indexOf("don't control") >= 0 || v.indexOf('opponent controls') >= 0) ? 'opp' : 'another', victimWalker: v.indexOf('planeswalker') >= 0 }); }
+  m = s.match(/^(this creature|it|that creature) deals damage equal to its power to (any target|target creature or planeswalker you don't control|target creature you don't control|target creature an opponent controls|target creature|target planeswalker)/i);
+  if (m) { const v = m[2].toLowerCase(); take(m, { kind: 'bite', self: true, victim: v === 'any target' ? 'any' : ((v.indexOf("don't control") >= 0 || v.indexOf('opponent controls') >= 0) ? 'opp' : 'creature'), victimWalker: v.indexOf('planeswalker') >= 0 }); }
+  m = s.match(/^that creature deals damage equal to its power to target creature(?: (you don't control|an opponent controls))?/i);
+  if (m) take(m, { kind: 'bite', self: false, linked: true, victim: m[1] ? 'opp' : 'any' });
+  m = s.match(/deals (\d+) damage divided as you choose among (.+)$/i);
+  if (m) { const ph = playParseDividedPhrase(m[2]); if (ph) take(m, Object.assign({ kind: 'divided', amount: parseInt(m[1], 10) }, ph)); }
+  m = s.match(/^target (attacking )?creature( you control)? connives X, where X is the number of attacking creatures/i);
+  if (m) take(m, { kind: 'connive', n: 1, target: 'creature', xFrom: 'attackers' });
+  m = s.match(/^target (attacking )?creature( you control)? connives\b(?: (\d+))?/i);
+  if (m) take(m, { kind: 'connive', n: m[3] ? parseInt(m[3], 10) : 1, target: 'creature' });
+  m = s.match(/^target [a-z]+ you control connives\b/i);
+  if (m) take(m, { kind: 'connive', n: 1, target: 'creature' });
+  m = s.match(/^(this creature|it|he|she) connives\b(?: (\d+|X))?/i);
+  if (m) take(m, { kind: 'connive', n: m[2] && /^\d+$/.test(m[2]) ? parseInt(m[2], 10) : 1, self: true });
   return best ? { effect: best.effect, rest: best.rest } : null;
 }
 
@@ -12845,7 +13020,12 @@ function playParseEventSentence(card, s) {
     .replace(new RegExp(' on ' + esc(nameFull) + '\\b', 'gi'), ' on this creature')
     .replace(new RegExp(' on ' + esc(nameFull.split(',')[0]) + '\\b', 'gi'), ' on this creature')
     .replace(new RegExp('^' + esc(nameFull) + ' gets\\b', 'i'), 'this creature gets')
-    .replace(new RegExp('^' + esc(nameFull.split(',')[0]) + ' gets\\b', 'i'), 'this creature gets');
+    .replace(new RegExp('^' + esc(nameFull.split(',')[0]) + ' gets\\b', 'i'), 'this creature gets')
+    /* v77: a self-connive printed with the card's own name
+       ("Baron Zemo connives", "Ultron connives") reads as the
+       pronoun form the vocabulary claims. */
+    .replace(new RegExp('^' + esc(nameFull) + ' connives\\b', 'i'), 'it connives')
+    .replace(new RegExp('^' + esc(nameFull.split(',')[0]) + ' connives\\b', 'i'), 'it connives');
   let clause = clause0, guard = 0;
   /* v73: The Wise Mothman's mill effect — "put a +1/+1 counter
      on each of up to X target creatures, where X is the number
@@ -13008,6 +13188,25 @@ function playCollectEventItems(G, evt, watchers) {
       const baked = (d.effects || []).map(e => {
         if (e.amountFrom === 'damage' && evt.amount != null) { const c = Object.assign({}, e); delete c.amountFrom; c.n = evt.amount; return c; }
         if (e.amountFrom === 'power' && evt.power != null) { const c = Object.assign({}, e); delete c.amountFrom; c.n = evt.power; return c; }
+        /* v77: Raffine's connive X — X is the number of
+           attacking creatures in the declaration that caused
+           this trigger (playDeclareAttackers carries it on the
+           event). */
+        if (e.xFrom === 'attackers' && evt.attackerCount != null) { const c = Object.assign({}, e); delete c.xFrom; c.n = evt.attackerCount; return c; }
+        /* v77: a bite's power is the BITING creature's — for a
+           dies trigger that is the dying creature's last known
+           power (the sweep passes it as evt.power); for an
+           enters watcher (Warstorm Surge's "that creature
+           deals damage equal to its power…") it is the entering
+           creature's power as it arrives. Baked here; the
+           resolver prefers the subject permanent itself while
+           it is still on the battlefield. */
+        if (e.kind === 'bite' && e.self && e.power == null) {
+          const c = Object.assign({}, e);
+          if (evt.power != null) c.power = evt.power;
+          else if (evt.pm) c.power = playEffPower(evt.pm);
+          return c;
+        }
         return e;
       });
       const rec = {
@@ -13016,7 +13215,12 @@ function playCollectEventItems(G, evt, watchers) {
         optional: !!d.optional, once: !!d.once, sentence: d.sentence,
         millNonland: evt.type === 'mill' ? (evt.nonland || 0) : null,
         millWho: evt.type === 'mill' ? evt.who : null,
-        defender: evt.defender || null
+        defender: evt.defender || null,
+        /* v77: the event's own subject permanent (the dying /
+           entering / attacking creature) — a watcher bite
+           ("that creature deals damage…") bites with IT, not
+           with the watcher. */
+        subjectPermId: evt.pm ? evt.pm.id : null
       };
       /* v73: a per-card mill watcher fires once per qualifying
          card in the mill (Glowing One gains 1 life per nonland
@@ -13061,7 +13265,9 @@ function playProcessEvents(G) {
       effects: r.effects, target: null, partial: !!r.partial,
       /* v73: the mill context the counters-milled effect and
          the defender-scaled rad effects resolve from. */
-      millNonland: r.millNonland, millWho: r.millWho, defender: r.defender
+      millNonland: r.millNonland, millWho: r.millWho, defender: r.defender,
+      /* v77: the event's subject permanent, for watcher bites. */
+      subjectPermId: r.subjectPermId != null ? r.subjectPermId : null
     };
     item.needsTarget = item.effects.some(playEffectNeedsTarget);
     if (!G.stack) G.stack = [];
@@ -13116,10 +13322,25 @@ function playApplyDiscard(G, handIdx) {
   if (!pend) return false;
   const P = G.players[pend.player];
   if (handIdx < 0 || handIdx >= P.hand.length) return false;
+  const card = P.hand[handIdx];
   playDiscard(G, pend.player, handIdx);
+  /* v77: a connive riding this pause tracks WHAT was
+     discarded (playResolveConnive recorded where its cards
+     start in the list) — its counters land below, when the
+     discard completes. Plain discards never set the list. */
+  if (pend.cards && card) pend.cards.push(card);
   pend.n -= 1;
   if (pend.n <= 0) {
     G.pendingDiscard = null;
+    (pend.connives || []).forEach(cv => {
+      const discarded = (pend.cards || []).slice(cv.from, cv.from + cv.n);
+      const nonland = discarded.filter(c => !c.isLand).length;
+      if (!nonland) { playLog(G, cv.label + ': only land was discarded for the connive — no +1/+1 counter.'); return; }
+      const pm = cv.permId != null ? G.players[cv.who].battlefield.find(x => x.id === cv.permId) : null;
+      if (!pm) { playLog(G, cv.label + ': ' + nonland + ' nonland card' + (nonland > 1 ? 's were' : ' was') + ' discarded, but the conniving creature is gone — no counter.'); return; }
+      pm.counters += nonland;
+      playLog(G, cv.label + ': ' + pm.card.name + ' got ' + nonland + ' +1/+1 counter' + (nonland > 1 ? 's' : '') + ' from conniving.');
+    });
     playResolveStack(G);
   }
   return true;
@@ -13137,6 +13358,15 @@ function playEffectNeedsTarget(e) {
   /* v73: "target player gets N rad counters" (The Master,
      Transcendent) targets a player, collected like damage's. */
   if (e.kind === 'rad') return e.who === 'targetPlayer';
+  /* v77: fight and bite always target (the two-target forms
+     collect a second target as well — see
+     playStackTargetsComplete); a targeted connive targets the
+     conniving creature; divided damage never targets at cast
+     or trigger time (its targets are chosen at resolution);
+     a linked multi targets when any of its halves does. */
+  if (e.kind === 'fight' || e.kind === 'bite') return true;
+  if (e.kind === 'connive') return e.target === 'creature';
+  if (e.kind === 'multi') return (e.effects || []).some(playEffectNeedsTarget);
   return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump' || e.kind === 'baseset') && e.target === 'creature';
 }
 /* Does this effect (a spell's, or a chosen modal mode's) need a
@@ -13188,7 +13418,74 @@ function playDescribeEffect(e) {
   if (e.kind === 'baseset') return 'a target creature has base power and toughness ' + e.p + '/' + e.t + ' until end of turn';
   if (e.kind === 'basesetall') return (e.scope === 'all' ? 'all creatures' : (e.scope === 'opp' ? "each creature your opponents control" : 'each creature you control')) + ' has base power and toughness ' + e.p + '/' + e.t + ' until end of turn';
   if (e.kind === 'counter') return e.soft ? 'counter a spell unless its controller pays {' + e.soft.generic + '}' : 'counter a spell';
+  /* v77 kinds */
+  if (e.kind === 'fight') return e.linked ? 'that creature fights another creature' : e.self === 'host' ? 'the enchanted creature fights a creature' : e.self ? 'this creature fights a creature' : 'a creature you control fights another creature';
+  if (e.kind === 'bite') return 'deal damage equal to its power to a target';
+  if (e.kind === 'connive') return 'connive' + (e.n && e.n > 1 ? ' ' + e.n : '') + ' (draw, then discard — a +1/+1 counter per nonland card discarded)';
+  if (e.kind === 'divided') return 'deal ' + e.amount + ' damage divided as you choose among targets';
+  if (e.kind === 'multi') return (e.effects || []).map(playDescribeEffect).join(', then ');
   return 'an effect';
+}
+
+/* v77: does this stack item's targeting need a SECOND target
+   as well (a two-target fight / bite, possibly inside a linked
+   multi)? The second target rides item.target2, collected by
+   the same flows that collect the first. */
+function playTwoTargetEffect(effect) {
+  if (!effect) return null;
+  if (effect.kind === 'multi') return (effect.effects || []).find(x => (x.kind === 'fight' || x.kind === 'bite') && x.self === false) || null;
+  if ((effect.kind === 'fight' || effect.kind === 'bite') && effect.self === false) return effect;
+  return null;
+}
+
+/* v77: are a stack item's targets COMPLETE? A declined
+   "up to one" choice ({ kind: 'none' }) counts as complete —
+   the item resolves and does nothing, as the rules have it. */
+function playStackTargetsComplete(item) {
+  if (!item.target) return false;
+  if (item.target.kind === 'none') return true;
+  const eff = (item.effects || []).find(playEffectNeedsTarget) || item.effect || null;
+  if (eff && playTwoTargetEffect(eff)) return !!item.target2;
+  return true;
+}
+
+/* v77: legal-target existence for a fight / bite effect. The
+   fighter must exist (the source itself, its aura host, or —
+   for the two-target forms — at least one legal creature its
+   controller controls), and a legal victim must exist inside
+   the printed scope. An "up to one" form is always allowed to
+   reach its controller: declining is a legal choice, so the
+   item is never removed for want of a target. A self-bite from
+   a dies trigger needs no living fighter — the biting
+   creature's last known power was baked onto the effect. */
+function playFightHasLegal(G, item, eff) {
+  const who = item.who, foe = who === 'you' ? 'ai' : 'you';
+  let fighter = null;
+  if (eff.linked || eff.self === false) {
+    fighter = G.players[who].battlefield.find(pm => pm.card.isCreature && playTargetLegal(G, who, item.sourceCard, who, pm).ok) || null;
+    if (!fighter) return false;
+  } else if (eff.self === 'host') {
+    const aura = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId);
+    if (aura && aura.attachedTo != null) ['you', 'ai'].forEach(w => { const h = G.players[w].battlefield.find(pm => pm.id === aura.attachedTo && pm.card.isCreature); if (h) fighter = h; });
+    if (!fighter) return !!eff.upTo;
+  } else if (eff.kind === 'bite') {
+    /* the biter may be the source, the event's subject, or
+       already dead (baked power) — only the victim matters */
+    fighter = null;
+  } else {
+    fighter = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId && pm.card.isCreature) || null;
+    if (!fighter) return !!eff.upTo;
+  }
+  if (eff.upTo) return true;
+  const notId = fighter ? fighter.id : null;
+  const victimOk = (w, pm) => {
+    if (pm.id === notId) return false;
+    if (!pm.card.isCreature && !(eff.victimWalker && pm.card.isPlaneswalker) && !(eff.kind === 'bite' && eff.victim === 'any' && pm.card.isPlaneswalker)) return false;
+    return playTargetLegal(G, who, item.sourceCard, w, pm).ok;
+  };
+  if (eff.victim === 'opp') return G.players[foe].battlefield.some(pm => victimOk(foe, pm));
+  if (eff.kind === 'bite' && eff.victim === 'any') return true; /* a player is always a legal "any target" */
+  return ['you', 'ai'].some(w => G.players[w].battlefield.some(pm => victimOk(w, pm)));
 }
 
 /* Does a legal target exist anywhere for this stack item's
@@ -13200,6 +13497,12 @@ function playTriggerHasLegalTarget(G, item) {
   if (!eff) return true;
   if (eff.kind === 'damage' && eff.target !== 'creature') return true; // a player is always there
   if (eff.kind === 'rad') return true; /* v73: a player is always there */
+  /* v77: divided damage chooses its targets at resolution, so
+     it always has somewhere to go; a linked multi judges by
+     its targeted half; fight / bite by their own scopes. */
+  if (eff.kind === 'divided') return true;
+  if (eff.kind === 'multi') { const inner = (eff.effects || []).find(playEffectNeedsTarget); return inner ? playFightHasLegal(G, item, inner) : true; }
+  if (eff.kind === 'fight' || eff.kind === 'bite') return playFightHasLegal(G, item, eff);
   /* v69: spec-targeted removal — any permanent matching the spec
      that is also a legal target for this source. */
   if (eff.spec) {
@@ -13274,6 +13577,97 @@ function playAiTriggerTarget(G, who, effects, sourceCard) {
   if (victims.length) return { kind: 'perm', player: foeKey, permId: victims[0].id };
   if (eff.target === 'any') return { kind: 'player', player: foeKey };
   return null;
+}
+
+/* v77: the AI's victim for a fight or bite dealing `pow`
+   damage (stated heuristic): the weakest enemy creature it can
+   KILL — its power meets the victim's remaining toughness —
+   preferring the most valuable kill (highest power, then
+   highest mana value); if nothing can be killed, the smallest
+   enemy creature (a bite still softens it). For an "any
+   target" bite, a killable planeswalker and lethal-to-the-face
+   are considered before settling for the smallest creature.
+   Returns { target, kill } or null when there is no victim. */
+function playAiBiteVictim(G, who, sourceCard, pow, opts) {
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  const foes = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature &&
+    !playHasKw(pm, 'indestructible') && playTargetLegal(G, who, sourceCard, foeKey, pm).ok);
+  const killable = foes.filter(pm => pow >= playEffToughness(pm) - (pm.damage || 0))
+    .sort((a, b) => (playEffPower(b) - playEffPower(a)) || ((b.card.cmc || 0) - (a.card.cmc || 0)) || (playEffToughness(a) - playEffToughness(b)));
+  if (killable.length) return { target: { kind: 'perm', player: foeKey, permId: killable[0].id }, kill: true };
+  if (opts && opts.anyTarget) {
+    const walkers = G.players[foeKey].battlefield.filter(pm => pm.card.isPlaneswalker &&
+      playTargetLegal(G, who, sourceCard, foeKey, pm).ok)
+      .sort((a, b) => (b.loyalty || 0) - (a.loyalty || 0));
+    if (walkers.length && pow >= (walkers[0].loyalty || 0)) return { target: { kind: 'perm', player: foeKey, permId: walkers[0].id }, kill: true };
+    if (G.players[foeKey].life <= pow) return { target: { kind: 'player', player: foeKey }, kill: true };
+  }
+  if (!foes.length) return null;
+  const smallest = foes.slice().sort((a, b) => (playEffToughness(a) - playEffToughness(b)) || (playEffPower(a) - playEffPower(b)))[0];
+  return { target: { kind: 'perm', player: foeKey, permId: smallest.id }, kill: false };
+}
+
+/* v77: the AI's full target set for a fight / bite effect on
+   one of its stack items (stated heuristic): its fighter is
+   its BIGGEST creature; the victim comes from playAiBiteVictim
+   (weakest valuable creature it can kill). For the self forms
+   the fighter is the source (or its aura host) and only the
+   victim is chosen. An "up to one" form with no victim is
+   declined ({ kind: 'none' }) rather than removed. Returns
+   { target, target2?, kill } or null. */
+function playAiFightTargets(G, item, eff) {
+  const who = item.who;
+  if (eff.linked) return null; /* a linked spell's fighter is its first target — the AI does not cast those in v77 */
+  if (eff.self === false) {
+    const fighter = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
+      playTargetLegal(G, who, item.sourceCard, who, pm).ok)
+      .sort((a, b) => playEffPower(b) - playEffPower(a))[0] || null;
+    if (!fighter) return null;
+    const v = playAiBiteVictim(G, who, item.sourceCard, playEffPower(fighter), { anyTarget: false });
+    if (!v) return null;
+    if (eff.victim === 'another' && v.target.kind === 'perm' && v.target.permId === fighter.id) return null;
+    return { target: { kind: 'perm', player: who, permId: fighter.id }, target2: v.target, kill: v.kill };
+  }
+  let fighter = null;
+  if (eff.self === 'host') {
+    const aura = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId);
+    if (aura && aura.attachedTo != null) ['you', 'ai'].forEach(w => { const h = G.players[w].battlefield.find(pm => pm.id === aura.attachedTo && pm.card.isCreature); if (h) fighter = h; });
+    if (!fighter) return eff.upTo ? { target: { kind: 'none' }, kill: false } : null;
+  } else if (eff.kind === 'fight') {
+    fighter = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId && pm.card.isCreature) || null;
+    if (!fighter) return eff.upTo ? { target: { kind: 'none' }, kill: false } : null;
+  }
+  const pow = fighter ? playEffPower(fighter) : (eff.power || 0);
+  const v = playAiBiteVictim(G, who, item.sourceCard, pow, { anyTarget: eff.kind === 'bite' && eff.victim === 'any' });
+  if (!v) return eff.upTo ? { target: { kind: 'none' }, kill: false } : null;
+  return { target: v.target, kill: v.kill };
+}
+
+/* v77: give one of the AI's stack items its target(s) — the
+   two-target fight / bite forms fill target AND target2; every
+   other effect uses the long-standing single-target picker
+   (which also covers a targeted connive: the AI's biggest
+   creature connives). Returns false when no target exists. */
+function playAiStackTargets(G, item) {
+  const eff = (item.effects || []).find(playEffectNeedsTarget);
+  if (eff && (eff.kind === 'fight' || eff.kind === 'bite' || eff.kind === 'multi')) {
+    const inner = eff.kind === 'multi' ? (eff.effects || []).find(playEffectNeedsTarget) : eff;
+    const ft = inner ? playAiFightTargets(G, item, inner) : null;
+    if (!ft) return false;
+    item.target = ft.target;
+    item.target2 = ft.target2 || null;
+    return true;
+  }
+  if (eff && eff.kind === 'connive') {
+    const own = G.players[item.who].battlefield.filter(pm => pm.card.isCreature &&
+      playTargetLegal(G, item.who, item.sourceCard, item.who, pm).ok)
+      .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
+    if (!own) return false;
+    item.target = { kind: 'perm', player: item.who, permId: own.id };
+    return true;
+  }
+  item.target = playAiTriggerTarget(G, item.who, item.effects, item.sourceCard);
+  return !!item.target;
 }
 
 /* Resolve one trigger item's effects, in the order they were
@@ -13491,6 +13885,335 @@ function playFinishMillPick(G) {
   if (!pend) return { ok: false, reason: 'No mill pick is waiting.' };
   G.pendingMillPick = null;
   playLog(G, pend.label + ': ' + (pend.picked ? 'finished placing counters.' : 'no counters placed.'));
+  playResolveStack(G);
+  return { ok: true };
+}
+
+/* ================= v77 (Play abilities batch 12): FIGHT,
+   BITE, CONNIVE, DIVIDED DAMAGE =================
+   Fight and bite deal their damage through playDealDamageFrom
+   — the SAME marking machinery combat damage and spell damage
+   use (protection prevents, deathtouch marks lethal,
+   planeswalkers lose loyalty, lifelink pays out) — never a
+   parallel system. Deaths are swept by the caller's closing
+   playSweepDeaths, as everywhere else in the engine. */
+
+/* One creature dealing damage equal to a number (its power) to
+   one target. The source is a PERMANENT when it is still on
+   the battlefield, so its EFFECTIVE keywords count (equipment
+   grants included) via playHasKw; srcCard is the fallback for
+   a source that already left (a dies-trigger bite uses its
+   last known power and printed keywords). `who` is the
+   SOURCE's controller (lifelink pays them). Returns the damage
+   actually dealt (0 when protection prevented it). */
+function playDealDamageFrom(G, who, srcPm, srcCard, target, amount, label) {
+  const P = G.players[who];
+  const srcName = srcCard ? srcCard.name : 'The creature';
+  if (!target) return 0;
+  if (!(amount > 0)) { playLog(G, label + ': ' + srcName + ' has 0 power — it deals no damage.'); return 0; }
+  if (target.kind === 'player') {
+    const T = G.players[target.player];
+    T.life -= amount;
+    playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + T.name + ' (' + T.life + ' life left).');
+    const llP = srcPm ? playHasKw(srcPm, 'lifelink') : playCardHasKw(srcCard, 'lifelink');
+    if (llP) { playGainLife(G, who, amount); playLog(G, srcName + ' has lifelink — ' + P.name + ' gained ' + amount + ' life (now ' + P.life + ').'); }
+    return amount;
+  }
+  const owner = G.players[target.player];
+  const pm = owner.battlefield.find(x => x.id === target.permId);
+  if (!pm) { playLog(G, label + ' fizzled — its target was already gone.'); return 0; }
+  if (playHasProtFrom(pm, srcCard)) {
+    playLog(G, pm.card.name + ' has protection — the damage from ' + srcName + ' is prevented.');
+    return 0;
+  }
+  const dt = srcPm ? playHasKw(srcPm, 'deathtouch') : playCardHasKw(srcCard, 'deathtouch');
+  const ll = srcPm ? playHasKw(srcPm, 'lifelink') : playCardHasKw(srcCard, 'lifelink');
+  if (pm.card.isPlaneswalker) {
+    pm.loyalty = Math.max(0, (pm.loyalty || 0) - amount);
+    playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + pm.card.name + ' — it loses that much loyalty (' + pm.loyalty + ' left).');
+  } else {
+    pm.damage = (pm.damage || 0) + amount;
+    if (dt) pm.dtDamage = (pm.dtDamage || 0) + amount;
+    playLog(G, label + ': ' + srcName + ' dealt ' + amount + ' damage to ' + pm.card.name + (dt ? ' (deathtouch — any amount is lethal)' : '') + '.');
+  }
+  if (ll) { playGainLife(G, who, amount); playLog(G, srcName + ' has lifelink — ' + P.name + ' gained ' + amount + ' life (now ' + P.life + ').'); }
+  return amount;
+}
+
+/* A fight resolving: both creatures deal damage equal to their
+   power to each other SIMULTANEOUSLY — both powers are read
+   before any damage is marked. Indestructible creatures still
+   deal theirs (the sweep simply never kills them); a creature
+   with protection from the other takes none. */
+function playResolveFight(G, item, e) {
+  const who = item.who;
+  const findT = t => (t && t.kind === 'perm') ? { pm: G.players[t.player].battlefield.find(x => x.id === t.permId) || null, owner: t.player } : null;
+  if (item.target && item.target.kind === 'none') { playLog(G, item.label + ': no fight — the "up to one" target was declined.'); return; }
+  let fighter = null, fighterOwner = who;
+  if (e.linked || e.self === false) {
+    const f = findT(item.target);
+    if (f && f.pm) { fighter = f.pm; fighterOwner = f.owner; }
+  } else if (e.self === 'host') {
+    const aura = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId);
+    if (aura && aura.attachedTo != null) ['you', 'ai'].forEach(w => { const h = G.players[w].battlefield.find(pm => pm.id === aura.attachedTo); if (h) { fighter = h; fighterOwner = w; } });
+  } else {
+    fighter = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId) || null;
+  }
+  const v = findT((e.linked || e.self === false) ? item.target2 : item.target);
+  if (!fighter || !fighter.card.isCreature) { playLog(G, item.label + ' fizzled — the fighting creature is gone.'); return; }
+  if (!v || !v.pm || !v.pm.card.isCreature) { playLog(G, item.label + ' fizzled — the other creature is gone.'); return; }
+  const victim = v.pm;
+  if (victim === fighter) { playLog(G, item.label + ' fizzled — a creature cannot fight itself.'); return; }
+  const legalV = playTargetLegal(G, who, item.sourceCard, v.owner, victim);
+  if (!legalV.ok) { playLog(G, item.label + ' fizzled — ' + legalV.reason); return; }
+  if (e.self === false && !e.linked) {
+    const legalF = playTargetLegal(G, who, item.sourceCard, fighterOwner, fighter);
+    if (!legalF.ok) { playLog(G, item.label + ' fizzled — ' + legalF.reason); return; }
+  }
+  const fp = playEffPower(fighter), vp = playEffPower(victim);
+  playLog(G, item.label + ': ' + fighter.card.name + ' (' + fp + ' power) fights ' + victim.card.name + ' (' + vp + ' power) — each deals its power to the other at the same time.');
+  playDealDamageFrom(G, fighterOwner, fighter, fighter.card, { kind: 'perm', player: v.owner, permId: victim.id }, fp, item.label);
+  playDealDamageFrom(G, v.owner, victim, victim.card, { kind: 'perm', player: fighterOwner, permId: fighter.id }, vp, item.label);
+}
+
+/* A bite resolving: ONE direction of damage — the biting
+   creature deals damage equal to its power; it takes none
+   back. The biter is the source itself, the event's subject
+   (a watcher's "that creature"), the spell's first target, or
+   — for a dies trigger — a creature that is already gone,
+   whose last known power was baked onto the effect. */
+function playResolveBite(G, item, e) {
+  const who = item.who;
+  if (item.target && item.target.kind === 'none') { playLog(G, item.label + ': no target chosen — nothing is bitten.'); return; }
+  let srcPm = null, srcCard = item.sourceCard;
+  if (e.linked || e.self === false) {
+    const f = (item.target && item.target.kind === 'perm') ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null;
+    if (f) { srcPm = f; srcCard = f.card; }
+    if (!srcPm) { playLog(G, item.label + ' fizzled — the creature that would deal the damage is gone.'); return; }
+  } else {
+    /* a watcher's subject (the entering / dying creature the
+       trigger is ABOUT) bites, not the watcher itself */
+    if (item.subjectPermId != null && item.subjectPermId !== item.sourcePermId) {
+      ['you', 'ai'].forEach(w => { const p2 = G.players[w].battlefield.find(x => x.id === item.subjectPermId); if (p2 && p2.card.isCreature) { srcPm = p2; srcCard = p2.card; } });
+    }
+    if (!srcPm) srcPm = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId) || null;
+    if (srcPm) srcCard = srcPm.card;
+  }
+  const victimT = (e.linked || e.self === false) ? item.target2 : item.target;
+  if (!victimT) { playLog(G, item.label + ' fizzled — it has no target.'); return; }
+  if (victimT.kind === 'perm') {
+    const vpm = G.players[victimT.player].battlefield.find(x => x.id === victimT.permId);
+    if (!vpm) { playLog(G, item.label + ' fizzled — its target was already gone.'); return; }
+    if (!vpm.card.isCreature && !vpm.card.isPlaneswalker) { playLog(G, item.label + ' fizzled — its target is not a creature or planeswalker.'); return; }
+    const legal = playTargetLegal(G, who, item.sourceCard, victimT.player, vpm);
+    if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+  }
+  const pow = srcPm ? playEffPower(srcPm) : (e.power || 0);
+  const srcName = srcPm ? srcPm.card.name : item.sourceName;
+  playLog(G, item.label + ': ' + srcName + ' deals damage equal to its power (' + pow + ') — one direction only; it takes none back.');
+  playDealDamageFrom(G, who, srcPm, srcCard, victimT, pow, item.label);
+}
+
+/* The AI's connive discard (stated heuristic): a land if it
+   has one, else its weakest card (lowest mana value). */
+function playConnivePickDiscardIdx(P) {
+  let idx = P.hand.findIndex(c => c.isLand);
+  if (idx >= 0) return idx;
+  idx = 0;
+  for (let i = 1; i < P.hand.length; i++) if ((P.hand[i].cmc || 0) < (P.hand[idx].cmc || 0)) idx = i;
+  return idx;
+}
+
+/* Connive resolving: the conniving creature's controller
+   draws N, then discards N; for each NONLAND card discarded
+   this way, a +1/+1 counter goes on the conniving creature
+   (if it is still on the battlefield). The human's discard
+   uses the pending-discard pause — the counter lands when
+   the discard completes (playApplyDiscard); the AI discards
+   by its stated heuristic at once. A TARGETED connive whose
+   target is gone does nothing at all (the real rule); an
+   untargeted one whose creature left still draws and
+   discards — there is just nothing to put the counter on. */
+function playResolveConnive(G, item, e) {
+  const who = item.who;
+  const P = G.players[who];
+  let conniver = null;
+  if (e.target === 'creature') {
+    if (!item.target || item.target.kind !== 'perm') { playLog(G, item.label + ' fizzled — the conniving creature is gone.'); return; }
+    conniver = G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) || null;
+    if (!conniver) { playLog(G, item.label + ' fizzled — the conniving creature is gone.'); return; }
+    const legal = playTargetLegal(G, who, item.sourceCard, item.target.player, conniver);
+    if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+  } else {
+    conniver = G.players[who].battlefield.find(pm => pm.id === item.sourcePermId) || null;
+  }
+  const n = Math.max(0, e.n != null ? e.n : 1);
+  if (!n) { playLog(G, item.label + ': connive 0 — nothing to draw or discard.'); return; }
+  playLog(G, item.label + ': ' + P.name + ' connives ' + n + ' — draw ' + n + ', then discard ' + n + (conniver ? '; ' + conniver.card.name + ' gets a +1/+1 counter for each nonland card discarded' : '') + '.');
+  playDraw(G, who, n);
+  if (who === 'you') {
+    const cnt = Math.min(n, P.hand.length);
+    if (!cnt) { playLog(G, item.label + ': your hand is empty — nothing to discard, so no counter.'); return; }
+    if (!G.pendingDiscard) G.pendingDiscard = { player: 'you', n: 0, label: item.label, cards: [], connives: [] };
+    const pend = G.pendingDiscard;
+    pend.cards = pend.cards || []; pend.connives = pend.connives || [];
+    pend.connives.push({ permId: conniver ? conniver.id : null, who: who, n: cnt, from: pend.cards.length, label: item.label });
+    pend.n += cnt;
+    playLog(G, item.label + ' — tap ' + cnt + ' card' + (cnt > 1 ? 's' : '') + ' in your hand to discard for the connive.');
+  } else {
+    const discarded = [];
+    for (let i = 0; i < n && P.hand.length; i++) {
+      const idx = playConnivePickDiscardIdx(P);
+      const c = P.hand[idx];
+      playDiscard(G, who, idx);
+      if (c) discarded.push(c);
+    }
+    const nonland = discarded.filter(c => !c.isLand).length;
+    if (!nonland) { playLog(G, item.label + ': only land was discarded — no +1/+1 counter.'); return; }
+    const pm = conniver ? P.battlefield.find(x => x.id === conniver.id) : null;
+    if (!pm) { playLog(G, item.label + ': ' + nonland + ' nonland card' + (nonland > 1 ? 's were' : ' was') + ' discarded, but the conniving creature is gone — no counter.'); return; }
+    pm.counters += nonland;
+    playLog(G, item.label + ': ' + pm.card.name + ' got ' + nonland + ' +1/+1 counter' + (nonland > 1 ? 's' : '') + ' from conniving.');
+  }
+}
+
+/* Is this permanent a legal divided-damage target under the
+   printed phrase (and a legal target of the source at all)?
+   Shared by the human's taps and the AI's plan. */
+function playDivideTargetOk(G, who, srcCard, phrase, tgtWho, pm) {
+  if (phrase === 'creature' && !pm.card.isCreature) return { ok: false, reason: pm.card.name + ' is not a creature — this damage is divided among creatures only.' };
+  if ((phrase === 'any' || phrase === 'creatureWalker') && !pm.card.isCreature && !pm.card.isPlaneswalker) return { ok: false, reason: pm.card.name + ' is not a creature or a planeswalker.' };
+  if (phrase === 'attackingCreature' && !(pm.card.isCreature && pm.attacking)) return { ok: false, reason: pm.card.name + ' is not an attacking creature.' };
+  return playTargetLegal(G, who, srcCard, tgtWho, pm);
+}
+
+/* The AI's divided-damage plan (stated heuristic): kill what
+   it can kill — cheapest lethal assignment first, so the most
+   creatures die — then any remainder goes to the defending
+   player's face when the printed phrase allows players,
+   otherwise onto the biggest surviving creature (or a
+   planeswalker, when the phrase allows those). Entries carry
+   kill flags so the AI only CASTS the spell when the division
+   does something. Returns [{ target, amount, name, kill }]. */
+function playDivideAiPlan(G, who, e, srcCard) {
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  const foe = G.players[foeKey];
+  let left = e.amount;
+  const plan = [];
+  const push = (target, amt, name, kill) => {
+    const ex = plan.find(p => (p.target.kind === target.kind) &&
+      (target.kind === 'player' ? p.target.player === target.player : p.target.permId === target.permId));
+    if (ex) { ex.amount += amt; ex.kill = ex.kill || kill; }
+    else plan.push({ target: target, amount: amt, name: name, kill: kill });
+    left -= amt;
+  };
+  const perms = foe.battlefield.filter(pm => playDivideTargetOk(G, who, srcCard, e.target, foeKey, pm).ok);
+  const creatures = perms.filter(pm => pm.card.isCreature);
+  const dt = playCardHasKw(srcCard, 'deathtouch');
+  const killable = creatures.filter(pm => !playHasKw(pm, 'indestructible'))
+    .map(pm => ({ pm: pm, lethal: dt ? 1 : Math.max(1, playEffToughness(pm) - (pm.damage || 0)) }))
+    .filter(x => x.lethal <= left)
+    .sort((a, b) => (a.lethal - b.lethal) || (playEffPower(b.pm) - playEffPower(a.pm)));
+  killable.forEach(x => {
+    if (left >= x.lethal && plan.length < e.max) push({ kind: 'perm', player: foeKey, permId: x.pm.id }, x.lethal, x.pm.card.name, true);
+  });
+  if (left > 0) {
+    if (e.target === 'any') {
+      push({ kind: 'player', player: foeKey }, left, foe.name, foe.life <= left);
+    } else if (plan.length < e.max) {
+      const used = plan.map(p => p.target.permId);
+      const walkers = perms.filter(pm => pm.card.isPlaneswalker && used.indexOf(pm.id) < 0).sort((a, b) => (b.loyalty || 0) - (a.loyalty || 0));
+      const big = creatures.filter(pm => used.indexOf(pm.id) < 0).sort((a, b) => playEffPower(b) - playEffPower(a))[0];
+      const tgt = (e.target === 'creatureWalker' && walkers.length) ? walkers[0] : big;
+      if (tgt) push({ kind: 'perm', player: foeKey, permId: tgt.id }, left, tgt.card.name, false);
+      else if (plan.length) { const first = plan[0]; first.amount += left; left = 0; }
+    } else if (plan.length) { const first = plan[0]; first.amount += left; left = 0; }
+  }
+  return plan;
+}
+
+/* Divided damage resolving. The AI divides by its stated
+   heuristic at once. The human divides through the allocation
+   panel (G.pendingDivide): targets are chosen AT RESOLUTION —
+   the engine's choice-at-resolution pattern, like proliferate
+   and the library search; the simplification against the
+   printed "as you choose" (targets are technically chosen as
+   the spell is cast) is stated in "How it plays". */
+function playResolveDivided(G, item, e) {
+  if (item.who === 'ai') {
+    const plan = playDivideAiPlan(G, 'ai', e, item.sourceCard);
+    if (!plan.length) { playLog(G, item.label + ': divided damage — no legal target worth hitting; nothing happens.'); return; }
+    playLog(G, item.label + ': the Practice AI divides ' + e.amount + ' damage — ' + plan.map(p => p.name + ' takes ' + p.amount).join(', ') + '.');
+    plan.forEach(p => playApplyEffect(G, 'ai', item.sourceCard, { kind: 'damage', amount: p.amount, target: p.target.kind === 'player' ? 'player' : 'any' }, p.target));
+    return;
+  }
+  G.pendingDivide = {
+    who: item.who, label: item.label, sourceName: item.sourceName, sourceCard: item.sourceCard,
+    amount: e.amount, targetKind: e.target, min: e.min, max: e.max, alloc: {}, order: [], targets: {}, names: {}
+  };
+  playLog(G, item.label + ': divide ' + e.amount + ' damage — tap targets to assign it, one point per tap, then deal it from the panel.');
+}
+
+function playDivideAssigned(pend) {
+  return Object.keys(pend.alloc).reduce((s, k) => s + pend.alloc[k], 0);
+}
+
+/* One tap of the human's divided-damage allocation: adds 1
+   damage to the tapped target. Every refusal says why (the
+   v71 rule) and changes nothing. */
+function playDivideTap(G, target) {
+  const pend = G.pendingDivide;
+  if (!pend) return { ok: false, reason: 'No divided damage is waiting.' };
+  let key, name;
+  if (target.kind === 'player') {
+    if (pend.targetKind !== 'any') return { ok: false, reason: 'This damage can only be divided among the printed targets — a player is not one of them.' };
+    key = 'player:' + target.player; name = G.players[target.player].name;
+  } else {
+    const pm = G.players[target.player].battlefield.find(x => x.id === target.permId);
+    if (!pm) return { ok: false, reason: 'That target is already gone.' };
+    const ok = playDivideTargetOk(G, pend.who, pend.sourceCard, pend.targetKind, target.player, pm);
+    if (!ok.ok) return ok;
+    key = 'perm:' + target.permId; name = pm.card.name;
+  }
+  if (playDivideAssigned(pend) >= pend.amount) return { ok: false, reason: 'All ' + pend.amount + ' damage is already assigned — undo a point, or deal it.' };
+  if (!pend.alloc[key] && Object.keys(pend.alloc).length >= pend.max) return { ok: false, reason: 'The printed text allows at most ' + pend.max + ' target' + (pend.max > 1 ? 's' : '') + ' — undo a point from another target first.' };
+  pend.alloc[key] = (pend.alloc[key] || 0) + 1;
+  pend.targets[key] = target;
+  pend.names[key] = name;
+  pend.order.push(key);
+  return { ok: true };
+}
+
+function playDivideUndo(G) {
+  const pend = G.pendingDivide;
+  if (!pend || !pend.order.length) return { ok: false, reason: 'Nothing to undo.' };
+  const key = pend.order.pop();
+  pend.alloc[key] -= 1;
+  if (pend.alloc[key] <= 0) { delete pend.alloc[key]; delete pend.targets[key]; delete pend.names[key]; }
+  return { ok: true };
+}
+
+/* Deal the human's divided damage: the full printed amount
+   must be assigned (a division totals the spell's number),
+   across at least the printed minimum of distinct targets —
+   or, on an "up to / any number" form, no targets at all. */
+function playApplyDivide(G) {
+  const pend = G.pendingDivide;
+  if (!pend) return { ok: false, reason: 'No divided damage is waiting.' };
+  const total = playDivideAssigned(pend);
+  const distinct = Object.keys(pend.alloc).length;
+  if (distinct < pend.min) return { ok: false, reason: 'This needs at least ' + pend.min + ' target' + (pend.min > 1 ? 's' : '') + ' — tap more targets first.' };
+  if (distinct > 0 && total !== pend.amount) return { ok: false, reason: 'Assign all ' + pend.amount + ' damage first (' + total + ' assigned, ' + (pend.amount - total) + ' left) — or undo every point to choose no targets.' };
+  G.pendingDivide = null;
+  const entries = Object.keys(pend.alloc).map(k => ({ target: pend.targets[k], amount: pend.alloc[k], name: pend.names[k] }));
+  if (entries.length) {
+    playLog(G, pend.label + ': divided — ' + entries.map(x => x.name + ' takes ' + x.amount).join(', ') + '.');
+    entries.forEach(x => playApplyEffect(G, pend.who, pend.sourceCard, { kind: 'damage', amount: x.amount, target: x.target.kind === 'player' ? 'player' : 'any' }, x.target));
+  } else {
+    playLog(G, pend.label + ': no targets chosen — the damage is not dealt.');
+  }
+  playSweepDeaths(G);
+  playCheckEnd(G);
   playResolveStack(G);
   return { ok: true };
 }
@@ -13866,6 +14589,21 @@ function playResolveTriggerEffects(G, item) {
       } else {
         playLog(G, item.label + ': ' + cardRef.name + ' did not stay in exile (commander or token) — nothing is linked to ' + item.sourceName + '.');
       }
+    } else if (e.kind === 'fight') {
+      /* v77: fight — both creatures deal their power to each
+         other at the same time (playResolveFight). */
+      playResolveFight(G, item, e);
+    } else if (e.kind === 'bite') {
+      /* v77: bite — one direction of power-damage. */
+      playResolveBite(G, item, e);
+    } else if (e.kind === 'connive') {
+      /* v77: connive — draw, discard, counter per nonland. */
+      playResolveConnive(G, item, e);
+    } else if (e.kind === 'divided') {
+      /* v77: divided damage — the AI's plan at once, the
+         human's allocation panel (the drain pauses on
+         G.pendingDivide). */
+      playResolveDivided(G, item, e);
     }
   });
   /* v72: reanimation, deferred from the main loop above. The
@@ -14200,8 +14938,28 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'rad', 'proliferate', 'investigate', 'basesetall'].indexOf(effect.kind) >= 0) {
-    playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [effect], target: item.target || null, partial: false });
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi'].indexOf(effect.kind) >= 0) {
+    /* v77: fight / bite / connive / divided resolve through the
+       shared resolver like every other effect kind. A LINKED
+       spell (multi) resolves its two halves in printed order
+       on pseudo-items sharing the spell's targets — the pumped
+       creature is item.target, its victim item.target2, so the
+       counter/pump lands before the fight, as printed. */
+    if (effect.kind === 'multi') {
+      playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [effect.effects[0]], target: item.target || null, target2: item.target2 || null, partial: false });
+      playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [effect.effects[1]], target: item.target || null, target2: item.target2 || null, partial: false });
+    } else {
+      playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [effect], target: item.target || null, target2: item.target2 || null, partial: false });
+    }
+    /* v77: a divided spell's draw rider (Electrolyze) resolves
+       after the division, like the proliferate / investigate
+       riders below. */
+    if (effect.after && effect.after.length) {
+      playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: effect.after, target: null, partial: false });
+    }
+    if (effect.partial && effect.restText) {
+      playLog(G, 'Part of ' + card.name + ' is not auto-run — resolve it manually from the card text: ' + effect.restText);
+    }
     return false;
   }
   playApplyEffect(G, who, card, effect, item.target);
@@ -14256,15 +15014,18 @@ function playResolveStack(G) {
         return 'mode';
       }
     }
-    if (item.needsTarget && !item.target) {
-      if (!playTriggerHasLegalTarget(G, item)) {
+    /* v77: completeness, not mere presence — a two-target
+       fight / bite pauses for its second target too (the
+       human's second tap arrives through
+       playResolveStackTarget2; the AI fills both at once). */
+    if (item.needsTarget && !playStackTargetsComplete(item)) {
+      if (!item.target && !playTriggerHasLegalTarget(G, item)) {
         G.stack.pop();
         playLog(G, item.label + ' was removed from the stack — it has no legal target.');
         continue;
       }
       if (item.who === 'you') { G.pendingStackTarget = item; return 'target'; }
-      item.target = playAiTriggerTarget(G, item.who, item.effects, item.sourceCard);
-      if (!item.target) {
+      if (!playAiStackTargets(G, item)) {
         G.stack.pop();
         playLog(G, item.label + ' was removed from the stack — it has no legal target.');
         continue;
@@ -14277,6 +15038,7 @@ function playResolveStack(G) {
     if (G.pendingGravePick) return 'gravepick'; /* v72 */
     if (G.pendingProliferate) return 'proliferate'; /* v73 */
     if (G.pendingMillPick) return 'millpick'; /* v73 */
+    if (G.pendingDivide) return 'divide'; /* v77 */
     if (G.pendingLook) return 'look';
     if (G.pendingDiscard) return 'discard'; /* v68 */
     if (G.pendingSearch) return 'search'; /* v69 */
@@ -14288,12 +15050,37 @@ function playResolveStack(G) {
 }
 
 /* The human picked a target for the paused stack item: give it
-   the target and keep draining. */
+   the target and keep draining. v77: when the item needs a
+   SECOND target (a two-target fight / bite), the first pick
+   leaves the pause standing and the drain is not resumed — the
+   prompt switches to the second pick. */
 function playResolveStackTarget(G, target) {
   const item = G.pendingStackTarget;
   if (!item) return false;
   item.target = target;
+  if (!playStackTargetsComplete(item)) return 'target2';
   G.pendingStackTarget = null;
+  return playResolveStack(G);
+}
+
+/* v77: the human's second pick for a paused two-target item. */
+function playResolveStackTarget2(G, target) {
+  const item = G.pendingStackTarget;
+  if (!item) return false;
+  item.target2 = target;
+  G.pendingStackTarget = null;
+  return playResolveStack(G);
+}
+
+/* v77: the human declines an "up to one" target — the item
+   resolves and does nothing, exactly as the printed choice
+   allows. */
+function playDeclineStackTarget(G) {
+  const item = G.pendingStackTarget;
+  if (!item) return false;
+  item.target = { kind: 'none' };
+  G.pendingStackTarget = null;
+  playLog(G, item.label + ' — no target chosen (the printed "up to one" choice), so it does nothing.');
   return playResolveStack(G);
 }
 
@@ -14352,7 +15139,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -14361,7 +15148,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -14391,7 +15178,7 @@ function playDrawStep(G, who) {
        itself) and drain with them. */
     playProcessEvents(G);
     playFireStepTriggers(G, 'draw');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) { G.beginPaused = 'main1'; return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { G.beginPaused = 'main1'; return; }
   }
   G.beginPaused = null;
   if (!G.winner) {
@@ -14415,7 +15202,7 @@ function playDrawStep(G, who) {
    playContinueBeginTurn picks it back up. */
 function playPrecombatPaused(G) {
   return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch ||
-    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick);
+    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide);
 }
 function playFirePrecombatMain(G, who) {
   if (G.winner) return;
@@ -14952,7 +15739,7 @@ function playActivateAbility(G, who, permId, idx, opts) {
   const item = {
     kind: 'ability', who: who, sourceName: pm.card.name, sourceCard: pm.card, sourcePermId: pm.id,
     label: pm.card.name + '’s ability — ' + ab.label,
-    effects: ab.effects, target: opts.target || null, partial: ab.partial
+    effects: ab.effects, target: opts.target || null, target2: opts.target2 || null, partial: ab.partial /* v77: target2 for two-target fight / bite abilities (Ulvenwald Tracker) */
   };
   item.needsTarget = !item.target && item.effects.some(playEffectNeedsTarget);
   G.stack.push(item);
@@ -15185,7 +15972,7 @@ function playFireRadTrigger(G, who) {
   G.stack.push(item);
   playLog(G, 'On the stack: ' + item.label + ' (' + rad + ' rad counter' + (rad === 1 ? '' : 's') + ' — mill ' + rad + ', then lose 1 life and remove a rad counter for each nonland card milled).');
   playResolveStack(G);
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick) {
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) {
     G.beginPaused = 'rad';
   }
 }
@@ -15215,6 +16002,9 @@ function playNewGame(youCards, aiCards, opts) {
        waiting on the human's picks of which creatures get the
        +1/+1 counters the mill earned. */
     pendingProliferate: null, pendingMillPick: null,
+    /* v77: a divided-damage effect waiting on the human's
+       allocation (targets are tapped in the panel). */
+    pendingDivide: null,
     /* v75: Adventure cards waiting in exile — { who, card }
        entries; the card itself sits in that player's exile. */
     adventures: []
@@ -15275,7 +16065,7 @@ function playStartTurn(G, who) {
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) { G.beginPaused = 'draw'; return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { G.beginPaused = 'draw'; return; }
   playDrawStep(G, who);
 }
 
@@ -16033,7 +16823,7 @@ function playMaxX(G, who, card, costOverride) {
 
 function playAiChooseX(G, who, card) { return playMaxX(G, who, card); }
 
-function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
+function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2) {
   const P = G.players[who];
   const card = P.hand[handIdx];
   if (!card) return { ok: false, reason: 'No card there.' };
@@ -16094,6 +16884,11 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
   const needsTarget = playSpellNeedsTarget(effect) ||
     (isPerm && !!playEtbTargetEffect(castCard)) || !!auraSpec;
   if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
+  /* v77: a two-target fight / bite (or a linked multi carrying
+     one) also needs its SECOND target before it can be cast —
+     both are chosen as the spell is cast, as the rules have
+     it. */
+  if (playTwoTargetEffect(effect) && !target2) return { ok: false, reason: 'needs-target' };
   if (auraSpec && target) {
     const host = playAuraHost(G, auraSpec, who, target);
     if (!host) return { ok: false, reason: castCard.name + ' needs ' + auraSpec.text.toLowerCase() + ' as its target.' };
@@ -16134,6 +16929,8 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
   if (!G.stack) G.stack = [];
   const spellItem = {
     kind: 'spell', who: who, card: castCard, wholeCard: castCard !== card ? card : null, effect: effect, target: target || null,
+    /* v77: the second target of a two-target fight / bite. */
+    target2: target2 || null,
     isPerm: isPerm, commander: false, label: castCard.name, modeText: modeText,
     /* v73: the chosen X rides the stack item into resolution —
        "enters with X counters" and every X-scaling effect read
@@ -16638,7 +17435,10 @@ function playDeclareAttackers(G, who, permIds, targets) {
   chosen.forEach(pm => {
     playCollectEventItems(G, { type: 'attacks', who: who, pm: pm, card: pm.card, defender: G.pendingCombat.defender }, watchers).forEach(r => atkRecs.push(r));
   });
-  playCollectEventItems(G, { type: 'declareAttack', who: who, defender: G.pendingCombat.defender }, watchers).forEach(r => atkRecs.push(r));
+  /* v77: the declaration's size rides along — Raffine's
+     "connives X, where X is the number of attacking creatures"
+     is baked from it at collection. */
+  playCollectEventItems(G, { type: 'declareAttack', who: who, defender: G.pendingCombat.defender, attackerCount: chosen.length }, watchers).forEach(r => atkRecs.push(r));
   playFireEventItems(G, atkRecs);
   playResolveStack(G);
   return { ok: true };
@@ -16917,6 +17717,27 @@ function playAiEtbTarget(G, who, card) {
   const eff = playEtbTargetEffect(card);
   if (!eff) return null;
   const foeKey = who === 'you' ? 'ai' : 'you';
+  /* v77: a fight / bite ETB collects its VICTIM — picked with
+     the entering creature's own printed power (it is not on
+     the battlefield yet when the target is chosen). An "up to
+     one" form with no victim is simply not aimed (the trigger
+     then resolves against the placeholder and does nothing). */
+  if (eff.kind === 'fight' || eff.kind === 'bite') {
+    const pow = parseInt(card.power, 10) || 0;
+    const v = playAiBiteVictim(G, who, card, pow, { anyTarget: eff.kind === 'bite' && eff.victim === 'any' });
+    if (v) return v.target;
+    return { kind: 'perm', player: who, permId: -1 };
+  }
+  /* v77: a targeted connive ETB — the AI's biggest creature
+     connives (the entering creature itself is not on the
+     battlefield yet at pick time; if the AI has no creature,
+     the placeholder target fizzles the connive, honestly). */
+  if (eff.kind === 'connive') {
+    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
+      playTargetLegal(G, who, card, who, pm).ok)
+      .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
+    return own ? { kind: 'perm', player: who, permId: own.id } : { kind: 'perm', player: who, permId: -1 };
+  }
   if (eff.kind === 'counters') {
     const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
       playTargetLegal(G, who, card, who, pm).ok)
@@ -16944,7 +17765,7 @@ function playAiMain(G, who) {
      staged turn flow resumes it when the stack settles — it never
      plays on through a pending human decision. */
   const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice ||
-    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick); /* v69 pauses join the list; v72 adds the grave pick */
+    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide); /* v69 pauses join the list; v72 adds the grave pick */
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
@@ -17013,6 +17834,36 @@ function playAiMain(G, who) {
          targeting the trigger path uses. */
       if (eff.kind === 'proliferate' || eff.kind === 'investigate') { playCast(G, who, sp.i, null); acted = true; break; }
       if (eff.kind === 'rad') { playCast(G, who, sp.i, playAiTriggerTarget(G, who, [eff], sp.c)); acted = true; break; }
+      /* v77: fight and bite spells — the AI casts one only when
+         its biggest creature can KILL the victim the heuristic
+         picks (a fight trades damage back onto its own
+         creature, so a non-killing fight is never worth a card;
+         a bite is one-sided but is still saved for a kill). */
+      if (eff.kind === 'fight' || eff.kind === 'bite') {
+        const ft = playAiFightTargets(G, { who: who, sourceCard: sp.c, sourcePermId: null, effects: [eff] }, eff);
+        if (ft && ft.kill) { playCast(G, who, sp.i, ft.target, null, undefined, undefined, ft.target2 || null); acted = true; }
+        if (acted) break;
+        continue;
+      }
+      /* v77: a divided-damage spell — cast it when the greedy
+         division kills at least one creature, or when the whole
+         amount can go to the defending player's face. */
+      if (eff.kind === 'divided') {
+        const plan = playDivideAiPlan(G, who, eff, sp.c);
+        if (plan.some(p => p.kill)) { playCast(G, who, sp.i, null); acted = true; break; }
+        continue;
+      }
+      /* v77: a connive spell — aimed at the AI's biggest
+         creature when it names one. */
+      if (eff.kind === 'connive') {
+        const own = eff.target === 'creature' ? G.players[who].battlefield.filter(pm => pm.card.isCreature)
+          .sort((a, b) => playEffPower(b) - playEffPower(a))[0] : null;
+        if (eff.target !== 'creature' || own) {
+          playCast(G, who, sp.i, own ? { kind: 'perm', player: who, permId: own.id } : null);
+          acted = true; break;
+        }
+        continue;
+      }
       /* v73: an X spell — cast it when it has a targetless clause
          worth having (draw / tokens / life / rad / setbase), or
          a damage clause with a victim (the AI's X, picked inside
@@ -17215,7 +18066,7 @@ function playAiRunTurn(G) {
     playAiMain(G, 'ai');
     if (G.winner) { G.aiStage = null; return 'done'; }
     /* v68: the AI's main can pause on a human event trigger now. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) return 'paused';
     if (playBeginCombat(G)) return 'paused';
     G.aiStage = 'attack';
   }
@@ -17248,7 +18099,7 @@ function playAiFinishTurn(G) {
     playAiMain(G, 'ai');
     /* v68: the second main can pause on a human event trigger;
        resuming re-enters here and goes straight to the end step. */
-    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick)) { G.aiMain2Paused = true; return 'paused'; }
+    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide)) { G.aiMain2Paused = true; return 'paused'; }
     if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   } else if (!G.winner && G.aiMain2Paused) {
     G.aiMain2Paused = false;
@@ -17856,6 +18707,7 @@ function renderPlayLook() {
   if (G && G.pendingGravePick) { renderPlayGravePick(box); return; }
   if (G && G.pendingProliferate) { box.hidden = false; renderPlayProliferate(box); return; } /* v73 */
   if (G && G.pendingMillPick) { box.hidden = false; renderPlayMillPick(box); return; } /* v73 */
+  if (G && G.pendingDivide) { box.hidden = false; renderPlayDivide(box); return; } /* v77 */
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
   const cards = playPeekTop(G, 'you', G.pendingLook.n);
   /* v76: pickLand mode — the look-and-take-a-land panel. Tap a
@@ -17957,6 +18809,33 @@ function renderPlayProliferate(box) {
   box.hidden = false;
 }
 
+/* v77: the divided-damage allocation panel. Tap targets on
+   the battlefield (or a name bar, when the printed text allows
+   players) to give each tap 1 damage; the running total is
+   shown; Undo takes the last point back; "Deal the damage" is
+   enabled once the full printed amount is assigned across at
+   least the printed minimum of targets — or with nothing
+   assigned at all, on a form that allows choosing no targets.
+   Illegal taps answer with the reason (playDivideTap), per
+   the v71 rule. */
+function renderPlayDivide(box) {
+  const G = playUI.game, pend = G.pendingDivide;
+  const assigned = playDivideAssigned(pend);
+  const distinct = Object.keys(pend.alloc).length;
+  const names = Object.keys(pend.alloc).map(k => esc(pend.names[k]) + ' × ' + pend.alloc[k]).join(' · ');
+  const canDone = distinct >= pend.min && (assigned === pend.amount || distinct === 0);
+  box.innerHTML = '<p><strong>' + esc(pend.label) + '</strong> — divide ' + pend.amount + ' damage: tap ' +
+    (pend.targetKind === 'any' ? 'creatures or planeswalkers on either battlefield, or a name bar for a player' :
+      pend.targetKind === 'creatureWalker' ? 'creatures or planeswalkers on either battlefield' :
+      pend.targetKind === 'attackingCreature' ? 'attacking creatures' : 'creatures on either battlefield') +
+    ' — each tap gives that target 1 damage. <strong>' + assigned + ' of ' + pend.amount + ' assigned' +
+    (pend.amount - assigned > 0 ? ' — ' + (pend.amount - assigned) + ' left' : '') + '.</strong>' +
+    (names ? '<br>So far: ' + names : '') + '</p>' +
+    '<div class="play-actions"><button type="button" class="btn" data-pact="btn" data-act="divide-undo"' + (pend.order.length ? '' : ' disabled') + '>Undo last point</button>' +
+    '<button type="button" class="btn btn-primary" data-pact="btn" data-act="divide-done"' + (canDone ? '' : ' disabled') + '>Deal the damage</button></div>';
+  box.hidden = false;
+}
+
 /* v73: The Wise Mothman's mill pick — an instruction panel; the
    picks themselves are taps on creatures, routed by
    playHandlePermTap while G.pendingMillPick stands ("up to X
@@ -18042,7 +18921,7 @@ function playFinishPendingAbility() {
   if (!G || !pa) return;
   playUI.pendingAbility = null;
   const res = playActivateAbility(G, 'you', pa.permId, pa.idx, {
-    target: pa.target || null, sacPermId: pa.sacPermId, discardIdxs: pa.discardIdxs || []
+    target: pa.target || null, target2: pa.target2 || null, sacPermId: pa.sacPermId, discardIdxs: pa.discardIdxs || [] /* v77: target2 for two-target fight abilities */
   });
   if (!res.ok) showNotice(res.reason, 4500);
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -18101,16 +18980,30 @@ function renderPlayActions() {
     /* v73: The Wise Mothman's mill trigger is waiting on your
        counter placements — tap creatures. */
     html = '<p><strong>' + esc(G.pendingMillPick.label) + '</strong> — tap creatures to place its +1/+1 counters (' + G.pendingMillPick.remaining + ' left), or finish in the panel above your hand.</p>';
+  } else if (G.pendingDivide) {
+    /* v77: the allocation happens in the panel above the hand. */
+    html = '<p><strong>' + esc(G.pendingDivide.label) + '</strong> — divide its damage in the panel above your hand: tap targets to assign it, one point per tap.</p>';
   } else if (G.pendingStackTarget) {
     /* v66: a trigger of YOURS is on the stack waiting for its
        target — this outranks every other action panel. */
     const it = G.pendingStackTarget;
     const eff = (it.effects || []).find(playEffectNeedsTarget);
+    const inner = eff && eff.kind === 'multi' ? (eff.effects || []).find(playEffectNeedsTarget) : eff;
     html = '<p><strong>' + esc(it.label) + '</strong> is on the stack and needs a target — tap ' +
-      (eff && eff.spec ? playSpecNoun(eff.spec) + ' on either battlefield.' :
+      /* v77: a two-target fight / bite picks in two stages —
+         your creature first, then the creature it fights or
+         bites; a targeted connive names its conniver. */
+      (inner && (inner.kind === 'fight' || inner.kind === 'bite') && inner.self === false && !it.target ? 'one of YOUR creatures first — it does the ' + (inner.kind === 'fight' ? 'fighting' : 'biting') + '.' :
+        inner && (inner.kind === 'fight' || inner.kind === 'bite') && inner.self === false ? 'the creature it ' + (inner.kind === 'fight' ? 'fights' : 'bites') + (inner.victim === 'opp' ? ' — one of the other player’s creatures.' : ' — any other creature.') :
+        inner && (inner.kind === 'fight' || inner.kind === 'bite') ? 'the creature it ' + (inner.kind === 'fight' ? 'fights' : 'bites') + (inner.victim === 'opp' ? ' — one of the other player’s creatures.' : '.') :
+        inner && inner.kind === 'connive' ? 'the creature that connives — one of your creatures.' :
+        eff && eff.spec ? playSpecNoun(eff.spec) + ' on either battlefield.' :
         eff && eff.kind === 'rad' ? 'a player (tap a name bar).' :
         eff && (eff.kind === 'counters' || eff.kind === 'counters-minus') ? 'a creature to put the counter' + (eff.n > 1 ? 's' : '') + ' on.' :
-        eff && eff.target === 'creature' ? 'a creature.' : 'a creature or a player’s life total (tap a name bar).') + '</p>';
+        eff && eff.target === 'creature' ? 'a creature.' : 'a creature or a player’s life total (tap a name bar).') + '</p>' +
+      /* v77: an "up to one" form offers the printed choice to
+         skip the target entirely. */
+      (inner && inner.upTo && !it.target ? '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="stack-decline">No target — skip it (the card says “up to one”)</button></div>' : '');
   } else if (G.pendingDiscard) {
     /* v68: a trigger is making you discard — tap cards in your
        hand. This outranks every panel except a stack target. */
@@ -18123,6 +19016,10 @@ function renderPlayActions() {
     const pa = playUI.pendingAbility;
     const stageText = pa.stage === 'sac' ? 'tap the permanent to sacrifice for it (on your side). Nothing is paid yet.' :
       pa.stage === 'discard' ? 'tap ' + (pa.discardLeft || 1) + ' more card' + ((pa.discardLeft || 1) > 1 ? 's' : '') + ' in your hand to discard for it. Nothing is paid yet.' :
+      /* v77: a two-target fight ability (Ulvenwald Tracker)
+         picks its own creature first, then the victim. */
+      pa.targetKind === 'fight2' && !pa.target ? 'one of YOUR creatures first — it does the fighting. Nothing is paid yet.' :
+      pa.targetKind === 'fight2' ? 'the creature it fights — on either battlefield. Nothing is paid yet.' :
       'tap its target' + (pa.targetSpec ? ' — ' + playSpecNoun(pa.targetSpec) + ' on either battlefield.' : pa.targetKind === 'any' ? ' — a creature or a player’s life total (tap a name bar).' : ' — a creature on either battlefield.');
     html = '<p>Using <strong>' + esc(pa.label) + '</strong> — ' + stageText + '</p>' +
       '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-ability">Cancel</button></div>';
@@ -18250,10 +19147,14 @@ function renderPlayActions() {
       const c = playUI.pendingCast.card;
       html = '<p>' + (playUI.pendingCast.etb ? '<strong>' + esc(c.name) + '</strong> enters and its trigger needs a target — tap it: ' :
         playUI.pendingCast.commander ? 'Casting your commander <strong>' + esc(c.name) + '</strong> — its enter trigger needs a target, tap it: ' :
+        /* v77: a two-target fight / bite names its stages. */
+        playUI.pendingCast.target1 ? '<strong>' + esc(playUI.pendingCast.target1Name) + '</strong> will do it for <strong>' + esc(c.name) + '</strong> — now tap the creature it fights or bites: ' :
         'Casting <strong>' + esc(c.name) + '</strong> — tap its target: ') +
         (playUI.pendingCast.aura ? playUI.pendingCast.effect.auraSpec.text + ' — tap it (a name bar for a player).' :
           playUI.pendingCast.effect.spec ? playSpecNoun(playUI.pendingCast.effect.spec) + ' on either battlefield.' :
           playUI.pendingCast.effect.kind === 'rad' ? 'a player (tap a name bar).' :
+          playUI.pendingCast.target1 ? 'a creature on the other battlefield.' :
+          (function () { const ie = playUI.pendingCast.effect.kind === 'multi' ? (playUI.pendingCast.effect.effects || []).find(playEffectNeedsTarget) : playUI.pendingCast.effect; return ie && (ie.kind === 'fight' || ie.kind === 'bite') && ie.self === false; })() ? 'one of YOUR creatures first — it does the fighting or biting; then the creature it fights.' :
           playUI.pendingCast.effect.target === 'creature' ? 'a creature on either battlefield.' : 'a creature or a player’s life total (tap a name bar).') + '</p>' +
         '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.pendingEquip != null) {
@@ -18435,10 +19336,10 @@ function playProceedEndTurn() {
 function playAfterStack() {
   const G = playUI.game;
   if (!G) return;
-  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || (G.stack && G.stack.length)) { renderPlay(); return; }
+  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
@@ -18512,9 +19413,13 @@ function playResolvePendingCast(target) {
   if (!G || !pc) return;
   playUI.pendingCast = null;
   let res;
+  /* v77: a two-target fight / bite collected its first target
+     into pc.target1 — the tap arriving here is the second. */
+  const t1 = pc.target1 || target;
+  const t2 = pc.target1 ? target : null;
   if (pc.commander) res = playCastCommander(G, 'you', target, pc.xValue);
   else if (pc.adventureCard) res = playCastFromExile(G, 'you', pc.adventureCard, target); /* v75: a creature cast from exile, off an adventure */
-  else res = playCast(G, 'you', pc.idx, target, pc.modeEffect || null, pc.faceIdx, pc.xValue); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too */
+  else res = playCast(G, 'you', pc.idx, t1, pc.modeEffect || null, pc.faceIdx, pc.xValue, t2); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too; v77: a second target rides along */
   if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4000);
   playUI.selHand = -1;
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -18533,6 +19438,16 @@ function playHandlePermTap(side, pid) {
   if (!G) return;
   const owner = G.players[side];
   const pm = owner.battlefield.find(x => x.id === pid);
+  /* v77: the divided-damage allocation outranks everything —
+     while it stands, a permanent tap assigns it 1 damage.
+     An illegal tap answers with the reason (the v71 rule). */
+  if (G.pendingDivide) {
+    if (!pm) return;
+    const r = playDivideTap(G, { kind: 'perm', player: side, permId: pid });
+    if (!r.ok) showNotice(r.reason, 4000);
+    renderPlay();
+    return;
+  }
   /* v73: the Mothman mill pick outranks everything — while it
      stands, a creature tap IS a counter placement. */
   if (G.pendingMillPick) {
@@ -18550,6 +19465,34 @@ function playHandlePermTap(side, pid) {
     /* v73: a player-targeted trigger (rad) wants a name bar,
        not a creature — say so instead of the creature notice. */
     if (eff && eff.kind === 'rad') { showNotice('That trigger targets a player — tap a name bar.', 3500); return; }
+    /* v77: a fight / bite (or a linked multi carrying one)
+       picks in two stages when it names two creatures — your
+       creature first, then the creature it fights or bites.
+       A single-target (self) form's tap IS its victim. Every
+       refusal says why. */
+    const ffInner = eff && eff.kind === 'multi' ? (eff.effects || []).find(playEffectNeedsTarget) : eff;
+    if (pm && ffInner && (ffInner.kind === 'fight' || ffInner.kind === 'bite')) {
+      const item = G.pendingStackTarget;
+      const tapT = { kind: 'perm', player: side, permId: pid };
+      const legal = playTargetLegal(G, item.who, item.sourceCard, side, pm);
+      if (ffInner.self === false && !item.target) {
+        if (side !== 'you' || !pm.card.isCreature) { showNotice('Tap one of YOUR creatures first — it does the ' + (ffInner.kind === 'fight' ? 'fighting' : 'biting') + '.', 3500); return; }
+        if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+        playResolveStackTarget(G, tapT); /* returns 'target2' — the pause stands for the victim */
+        renderPlay();
+        return;
+      }
+      if (!pm.card.isCreature && !(ffInner.kind === 'bite' && ffInner.victim === 'any' && pm.card.isPlaneswalker)) { showNotice('That needs a creature target.', 3500); return; }
+      if (ffInner.victim === 'opp' && side !== 'ai') { showNotice('That ' + (ffInner.kind === 'fight' ? 'fight' : 'bite') + ' targets a creature the other player controls.', 3500); return; }
+      if (ffInner.self === false && item.target && item.target.permId === pid) { showNotice('A creature cannot ' + (ffInner.kind === 'fight' ? 'fight' : 'bite') + ' itself — tap a different creature.', 3500); return; }
+      if (ffInner.self !== false && item.sourcePermId === pid) { showNotice('A creature cannot ' + (ffInner.kind === 'fight' ? 'fight' : 'bite') + ' itself — tap a different creature.', 3500); return; }
+      if (ffInner.self === 'host' && item.target && item.target.permId === pid) { showNotice('A creature cannot ' + (ffInner.kind === 'fight' ? 'fight' : 'bite') + ' itself — tap a different creature.', 3500); return; }
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+      if (ffInner.self === false) playResolveStackTarget2(G, tapT);
+      else playResolveStackTarget(G, tapT);
+      playAfterStack();
+      return;
+    }
     /* v69: spec-targeted removal can target any permanent type. */
     if (pm && eff && eff.spec) {
       if (!playSpecMatchesPm(eff.spec, pm)) { showNotice('That needs ' + playSpecNoun(eff.spec) + '.', 3500); return; }
@@ -18591,6 +19534,7 @@ function playHandlePermTap(side, pid) {
         pa.stage = 'target';
         pa.targetSpec = te.spec || null;
         pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
+        if ((te.kind === 'fight' || te.kind === 'bite') && te.self === false) pa.targetKind = 'fight2'; /* v77: two picks — your creature, then its victim */
         renderPlay();
         return;
       }
@@ -18598,6 +19542,24 @@ function playHandlePermTap(side, pid) {
       return;
     }
     if (pa.stage === 'target') {
+      /* v77: a two-target fight ability (Ulvenwald Tracker)
+         picks its own creature first, then the victim. */
+      if (pa.targetKind === 'fight2') {
+        if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.'); return; }
+        const srcPm2 = G.players.you.battlefield.find(x => x.id === pa.permId);
+        const legal2 = srcPm2 ? playTargetLegal(G, 'you', srcPm2.card, side, pm) : { ok: false, reason: 'That permanent is gone.' };
+        if (!legal2.ok) { showNotice(legal2.reason, 4000); return; }
+        if (!pa.target) {
+          if (side !== 'you') { showNotice('Tap one of YOUR creatures first — it does the fighting.', 3500); return; }
+          pa.target = { kind: 'perm', player: side, permId: pid };
+          renderPlay();
+          return;
+        }
+        if (pa.target.permId === pid) { showNotice('A creature cannot fight itself — tap a different creature.', 3500); return; }
+        pa.target2 = { kind: 'perm', player: side, permId: pid };
+        playFinishPendingAbility();
+        return;
+      }
       if (pa.targetSpec) {
         if (!pm) { showNotice('That needs a target on the battlefield.'); return; }
         if (!playSpecMatchesPm(pa.targetSpec, pm)) { showNotice('That ability needs ' + playSpecNoun(pa.targetSpec) + '.', 3500); return; }
@@ -18630,6 +19592,31 @@ function playHandlePermTap(side, pid) {
     }
     /* v73: a player-targeted spell (rad) wants a name bar. */
     if (eff.kind === 'rad') { showNotice('That spell targets a player — tap a name bar.', 3500); return; }
+    /* v77: a two-target fight / bite (or a linked multi) picks
+       in two stages — your creature first (it does the
+       fighting / biting, or takes the pump), then the creature
+       it fights or bites. A self-form ETB effect skips stage 1:
+       its only tap is the victim. */
+    const pcInner = eff.kind === 'multi' ? (eff.effects || []).find(playEffectNeedsTarget) : eff;
+    if (pcInner && (pcInner.kind === 'fight' || pcInner.kind === 'bite')) {
+      const pc = playUI.pendingCast;
+      if (pcInner.self === false && !pc.target1) {
+        if (!pm || side !== 'you' || !pm.card.isCreature) { showNotice('Tap one of YOUR creatures first — it does the ' + (pcInner.kind === 'fight' ? 'fighting' : 'biting') + '.', 3500); return; }
+        const legal1 = playTargetLegal(G, 'you', pc.card, side, pm);
+        if (!legal1.ok) { showNotice(legal1.reason, 4000); return; }
+        pc.target1 = { kind: 'perm', player: side, permId: pid };
+        pc.target1Name = pm.card.name;
+        renderPlay();
+        return;
+      }
+      if (!pm || (!pm.card.isCreature && !(pcInner.kind === 'bite' && pcInner.victim === 'any' && pm.card.isPlaneswalker))) { showNotice('That needs a creature target.', 3500); return; }
+      if (pcInner.victim === 'opp' && side !== 'ai') { showNotice('That ' + (pcInner.kind === 'fight' ? 'fight' : 'bite') + ' targets a creature the other player controls.', 3500); return; }
+      if (pc.target1 && pc.target1.permId === pid) { showNotice('A creature cannot ' + (pcInner.kind === 'fight' ? 'fight' : 'bite') + ' itself — tap a different creature.', 3500); return; }
+      const legal2 = playTargetLegal(G, 'you', pc.card, side, pm);
+      if (!legal2.ok) { showNotice(legal2.reason, 4000); return; }
+      playResolvePendingCast({ kind: 'perm', player: side, permId: pid });
+      return;
+    }
     /* v73: an X spell's targeted clause may aim at a creature
        from here only when the clause says "any target". */
     if (eff.kind === 'xspell') {
@@ -18746,6 +19733,16 @@ function playHandlePermTap(side, pid) {
 function playHandlePlayerTap(side) {
   const G = playUI.game;
   if (!G) return;
+  /* v77: while a divided damage is being allocated, a name bar
+     assigns it 1 damage (only when the printed text allows
+     players — playDivideTap refuses otherwise, with the
+     reason). */
+  if (G.pendingDivide) {
+    const r = playDivideTap(G, { kind: 'player', player: side });
+    if (!r.ok) showNotice(r.reason, 4000);
+    renderPlay();
+    return;
+  }
   /* v70: a player tap can be the target of an activated ability
      being collected (a pinger aimed at a life total). */
   if (playUI.pendingAbility && playUI.pendingAbility.stage === 'target') {
@@ -18760,8 +19757,12 @@ function playHandlePlayerTap(side) {
   /* v66: a player tap can be the target of a paused stack trigger. */
   if (G.pendingStackTarget) {
     const eff = (G.pendingStackTarget.effects || []).find(playEffectNeedsTarget);
-    /* v73: rad targets a player, like damage's player shapes. */
-    if (eff && ((eff.kind === 'damage' && (eff.target === 'any' || eff.target === 'player')) || eff.kind === 'rad')) {
+    /* v73: rad targets a player, like damage's player shapes.
+       v77: a self-bite whose victim is "any target" takes a
+       player too (two-target bites aim their second target at
+       creatures only, per the printed text). */
+    if (eff && ((eff.kind === 'damage' && (eff.target === 'any' || eff.target === 'player')) || eff.kind === 'rad' ||
+      (eff.kind === 'bite' && eff.self !== false && eff.victim === 'any'))) {
       playResolveStackTarget(G, { kind: 'player', player: side });
       playAfterStack();
     } else {
@@ -18818,6 +19819,7 @@ function playHandleHandTap(idx) {
       pa.stage = 'target';
       pa.targetSpec = te.spec || null;
       pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
+        if ((te.kind === 'fight' || te.kind === 'bite') && te.self === false) pa.targetKind = 'fight2'; /* v77: two picks — your creature, then its victim */
       renderPlay();
       return;
     }
@@ -18859,7 +19861,7 @@ function playFinishYourCombat() {
   playUI.attackTargets = {}; /* v74 */
   if (G.winner) { renderPlay(); return; }
   /* an end-of-combat trigger of yours may be waiting on a target */
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
   G.step = 'main2';
   playLog(G, 'Second main phase.');
   renderPlay();
@@ -18975,6 +19977,7 @@ function playHandleButton(act, midx, pid, aidx) {
         pa.stage = 'target';
         pa.targetSpec = te.spec || null;
         pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
+        if ((te.kind === 'fight' || te.kind === 'bite') && te.self === false) pa.targetKind = 'fight2'; /* v77: two picks — your creature, then its victim */
       }
     }
     if (!pa.stage) { playUI.pendingAbility = pa; playFinishPendingAbility(); return; }
@@ -19144,6 +20147,28 @@ function playHandleButton(act, midx, pid, aidx) {
     playAfterStack();
     return;
   }
+  /* v77: the divided-damage panel's Undo / Deal buttons. A
+     refused Deal says why on screen (the v71 rule) and the
+     panel stays up. */
+  if (act === 'divide-undo') {
+    const r = playDivideUndo(G);
+    if (!r.ok) showNotice(r.reason, 3500);
+    renderPlay();
+    return;
+  }
+  if (act === 'divide-done') {
+    const r = playApplyDivide(G);
+    if (!r.ok) { showNotice(r.reason, 4000); renderPlay(); return; }
+    playAfterStack();
+    return;
+  }
+  /* v77: decline an "up to one" stack target — the item
+     resolves and does nothing. */
+  if (act === 'stack-decline') {
+    playDeclineStackTarget(G);
+    playAfterStack();
+    return;
+  }
   /* v73: the X picker — step X within what can be paid, then
      confirm into the normal target / mode flows (the pick rides
      pendingCast / modeCast into playCast). */
@@ -19206,7 +20231,7 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
     playFinishYourCombat();
     return;
   }
@@ -19228,7 +20253,7 @@ function playHandleButton(act, midx, pid, aidx) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
