@@ -370,7 +370,7 @@
           <p id="live-status" class="muted small"></p>
           <p id="live-ai-timing" class="muted small" hidden></p>
           <p id="live-ai-debug" class="muted small" hidden></p>
-          <p class="muted small">Spellbinder <span id="app-version-scanner">v70</span></p>
+          <p class="muted small">Spellbinder <span id="app-version-scanner">v71</span></p>
           <div id="live-stage" class="live-stage" hidden>
             <video id="live-video" playsinline muted></video>
             <div id="live-guide" class="live-guide"></div>
@@ -501,7 +501,8 @@
           its face value with a note in the game log — its full
           text is always one tap away. Nothing here changes your binders or decks; quitting throws the game
           away.</p>
-        <p>New in v70 — activated abilities and split cards. Many permanents now have usable abilities printed as “[cost]: [effect]” — tap one of your permanents and its usable abilities appear as buttons named in plain words (like “Tap: deal 1 damage”). Costs the game can pay exactly are covered: mana, tapping the permanent itself (a creature that just came in can't tap yet, unless it has haste), sacrificing itself, a creature or a permanent, discarding cards, paying life, and removing +1/+1 counters. An ability is only offered when its whole cost can be paid — never half-paid. Effects use the same vocabulary as the rest of the game (damage, draw, gain life, counters, tokens, pump, destroy / exile / bounce, mill, scry…) plus tapping or untapping another permanent. Printed limits are honoured: an ability that says “activate only as a sorcery” works only in your own main phases, and “activate only once each turn” really means once. You can use abilities during your main phases, and instant-speed ones also while you are choosing attackers or blockers — those are the moments this game pauses for you; there is no way to respond during the Practice AI's own plays outside the blockers step. The Practice AI uses a few of its own simple abilities too — a pinger that can kill one of your creatures, or a cheap pump on a creature about to attack. Split cards (like Find // Finality) are cast as ONE half at that half's own cost — tapping Cast opens a chooser showing both halves with their own costs, and the half you don't cast simply doesn't happen (casting both halves together — “fuse” — isn't in yet). Hybrid mana (a symbol like {B/G}) can be paid with either of its two colours, anywhere a cost is paid.</p>
+        <p>New in v71 — a fix: the activated-ability buttons now actually work when tapped. In v70 the buttons appeared but a wiring bug made every tap do nothing at all — no cost paid, nothing on the stack, no message. Now a tap pays the cost, puts the ability on the stack and resolves it, and if an ability genuinely can't be used at that moment the game tells you why on screen instead of staying silent.</p>
+        <p>From v70 — activated abilities and split cards. Many permanents now have usable abilities printed as “[cost]: [effect]” — tap one of your permanents and its usable abilities appear as buttons named in plain words (like “Tap: deal 1 damage”). Costs the game can pay exactly are covered: mana, tapping the permanent itself (a creature that just came in can't tap yet, unless it has haste), sacrificing itself, a creature or a permanent, discarding cards, paying life, and removing +1/+1 counters. An ability is only offered when its whole cost can be paid — never half-paid. Effects use the same vocabulary as the rest of the game (damage, draw, gain life, counters, tokens, pump, destroy / exile / bounce, mill, scry…) plus tapping or untapping another permanent. Printed limits are honoured: an ability that says “activate only as a sorcery” works only in your own main phases, and “activate only once each turn” really means once. You can use abilities during your main phases, and instant-speed ones also while you are choosing attackers or blockers — those are the moments this game pauses for you; there is no way to respond during the Practice AI's own plays outside the blockers step. The Practice AI uses a few of its own simple abilities too — a pinger that can kill one of your creatures, or a cheap pump on a creature about to attack. Split cards (like Find // Finality) are cast as ONE half at that half's own cost — tapping Cast opens a chooser showing both halves with their own costs, and the half you don't cast simply doesn't happen (casting both halves together — “fuse” — isn't in yet). Hybrid mana (a symbol like {B/G}) can be paid with either of its two colours, anywhere a cost is paid.</p>
       </div>
       <div id="play-game" hidden>
         <!-- v62: the top bar is pinned inside the fixed board — the
@@ -672,7 +673,7 @@
 
         <button class="btn btn-accent" type="submit">Save profile</button>
         <p id="profile-status" class="muted"></p>
-        <p class="muted small">Spellbinder <span id="app-version-profile">v70</span></p>
+        <p class="muted small">Spellbinder <span id="app-version-profile">v71</span></p>
         <p id="profile-error" class="error" hidden></p>
       </form>
     </section>

@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v70'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v71'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -14065,7 +14065,13 @@ function renderPlay() {
    — one per ability usable RIGHT NOW in the current window,
    labelled with its cost and effect in plain words ("Tap: deal 1
    damage"). An ability whose cost cannot be paid exactly, or
-   whose timing restriction does not fit, is simply not offered. */
+   whose timing restriction does not fit, is simply not offered.
+   v71: the listing and the activation run the SAME checks
+   (playActivatedOptions mirrors playActivateAbility's timing,
+   once-per-turn, tap and full-cost validation), so a listed
+   ability is always usable in the window it is listed in; if
+   the board changes between render and tap, the tap answers
+   with the reason on screen instead of silence. */
 function playAbilityButtonsHtml(G, pm, ctx) {
   const opts = playActivatedOptions(G, 'you', pm, ctx);
   if (!opts.length) return '';
@@ -14756,13 +14762,22 @@ function playHandleButton(act, midx, pid, aidx) {
        Choices are collected in order — sacrifice victim, then
        discards, then the target — and NOTHING is paid until every
        choice is made and playActivateAbility validates the whole
-       cost at once. */
+       cost at once.
+       v71 FIX: this branch opened with `const aidx =
+       Number(aidx)` — a block-scoped const shadowing the aidx
+       PARAMETER, so the initialiser read the const in its own
+       temporal dead zone and EVERY activate click threw a
+       ReferenceError inside the delegated listener: the buttons
+       rendered, the tap did nothing, no notice, no log. The
+       local is now abIdx, and the two early returns say why on
+       screen instead of returning silently — a shown button
+       must never be a dead click. */
     const pm = you.battlefield.find(x => x.id === Number(pid));
-    if (!pm) return;
-    const aidx = Number(aidx);
-    const ab = playParseActivatedAbilities(pm.card)[aidx];
-    if (!ab) return;
-    const pa = { permId: pm.id, idx: aidx, label: pm.card.name + ' — ' + ab.label, stage: null, sacPermId: null, discardIdxs: [], target: null };
+    if (!pm) { showNotice('That permanent is no longer on the battlefield.', 4000); return; }
+    const abIdx = Number(aidx);
+    const ab = playParseActivatedAbilities(pm.card)[abIdx];
+    if (!ab) { showNotice('That ability is not one the game can run automatically — resolve it from the card text.', 4500); return; }
+    const pa = { permId: pm.id, idx: abIdx, label: pm.card.name + ' — ' + ab.label, stage: null, sacPermId: null, discardIdxs: [], target: null };
     if (ab.sacrifice && ab.sacrifice.scope !== 'self') pa.stage = 'sac';
     else if (ab.discard) { pa.stage = 'discard'; pa.discardLeft = ab.discard; }
     else {
