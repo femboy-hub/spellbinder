@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v88'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v89'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -11963,6 +11963,20 @@ function playNormalizeCard(raw) {
   norm.isSaga = !!norm.saga;
   norm.isVehicle = /\bVehicle\b/.test(typeLine);
   norm.crewN = playParseCrew(norm);
+  /* v89: VANISHING / FADING amounts and the COMPLEATED flag,
+     read off the keyword lines (the amount is printed on the
+     line itself; the reminder text after it is not needed —
+     both mechanics are fully standard). playEnterPermanent
+     places the counters in the v88 named store, the upkeep
+     collection synthesises the countdown trigger, and
+     compleated is read at planeswalker entry against the
+     life-paid phyrexian count the cast carried. A split card
+     claims none of the three (no split face prints them). */
+  const vanM89 = norm.isSplit ? null : oracle.match(/^vanishing (\d+)\b/im);
+  norm.vanishing = vanM89 ? parseInt(vanM89[1], 10) : 0;
+  const fadM89 = norm.isSplit ? null : oracle.match(/^fading (\d+)\b/im);
+  norm.fading = fadM89 ? parseInt(fadM89[1], 10) : 0;
+  norm.compleated = !norm.isSplit && /^compleated\b/im.test(oracle);
   /* v75: Adventure cards (and Omens — the same layout). The
      whole card PLAYS as its creature face; norm.faces carries
      both faces for the cast chooser. Scryfall prints a
@@ -12100,31 +12114,124 @@ function playNormalizeCard(raw) {
    { types: ['creature', …] } for one or more of the five
    permanent types joined by "or", { any: true } for "permanent",
    { any: true, nonland: true } for "nonland permanent". Anything
-   carrying a qualifier ("nonblack creature", "tapped creature",
+   carrying a qualifier the spec cannot state ("tapped creature",
    "creature you don't control", "creature card from a
-   graveyard") returns null — the effect stays manual. */
+   graveyard") returns null — the effect stays manual.
+   v89: the qualifiers the corpus actually prints ARE stated
+   now (they were refused engine-wide from v69 through v88):
+   colour inclusion ("black or red creature", "green
+   permanent"), colour exclusion ("nonblack creature",
+   "nonwhite permanent", a trailing "that's not black" /
+   "that is green"), type exclusion ("nonartifact creature",
+   "noncreature permanent") and the colour-count words
+   (monocolored / multicolored / colorless). A qualified spec
+   carries colorsAny (the permanent must share at least one),
+   colorsNot (it must share none), notTypes and colorMode
+   alongside the v67 shape; unqualified phrases return exactly
+   the v67/v78 objects, so every unqualified noun and match is
+   unchanged. Enforcement is the one matcher below: target
+   collection in the UI refuses an illegal tap with the noun
+   ("That needs a nonblack creature"), the resolution re-check
+   and the AI's target choice read the same function. */
 const PLAY_SPEC_TYPES = { creature: 'isCreature', artifact: 'isArtifact', enchantment: 'isEnchantment', land: 'isLand', planeswalker: 'isPlaneswalker', battle: 'isBattle' };
+const PLAY_SPEC_COLORS = { white: 'W', blue: 'U', black: 'B', red: 'R', green: 'G' };
+const PLAY_SPEC_COLOR_NAMES = { W: 'white', U: 'blue', B: 'black', R: 'red', G: 'green' };
 function playParseTargetSpec(rawPhrase) {
-  const phrase = String(rawPhrase || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '');
+  let phrase = String(rawPhrase || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '');
   if (phrase === 'permanent') return { any: true };
   if (phrase === 'nonland permanent') return { any: true, nonland: true };
+  /* v89: a trailing "that's [not] [colour]" / "that is [not]
+     [colour]" / "that isn't [colour]" qualifier is read off
+     the end first; the rest of the phrase parses as below. */
+  let trailAny = null, trailNot = null;
+  const tm89 = phrase.match(/\s+(?:that'?s|that is)\s+(not\s+)?(white|blue|black|red|green)$/) ||
+    phrase.match(/\s+(?:that)\s+(isn'?t)\s+(white|blue|black|red|green)$/);
+  if (tm89) {
+    const col89 = PLAY_SPEC_COLORS[tm89[3] || tm89[2]];
+    if (tm89[1]) trailNot = col89; else trailAny = col89;
+    phrase = phrase.slice(0, tm89.index).trim();
+    if (!phrase) return null;
+  }
   /* v78: the type words may be a comma list ("artifact, battle,
      enchantment, or planeswalker" — Atraxa's Fall) as well as a
      plain "or" list; every word must be a known type either way,
-     so qualified phrases ("creature you control") still refuse. */
+     so qualified phrases ("creature you control") still refuse.
+     v89: colour words, non-prefixed colour/type words and the
+     colour-count words join the walk; any other word refuses
+     the whole spec, exactly as before. */
   const parts = phrase.split(/[,\s]+/).filter(p => p && p !== 'or');
-  if (!parts.length || parts.some(p => !PLAY_SPEC_TYPES[p])) return null;
-  return { types: parts };
+  if (!parts.length) return null;
+  const types = [], notTypes = [], colorsAny = [], colorsNot = [];
+  let any = false, nonland = false, colorMode = null;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (PLAY_SPEC_TYPES[p]) { if (types.indexOf(p) < 0) types.push(p); continue; }
+    if (p === 'permanent') { any = true; continue; }
+    if (p === 'nonland') {
+      /* "nonland permanent" is the early return above; a bare
+         nonland among type words states a land exclusion. */
+      if (!types.length && !any) return null;
+      if (notTypes.indexOf('land') < 0) notTypes.push('land');
+      nonland = nonland || any;
+      continue;
+    }
+    if (PLAY_SPEC_COLORS[p]) { if (colorsAny.indexOf(PLAY_SPEC_COLORS[p]) < 0) colorsAny.push(PLAY_SPEC_COLORS[p]); continue; }
+    if (p === 'monocolored' || p === 'multicolored' || p === 'colorless') {
+      if (colorMode) return null;
+      colorMode = p === 'monocolored' ? 'mono' : (p === 'multicolored' ? 'multi' : 'colorless');
+      continue;
+    }
+    const nm89 = p.match(/^non(white|blue|black|red|green)$/);
+    if (nm89) { const c89 = PLAY_SPEC_COLORS[nm89[1]]; if (colorsNot.indexOf(c89) < 0) colorsNot.push(c89); continue; }
+    const nt89 = p.match(/^non(creature|artifact|enchantment|planeswalker|battle)$/);
+    if (nt89) { if (notTypes.indexOf(nt89[1]) < 0) notTypes.push(nt89[1]); continue; }
+    return null;
+  }
+  if (!types.length && !any) return null;
+  if (trailAny) { if (colorsAny.indexOf(trailAny) < 0) colorsAny.push(trailAny); }
+  if (trailNot) { if (colorsNot.indexOf(trailNot) < 0) colorsNot.push(trailNot); }
+  if (colorsAny.some(c => colorsNot.indexOf(c) >= 0)) return null; /* "black nonblack creature" states nothing */
+  if (colorMode === 'colorless' && colorsAny.length) return null;
+  const spec = any ? { any: true } : { types: types };
+  if (any && nonland) spec.nonland = true;
+  if (notTypes.length) spec.notTypes = notTypes;
+  if (colorsAny.length) spec.colorsAny = colorsAny;
+  if (colorsNot.length) spec.colorsNot = colorsNot;
+  if (colorMode) spec.colorMode = colorMode;
+  return spec;
 }
 function playSpecMatchesPm(spec, pm) {
   if (!spec || !pm) return false;
-  if (spec.any) return spec.nonland ? !pm.card.isLand : true;
-  return (spec.types || []).some(t => !!pm.card[PLAY_SPEC_TYPES[t]]);
+  if (spec.any) { if (spec.nonland && pm.card.isLand) return false; }
+  else if (!(spec.types || []).some(t => !!pm.card[PLAY_SPEC_TYPES[t]])) return false;
+  /* v89: the qualifiers, enforced identically at collection,
+     at the resolution re-check and in the AI's choice. */
+  if (spec.notTypes && spec.notTypes.some(t => !!pm.card[PLAY_SPEC_TYPES[t]])) return false;
+  const cols = pm.card.colors || [];
+  if (spec.colorsAny && spec.colorsAny.length && !spec.colorsAny.some(c => cols.indexOf(c) >= 0)) return false;
+  if (spec.colorsNot && spec.colorsNot.length && spec.colorsNot.some(c => cols.indexOf(c) >= 0)) return false;
+  if (spec.colorMode === 'mono' && cols.length !== 1) return false;
+  if (spec.colorMode === 'multi' && cols.length < 2) return false;
+  if (spec.colorMode === 'colorless' && cols.length !== 0) return false;
+  return true;
 }
 function playSpecNoun(spec) {
   if (!spec) return 'a permanent';
-  if (spec.any) return spec.nonland ? 'a nonland permanent' : 'a permanent';
-  return 'a ' + spec.types.join(' or ');
+  if (spec.any && !spec.nonland && !spec.notTypes && !spec.colorsAny && !spec.colorsNot && !spec.colorMode) return 'a permanent';
+  if (!spec.any && !spec.notTypes && !spec.colorsAny && !spec.colorsNot && !spec.colorMode) return 'a ' + spec.types.join(' or ');
+  /* v89: qualified nouns — the negation prefixes lead, then a
+     colour list, then the colour-count word, then the base:
+     "a nonblack creature", "a black or red creature",
+     "a nonartifact, nonblack creature" (list order follows
+     the spec's own field order: type exclusions, then colour
+     exclusions), "a colorless permanent". */
+  const bits = [];
+  (spec.notTypes || []).forEach(t => bits.push('non' + t));
+  (spec.colorsNot || []).forEach(c => bits.push('non' + PLAY_SPEC_COLOR_NAMES[c]));
+  if (spec.colorsAny && spec.colorsAny.length) bits.push(spec.colorsAny.map(c => PLAY_SPEC_COLOR_NAMES[c]).join(' or '));
+  if (spec.colorMode) bits.push(spec.colorMode === 'mono' ? 'monocolored' : (spec.colorMode === 'multi' ? 'multicolored' : 'colorless'));
+  bits.push(spec.any ? (spec.nonland ? 'nonland permanent' : 'permanent') : spec.types.join(' or '));
+  return 'a ' + bits.join(' ');
 }
 
 /* "Search your library for …" — the common ramp shapes, parsed
@@ -12627,8 +12734,24 @@ function playParseEffect(card) {
      strip it before parsing (a proliferate rider followed by
      its own reminder, "Proliferate. (To proliferate, …)", was
      unreadable whole). */
-  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  let text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
   if (!text) return { kind: 'none' };
+  /* v89: a LEADING kicker line is a cost, not an effect — it
+     is read by playParseKicker, and the kicker-first
+     templating most kicked spells print ("Kicker {2}{U}" /
+     "Kicker—Sacrifice two lands." ahead of the body) left the
+     body unreadable whole (Dismantling Blow parsed as no
+     effect at all through v88). Strip the line — brace costs
+     (with and/or between them for a dual kicker) or the dash
+     sentence — but only when playParseKicker claims the card,
+     so an unclaimed kicker shape keeps the old read exactly;
+     a mid-text kicker line (Bog Down) is untouched. */
+  if (playParseKicker(card) && /^(?:multi)?kicker\b/i.test(text)) {
+    const stripped89 = text
+      .replace(/^(?:multi)?kicker\s*—[^.]*\.\s*/i, '')
+      .replace(/^(?:multi)?kicker\s+(?:\{[^}]*\}\s*(?:and\/or\s*)?)+/i, '');
+    if (stripped89 && stripped89 !== text) text = stripped89;
+  }
   const modal = playParseModal(card);
   if (modal) return { kind: 'modal', modes: modal.modes, partial: modal.partial, entwine: modal.entwine || null }; /* v84: the entwine cost rides along */
   /* v73: a spell with {X} in its cost whose text scales with X
@@ -15172,6 +15295,7 @@ function playDescribeEffect(e) {
   if (e.kind === 'token') return 'create ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '');
   if (e.kind === 'counters') return 'put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '');
   if (e.kind === 'counters-named') return 'put ' + e.n + ' ' + e.counterName + ' counter' + (e.n > 1 ? 's' : ''); /* v88 */
+  if (e.kind === 'countdown89') return e.mode === 'fading' ? 'remove a fade counter (fading)' : 'remove a time counter (vanishing)'; /* v89 */
   if (e.kind === 'look' || e.kind === 'scry') return (e.kind === 'look' ? 'look at' : 'scry') + ' the top ' + e.n;
   if (e.kind === 'surveil') return 'surveil ' + e.n; /* v80 */
   if (e.kind === 'lookland') return 'look at the top ' + e.n + ' — you may put a land from among them onto the battlefield tapped, the rest on the bottom';
@@ -16642,7 +16766,37 @@ function playResolveTriggerEffects(G, item) {
        item's chosen X before it resolves (non-X effects pass
        through untouched). */
     const e = playMatEffect(rawE, item.xValue);
-    if (e.kind === 'draw') {
+    if (e.kind === 'countdown89') {
+      /* v89: the VANISHING / FADING countdown — remove one
+         counter of the printed kind from the SOURCE permanent.
+         Vanishing sacrifices it when the LAST counter is
+         removed; fading sacrifices it when there is no counter
+         to remove. The sacrifice goes through playSacrifice,
+         so leaves / dies watchers fire for it (Aven
+         Riftwatcher's own leaves trigger gains its life). A
+         source that already left makes the trigger do nothing. */
+      const spm89 = item.sourcePermId != null ? P.battlefield.find(x => x.id === item.sourcePermId) : null;
+      if (spm89) {
+        const have89 = playGetNamedCounters(spm89, e.counter);
+        if (e.mode === 'fading' && have89 <= 0) {
+          playLog(G, item.label + ': ' + spm89.card.name + ' has no fade counter to remove — it is sacrificed (fading).');
+          playSacrifice(G, item.who, spm89);
+        } else if (have89 > 0) {
+          if (!spm89.namedCounters) spm89.namedCounters = {};
+          spm89.namedCounters[e.counter] = have89 - 1;
+          if (spm89.namedCounters[e.counter] <= 0) delete spm89.namedCounters[e.counter];
+          playLog(G, item.label + ': a ' + e.counter + ' counter was removed from ' + spm89.card.name + ' (' + playGetNamedCounters(spm89, e.counter) + ' left).');
+          playRefreshStatics(G);
+          playRefreshEquip(G);
+          if (e.mode === 'vanishing' && playGetNamedCounters(spm89, e.counter) <= 0) {
+            playLog(G, item.label + ': the last time counter is gone — ' + spm89.card.name + ' is sacrificed (vanishing).');
+            playSacrifice(G, item.who, spm89);
+          }
+        } else {
+          playLog(G, item.label + ': ' + spm89.card.name + ' has no ' + e.counter + ' counters — nothing happens.');
+        }
+      }
+    } else if (e.kind === 'draw') {
       /* v72: "each player draws" / "each opponent draws" fan
          out; a plain draw is the controller's, as before. */
       const foe = item.who === 'you' ? 'ai' : 'you';
@@ -17328,7 +17482,7 @@ function playResolveStackItem(G, item) {
   if (item.kind === 'trigger' || item.kind === 'ability') { playResolveTriggerEffects(G, item); return; } /* v70: activated abilities resolve through the same effect vocabulary */
   const who = item.who, card = item.card, P = G.players[who];
   if (item.commander) {
-    const pm = playEnterPermanent(G, who, card, item.target, item.xValue);
+    const pm = playEnterPermanent(G, who, card, item.target, item.xValue, item.kicks || 0, 0, item.kickFlags || null, item.phyrexianLife || 0); /* v89: a commander cast carries its kicks and compleated count too */
     pm.isCommander = true;
     P.commanderPermId = pm.id;
   } else if (item.isPerm) {
@@ -17337,7 +17491,7 @@ function playResolveStackItem(G, item) {
     /* v84: the kick count rides along the same way — the
        kicked enters forms (per-kick counters, if-kicked
        counters, if-kicked enters triggers) read it there. */
-    const enteredPm = playEnterPermanent(G, who, card, item.target, item.xValue, item.kicks || 0, item.readAheadChapter || 0, item.kickFlags || null); /* v85: the read-ahead chapter rides along too; v88: so do the dual-kicker flags */
+    const enteredPm = playEnterPermanent(G, who, card, item.target, item.xValue, item.kicks || 0, item.readAheadChapter || 0, item.kickFlags || null, item.phyrexianLife || 0); /* v85: the read-ahead chapter rides along too; v88: so do the dual-kicker flags; v89: so does the compleated life-paid count */
     /* v70: a split permanent (a Duskmourn Room) enters as the
        chosen FACE; the physical card is the whole split card,
        which is what later leaves to the graveyard / exile /
@@ -17919,6 +18073,20 @@ function playCollectStepTriggers(G, when) {
       });
     });
   });
+  /* v89: VANISHING / FADING countdowns — both mechanics are
+     fully standard, so the trigger is synthesised from the
+     normalised amounts (playNormalizeCard) rather than parsed
+     out of the reminder text. It fires at the CONTROLLER's
+     upkeep only: collection runs once per upkeep step (the
+     active player's), so only the active player's permanents
+     are collected — a permanent ticks on its own controller's
+     turns, never on the opponent's. */
+  if (when === 'upkeep') {
+    G.players[G.active].battlefield.forEach(pm => {
+      if ((pm.card.vanishing || 0) > 0) found.push({ who: G.active, pm: pm, tr: { when: 'upkeep', scope: 'yours', effect: { kind: 'countdown89', mode: 'vanishing', counter: 'time' }, sentence: 'Vanishing ' + pm.card.vanishing } });
+      else if ((pm.card.fading || 0) > 0) found.push({ who: G.active, pm: pm, tr: { when: 'upkeep', scope: 'yours', effect: { kind: 'countdown89', mode: 'fading', counter: 'fade' }, sentence: 'Fading ' + pm.card.fading } });
+    });
+  }
   return found;
 }
 
@@ -18748,7 +18916,12 @@ function playParseKicker(card) {
     const dm = line.match(/^kicker[—–-]\s*(.+?)\.?$/i);
     if (!dm) continue;
     const x = playParseExtraCost(dm[1]);
-    if (x) return { cost: x.cost, costText: x.text, multi: false, extra: x };
+    /* v89: a hasX dash kicker stays unclaimed HERE — the
+       kicker flow has no X to choose (the v89 X claim belongs
+       to the graveyard alternate costs, whose cast path
+       settles the value). Refusing keeps the kicker from ever
+       being undercharged. */
+    if (x && !x.hasX) return { cost: x.cost, costText: x.text, multi: false, extra: x };
     return null;
   }
   return null;
@@ -18990,7 +19163,9 @@ function playParseCycling(card) {
     const dm = line.match(/^cycling[—–-]\s*(.+?)\.?$/i);
     if (!dm) continue;
     const x = playParseExtraCost(dm[1]);
-    if (x) return { cost: x.cost, costText: x.text, kind: 'draw', extra: x };
+    /* v89: a hasX dash cycling cost stays unclaimed, like the
+       dash kicker's — the cycling flow has no X to choose. */
+    if (x && !x.hasX) return { cost: x.cost, costText: x.text, kind: 'draw', extra: x };
     return null;
   }
   return null;
@@ -19185,8 +19360,13 @@ function playEtbTargetForKicks(card, kicks) {
   /* v88: a DUAL-kicker clause (kickFlag set) is gated on its
      own flag, not on the kick count — with no kick paid, the
      ungated first-target read must not demand a target for it;
-     fall into the loop, which skips flag-gated clauses too. */
-  if (etbT && etbT.kickFlag != null && (kicks || 0) === 0) { /* fall through to the loop */ }
+     fall into the loop, which skips flag-gated clauses too.
+     v89: the fall-through now applies at ANY kick count — a
+     count cannot say WHICH flag was paid (Stormscape kicked
+     with {W} only must not demand a target for its unpaid
+     {2}{B} clause, which claims since v89); callers holding
+     flags read playEtbTargetForDualKicks first. */
+  if (etbT && etbT.kickFlag != null) { /* fall through to the loop */ }
   else if (!etbT || !etbT.kickCond || (kicks || 0) > 0) return etbT;
   const etb = playParseEtb(card);
   for (let i = 0; i < etb.length; i++) {
@@ -19312,10 +19492,17 @@ function playCastFaceDown(G, who, handIdx) {
    The cost text after the dash is a comma list of chunks; each
    chunk must be a shape the funnels can pay EXACTLY:
    - mana symbols (strict: plain, hybrid, monocolour-hybrid
-     and — v88 — phyrexian symbols only; a snow symbol or an X
-     anywhere leaves the whole cost UNCLAIMED, never
-     undercharged. Phyrexian symbols ride the planner's life
-     branch like any other cost);
+     and — v88 — phyrexian symbols only; a snow symbol leaves
+     the whole cost UNCLAIMED, never undercharged. Phyrexian
+     symbols ride the planner's life branch like any other
+     cost. v89: an {X} symbol IS claimed now — it sets the
+     descriptor's hasX and the cost's x count, and the ONE X
+     value the cast settles on (the stepper's pick, clamped by
+     playMaxX and by the X components' supply) is folded into
+     the payment by the cast path. The two other consumers of
+     this reader — dash kicker and dash cycling — refuse a
+     hasX descriptor in their own parsers, since their flows
+     have no X to choose: their X shapes stay unclaimed);
    - "Pay N life" (paid through playLoseLife, logged and
      shown — life is never paid silently);
    - "Sacrifice a/an <noun>" — ONE permanent, a type noun, a
@@ -19324,6 +19511,14 @@ function playCastFaceDown(G, who, handIdx) {
      unclaimed (the choice flow picks one victim);
    - "Discard a card" / "Discard a <type> card" (through
      playDiscard, so discard watchers see it);
+   - v89: "Discard X cards" and "Sacrifice X <noun>" — the X
+     components (Conflagrate's flashback, Firecat Blitz's):
+     the descriptor gains discardX { filter } / sacrificeX
+     { spec } plus hasX; the chosen X is validated against
+     the supply and paid exactly (playCheckExtraCost /
+     playPayExtraCost read opts.xValue). An X component is
+     exclusive with its fixed sibling — a cost never carries
+     both a counted discard and a discard-X;
    - "Forage" (through playPayForage87).
    Anything else — tap-a-creature costs, return-to-hand costs,
    behold, remove-counters, energy — returns null and the
@@ -19332,7 +19527,7 @@ function playCastFaceDown(G, who, handIdx) {
 function playParseExtraCost(text) {
   const raw = String(text || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '');
   if (!raw) return null;
-  const out = { cost: null, costText: '', payLife: 0, sacrifice: null, sacrifices: null, discard: null, forage: false, parts: [] }; /* v88: sacrifices */
+  const out = { cost: null, costText: '', payLife: 0, sacrifice: null, sacrifices: null, discard: null, forage: false, parts: [], discardX: null, sacrificeX: null, hasX: false }; /* v88: sacrifices; v89: discardX / sacrificeX / hasX */
   const chunks = raw.split(/,\s*/).map(x => x.trim()).filter(Boolean);
   if (!chunks.length) return null;
   for (let ci = 0; ci < chunks.length; ci++) {
@@ -19349,11 +19544,13 @@ function playParseExtraCost(text) {
            cost (pre-v88 this rejection left every dash cost
            carrying one unclaimed). */
         if (!(/^(\d+|X|C|[WUBRG]|[WUBRG]\/[WUBRG]|[WUBRG]\/P|\d+\/[WUBRG])$/.test(body))) return null;
-        if (body === 'X') return null; /* an X in an alternate cost stays unclaimed (Conflagrate class) */
+        /* v89: an {X} body is claimed (it was refused through
+           v88 — the Conflagrate class); it lands on the cost's
+           x count below and flags the descriptor hasX. */
       }
       const mc = playParseManaCost(c);
-      if (mc.x > 0) return null;
-      if (out.cost) { out.cost.generic += mc.generic; out.cost.pips = out.cost.pips.concat(mc.pips); }
+      if (mc.x > 0) out.hasX = true;
+      if (out.cost) { out.cost.generic += mc.generic; out.cost.pips = out.cost.pips.concat(mc.pips); out.cost.x = (out.cost.x || 0) + (mc.x || 0); }
       else out.cost = mc;
       out.costText += c.replace(/\s+/g, '');
       out.parts.push(c.replace(/\s+/g, ''));
@@ -19366,7 +19563,27 @@ function playParseExtraCost(text) {
       continue;
     }
     if ((m = c.match(/^sacrifice (.+)$/i))) {
-      if (out.sacrifice || out.sacrifices) return null;
+      if (out.sacrifice || out.sacrifices || out.sacrificeX) return null;
+      /* v89: the X form — "Sacrifice X Mountains" (Firecat
+         Blitz's flashback). The X component must be the ONLY
+         sacrifice component (a mixed "X Mountains and a
+         creature" is not a printed shape and stays unclaimed);
+         the noun parses through the same grammar as the
+         counted form, plural singularised first. */
+      const xSeg89 = m[1].match(/^x\s+(.+)$/i);
+      if (xSeg89) {
+        let nounX = xSeg89[1].trim().toLowerCase();
+        if (!/\sor\s/.test(nounX) && /s$/.test(nounX)) {
+          const singX = nounX.replace(/s$/, '');
+          if (PLAY_SAC_NOUNS[singX] || ['plains', 'island', 'swamp', 'mountain', 'forest'].indexOf(singX) >= 0) nounX = singX;
+        }
+        const specX = playParseSacCostNoun(nounX);
+        if (!specX) return null;
+        out.sacrificeX = { spec: specX };
+        out.hasX = true;
+        out.parts.push('Sacrifice X ' + playSacSpecNoun(specX).replace(/^an? /, '') + 's');
+        continue;
+      }
       /* v88: counted and compound components — "sacrifice
          three creatures" (Dread Return's flashback),
          "sacrifice two lands" (Bog Down's kicker), "sacrifice
@@ -19401,10 +19618,32 @@ function playParseExtraCost(text) {
       out.parts.push('Sacrifice ' + list.map(cp => (cp.n === 1 ? '' : cp.n + ' ') + playSacSpecNoun(cp.spec).replace(/^an? /, '') + (cp.n > 1 ? 's' : '')).join(' and '));
       continue;
     }
+    /* v89: the X form — "Discard X cards" (Conflagrate's
+       flashback), with the same optional type filter word as
+       the counted form. Exclusive with the counted discard. */
+    if ((m = c.match(/^discard x (?:(.+?) )?cards?$/i))) {
+      if (out.discard || out.discardX) return null;
+      let filterX = null;
+      if (m[1]) {
+        /* a colour word here names a COLOUR, not a subtype —
+           the grave-spec grammar would misread it as one, so
+           the filtered colour form stays unclaimed rather
+           than misparsed (no flashback prints it; Flash of
+           Insight's X component is an exile, a different verb
+           this reader never sees). */
+        if (/^(white|blue|black|red|green|colorless|multicolored)$/i.test(m[1].trim())) return null;
+        filterX = playParseGraveSpec(m[1].trim());
+        if (!filterX) return null;
+      }
+      out.discardX = { filter: filterX };
+      out.hasX = true;
+      out.parts.push('Discard X' + (m[1] ? ' ' + m[1].trim() : '') + ' cards');
+      continue;
+    }
     /* v88: the discard count takes number WORDS too ("discard
        two cards"), not only "a / one / a digit". */
     if ((m = c.match(/^discard (a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+) (?:(.+?) )?cards?$/i))) {
-      if (out.discard) return null;
+      if (out.discard || out.discardX) return null;
       const n = playNumWord(m[1]) || parseInt(m[1], 10);
       if (!n) return null;
       let filter = null;
@@ -19459,6 +19698,24 @@ function playExtraSacrifices(x) {
   if (x.sacrifices && x.sacrifices.length) return x.sacrifices;
   if (x.sacrifice) return [{ spec: x.sacrifice, n: 1 }];
   return [];
+}
+
+/* v89: the largest X an extra-cost descriptor's X components
+   could take right now, from SUPPLY alone: the matching hand
+   cards for a discard-X, the matching battlefield permanents
+   for a sacrifice-X — the tighter of the two when both ride
+   one cost (no printed card does). 0 when the descriptor has
+   no X component. The cast path clamps the chosen X to this
+   AND to the mana cap (playMaxX) when the mana part carries
+   an {X} too — one X value serves the whole cost, as printed. */
+function playExtraCostMaxX(G, who, x, opts) {
+  opts = opts || {};
+  if (!x || !x.hasX) return 0;
+  const P = G.players[who];
+  let cap = Infinity;
+  if (x.discardX) cap = Math.min(cap, P.hand.filter((c, i) => i !== opts.excludeHandIdx && (!x.discardX.filter || playGraveSpecMatches(x.discardX.filter, c))).length);
+  if (x.sacrificeX) cap = Math.min(cap, P.battlefield.filter(pm => playSacMatches(x.sacrificeX.spec, pm)).length);
+  return cap === Infinity ? 0 : cap;
 }
 
 /* Can `who` pay the NON-MANA components of an extra-cost
@@ -19525,6 +19782,46 @@ function playCheckExtraCost(G, who, x, opts) {
         return { ok: false, reason: 'That needs ' + x.discard.n + ' matching card' + (x.discard.n > 1 ? 's' : '') + ' chosen from your hand to discard.' };
     } else if (pool.length < x.discard.n) {
       return { ok: false, reason: 'That needs ' + x.discard.n + ' card' + (x.discard.n > 1 ? 's' : '') + ' in hand to discard.' };
+    }
+  }
+  /* v89: the X components. With a chosen X in opts.xValue the
+     check is exact — the picks must BE that many, matching,
+     distinct; with none (an availability check) the supply
+     must allow X of at least 1, so a mode whose X cannot be
+     fed at all is never offered. */
+  if (x.discardX) {
+    const poolX = P.hand.filter((c, i) => i !== opts.excludeHandIdx && (!x.discardX.filter || playGraveSpecMatches(x.discardX.filter, c)));
+    if (opts.xValue != null) {
+      const xv = Math.max(0, Math.floor(opts.xValue));
+      if (opts.discardIdxs) {
+        const idxs = opts.discardIdxs;
+        if (idxs.length !== xv || new Set(idxs).size !== idxs.length ||
+            idxs.some(i => i === opts.excludeHandIdx || !P.hand[i] || (x.discardX.filter && !playGraveSpecMatches(x.discardX.filter, P.hand[i]))))
+          return { ok: false, reason: 'That needs exactly ' + xv + ' card' + (xv === 1 ? '' : 's') + ' chosen from your hand to discard for its X cost.' };
+      } else if (poolX.length < xv) {
+        return { ok: false, reason: 'That needs ' + xv + ' card' + (xv === 1 ? '' : 's') + ' in hand to discard for its X cost — ' + (who === 'you' ? 'you have' : P.name + ' has') + ' ' + poolX.length + '.' };
+      }
+    } else if (poolX.length < 1) {
+      return { ok: false, reason: 'That needs cards in hand to discard for its X cost — ' + (who === 'you' ? 'you have none.' : P.name + ' has none.') };
+    }
+  }
+  if (x.sacrificeX) {
+    const nounX = playSacSpecNoun(x.sacrificeX.spec).replace(/^an? /, '');
+    const availX = P.battlefield.filter(pm => playSacMatches(x.sacrificeX.spec, pm)).length;
+    if (opts.xValue != null) {
+      const xv = Math.max(0, Math.floor(opts.xValue));
+      if (opts.sacPermIds && opts.sacPermIds.length) {
+        const idsX = opts.sacPermIds;
+        const matchX = new Set(idsX.filter(id => { const pm = P.battlefield.find(q => q.id === id); return pm && playSacMatches(x.sacrificeX.spec, pm); }));
+        if (matchX.size !== xv) return { ok: false, reason: 'Choose exactly ' + xv + ' ' + nounX + (xv === 1 ? '' : 's') + ' to sacrifice for its X cost first — nothing was paid.' };
+      } else if (opts.sacPermId != null && xv === 1) {
+        const vX = P.battlefield.find(pm => pm.id === opts.sacPermId);
+        if (!vX || !playSacMatches(x.sacrificeX.spec, vX)) return { ok: false, reason: 'That needs ' + playSacSpecNoun(x.sacrificeX.spec) + ' to sacrifice for its X cost.' };
+      } else if (availX < xv) {
+        return { ok: false, reason: 'That needs ' + xv + ' ' + nounX + (xv === 1 ? '' : 's') + ' to sacrifice for its X cost — ' + (who === 'you' ? 'you control' : P.name + ' controls') + ' only ' + availX + '.' };
+      }
+    } else if (availX < 1) {
+      return { ok: false, reason: 'That needs ' + playSacSpecNoun(x.sacrificeX.spec) + ' to sacrifice for its X cost — ' + (who === 'you' ? 'you control none.' : P.name + ' controls none.') };
     }
   }
   if (x.forage && !playCanForage(P))
@@ -19603,6 +19900,39 @@ function playPayExtraCost(G, who, x, opts, why) {
     });
     playFlushDiscardEvents(G);
   }
+  /* v89: the X components, paid at the X the cast settled on
+     (opts.xValue — validated by playCheckExtraCost with these
+     same picks). Chosen picks are honoured first; with none
+     supplied the defaults are the fixed components' own: the
+     least valuable matching cards / permanents. */
+  if (x.discardX) {
+    const xv = Math.max(0, Math.floor(opts.xValue || 0));
+    let idxs = (opts.discardIdxs || []).slice();
+    if (idxs.length !== xv) {
+      idxs = P.hand.map((c, i) => ({ c: c, i: i }))
+        .filter(o => o.i !== opts.excludeHandIdx && (!x.discardX.filter || playGraveSpecMatches(x.discardX.filter, o.c)))
+        .sort((a, b) => (a.c.cmc || 0) - (b.c.cmc || 0)).slice(0, xv).map(o => o.i);
+    }
+    idxs.sort((a, b) => b - a).forEach(i => {
+      if (P.hand[i]) playDiscard(G, who, i, why ? ' to pay for ' + why + '.' : '.');
+    });
+    if (idxs.length) playFlushDiscardEvents(G);
+  }
+  if (x.sacrificeX) {
+    const xv = Math.max(0, Math.floor(opts.xValue || 0));
+    let victims = [];
+    if (opts.sacPermIds && opts.sacPermIds.length) victims = opts.sacPermIds.map(id => P.battlefield.find(pm => pm.id === id)).filter(pm => pm && playSacMatches(x.sacrificeX.spec, pm));
+    else if (opts.sacPermId != null) { const v1 = P.battlefield.find(pm => pm.id === opts.sacPermId); if (v1 && playSacMatches(x.sacrificeX.spec, v1)) victims = [v1]; }
+    if (victims.length !== xv) {
+      const usedV = new Set(victims.map(pm => pm.id));
+      const cands = P.battlefield.filter(pm => !usedV.has(pm.id) && playSacMatches(x.sacrificeX.spec, pm));
+      cands.sort((a, b) => ((a.card.cmc || 0) - (b.card.cmc || 0)) || ((a.card.power || 0) - (b.card.power || 0)));
+      victims = victims.concat(cands.slice(0, Math.max(0, xv - victims.length))).slice(0, xv);
+    }
+    const vnames = victims.map(pm => pm.card.name);
+    victims.forEach(pm => playSacrifice(G, who, pm));
+    if (vnames.length) playLog(G, P.name + ' sacrificed ' + vnames.join(', ') + (why ? ' for ' + why : '') + '.');
+  }
   if (x.forage) {
     const fr = playPayForage87(G, who, opts, why);
     if (!fr.ok) return fr;
@@ -19662,6 +19992,40 @@ function playAiExtraOpts(G, who, x, forValue) {
       .sort((a, b) => (a.c.cmc || 0) - (b.c.cmc || 0)).slice(0, x.discard.n).map(o => o.i);
     if (out.discardIdxs.length !== x.discard.n) return null;
   }
+  /* v89: the X components — the AI's stated X rule: the
+     largest X it can supply, capped at 3 (it does not empty
+     its hand or its mana base on an alternate cost), with the
+     fixed components' conservatism kept — a discard-X leaves
+     at least two cards in hand, and every sacrifice-X victim
+     must pass the same cheap-or-spare-land test as a fixed
+     sacrifice. The picks are the cheapest matching, as usual. */
+  if (x.hasX) {
+    let cap = playExtraCostMaxX(G, who, x, {});
+    if (x.discardX) cap = Math.min(cap, Math.max(0, P.hand.length - 2));
+    if (cap < 1) return null;
+    const xv = Math.min(cap, 3);
+    out.xValue = xv;
+    if (x.discardX) {
+      out.discardIdxs = P.hand.map((c, i) => ({ c: c, i: i }))
+        .filter(o => (!x.discardX.filter || playGraveSpecMatches(x.discardX.filter, o.c)))
+        .sort((a, b) => (a.c.cmc || 0) - (b.c.cmc || 0)).slice(0, xv).map(o => o.i);
+      if (out.discardIdxs.length !== xv) return null;
+    }
+    if (x.sacrificeX) {
+      const lands = P.battlefield.filter(pm => pm.card.isLand).length;
+      const cands = P.battlefield.filter(pm => playSacMatches(x.sacrificeX.spec, pm))
+        .sort((a, b) => ((a.card.cmc || 0) - (b.card.cmc || 0)) || ((a.card.power || 0) - (b.card.power || 0)));
+      if (cands.length < xv) return null;
+      const picked = [];
+      for (let vi = 0; vi < xv; vi++) {
+        const v = cands[vi];
+        if (!((v.card.cmc || 0) <= 3 || (v.card.isLand && lands > 4))) return null;
+        picked.push(v.id);
+      }
+      out.sacPermIds = picked;
+      if (picked.length === 1) out.sacPermId = picked[0];
+    }
+  }
   if (x.forage && !playCanForage(P)) return null;
   return out;
 }
@@ -19704,10 +20068,12 @@ function playParseGraveModes(card) {
      Analysis's "Flashback—{1}{U}, Pay 3 life", Twinned
      Vision's hybrid-plus-discard). The whole list must parse
      through playParseExtraCost; any chunk it cannot pay
-     exactly (an X, a tap cost) leaves the
-     mode unclaimed, never undercharged. (v88: counted
-     sacrifices — Dread Return's three creatures — DO parse
-     now, through the same descriptor.) */
+     exactly (a tap cost) leaves the mode unclaimed, never
+     undercharged. (v88: counted sacrifices — Dread Return's
+     three creatures — DO parse now, through the same
+     descriptor. v89: an X in the list parses too — Conflagrate's
+     "Discard X cards", Firecat Blitz's "Sacrifice X
+     Mountains" — and the cast settles the value.) */
   if (!modes.some(mm => mm.kind === 'flashback') && (card.isInstant || card.isSorcery)) {
     const dm = clean.match(/^flashback[—–-]\s*(.+?)\.?$/im);
     if (dm) {
@@ -19787,6 +20153,106 @@ function playGraveModeCheck(G, who, card, mode) {
   return { ok: true };
 }
 
+/* ================= v89 (Play abilities batch 24): KICKER /
+   ENTWINE BEYOND THE HAND =================
+   Settle the kicker and entwine choices of a cast that does
+   NOT come from the hand — a commander cast (command zone)
+   or a graveyard cast (a flashback-family mode or a
+   permission). The rules are playCast's own, factored out so
+   all three paths agree: the kick count / dual flags are the
+   caster's choice (castOpts) or the AI's stated heuristics
+   (playAiChooseKicks / playAiChooseDualKicks — a kick is
+   never silently bought); a dash-cost kicker caps at one
+   kick and its non-mana components ride castOpts.extraOpts
+   (checked and paid by the caller through the extra-cost
+   funnels, exactly as playCast does); the entwine claim is
+   playCast's — the cost parses, EVERY mode parses, at most
+   one mode needs a target — and anything less refuses with
+   the reason. The kicked clauses of a spell are filtered by
+   playCast's target rule (a clause needing a target is
+   honoured only when the spell's own effect already collected
+   one; otherwise it drops to the manual note at resolution).
+   Returns { ok:false, reason } or the settled bundle:
+   { effect (entwine-composed when chosen), modeText,
+     kickInfo, kicks, kickFlags, kickExtraOpts, kickName,
+     cost (base + paid kickers + entwine, pre-reducer),
+     kickedEffects, kickedReplace, kickedManual,
+     hadKickedClauses, entwineInfo }. */
+function playSettleCastExtras89(G, who, castCard, effect, baseCost, castOpts, isPerm) {
+  const out = { ok: true, effect: effect, modeText: null, entwineInfo: null,
+    kickInfo: null, kicks: 0, kickFlags: null, kickExtraOpts: (castOpts && castOpts.extraOpts) || null,
+    kickName: null, cost: baseCost, kickedEffects: null, kickedReplace: false, kickedManual: false, hadKickedClauses: false };
+  if (castOpts && castOpts.entwine) {
+    if (!effect || effect.kind !== 'modal' || !effect.entwine) {
+      return { ok: false, reason: castCard.name + ' has no entwine cost the game can pay.' };
+    }
+    const targetedModes = effect.modes.filter(m2 => m2.effect && playEffectNeedsTarget(m2.effect));
+    if (effect.modes.some(m2 => !m2.effect) || targetedModes.length > 1) {
+      return { ok: false, reason: 'Entwine is not offered for ' + castCard.name + ' — ' +
+        (effect.modes.some(m2 => !m2.effect) ? 'one of its modes is beyond the game’s vocabulary' : 'two of its modes need targets') +
+        '; cast a single mode instead.' };
+    }
+    out.entwineInfo = effect.entwine;
+    out.effect = { kind: 'entwine', modes: effect.modes, entwine: out.entwineInfo };
+    out.modeText = 'all modes (entwine)';
+  }
+  const kickInfo = playParseKicker(castCard);
+  out.kickInfo = kickInfo;
+  if (kickInfo && kickInfo.dual) {
+    if (castOpts && castOpts.kickFlags) out.kickFlags = [!!castOpts.kickFlags[0], !!castOpts.kickFlags[1]];
+    else if (who === 'ai') out.kickFlags = playAiChooseDualKicks(G, who, castCard, baseCost);
+    else out.kickFlags = [false, false];
+    out.kicks = out.kickFlags.filter(Boolean).length;
+  } else if (kickInfo) {
+    if (castOpts && typeof castOpts.kicks === 'number') out.kicks = Math.max(0, Math.floor(castOpts.kicks));
+    else if (who === 'ai') out.kicks = playAiChooseKicks(G, who, castCard, baseCost);
+    if (!kickInfo.multi) out.kicks = Math.min(out.kicks, 1);
+    /* v87's dash rule, as in playCast: one kick at most, and
+       the AI pays its non-mana components only under the
+       stated cost heuristic. */
+    if (kickInfo.extra) {
+      out.kicks = Math.min(out.kicks, 1);
+      if (who === 'ai' && out.kicks > 0 && !out.kickExtraOpts) {
+        out.kickExtraOpts = playAiExtraOpts(G, who, kickInfo.extra);
+        if (!out.kickExtraOpts) out.kicks = 0;
+      }
+    }
+  }
+  out.kickName = (kickInfo && kickInfo.dual && out.kicks > 0)
+    ? 'kicked with ' + kickInfo.dual.filter((d, di) => out.kickFlags[di]).map(d => 'its ' + d.costText + ' kicker').join(' and ')
+    : null;
+  if (!isPerm && kickInfo) {
+    const kc = playParseKickedClauses(castCard);
+    if (kc) {
+      out.hadKickedClauses = true;
+      out.kickedReplace = kc.replace;
+      out.kickedManual = kc.manual;
+      const baseNeedsTarget = playSpellNeedsTarget(out.effect);
+      out.kickedEffects = kc.effects.filter(e => !playEffectNeedsTarget(e) || baseNeedsTarget);
+      if (out.kickedEffects.length < kc.effects.length) out.kickedManual = true;
+      if (!out.kickedEffects.length) out.kickedEffects = null;
+    }
+  }
+  if (kickInfo && kickInfo.dual && out.kicks > 0) {
+    const total = { generic: (baseCost.generic || 0) + (out.entwineInfo ? (out.entwineInfo.cost.generic || 0) : 0),
+      pips: (baseCost.pips || []).slice(), x: 0 };
+    kickInfo.dual.forEach((d, di) => {
+      if (!out.kickFlags[di]) return;
+      total.generic += (d.cost.generic || 0);
+      (d.cost.pips || []).forEach(p => total.pips.push(p));
+    });
+    if (out.entwineInfo) (out.entwineInfo.cost.pips || []).forEach(p => total.pips.push(p));
+    out.cost = total;
+  } else if (out.kicks > 0 || out.entwineInfo) {
+    const total = { generic: (baseCost.generic || 0) + out.kicks * (kickInfo ? (kickInfo.cost.generic || 0) : 0) + (out.entwineInfo ? (out.entwineInfo.cost.generic || 0) : 0),
+      pips: (baseCost.pips || []).slice(), x: 0 };
+    if (kickInfo) for (let ki = 0; ki < out.kicks; ki++) (kickInfo.cost.pips || []).forEach(p => total.pips.push(p));
+    if (out.entwineInfo) (out.entwineInfo.cost.pips || []).forEach(p => total.pips.push(p));
+    out.cost = total;
+  }
+  return out;
+}
+
 /* Cast a card from a graveyard by one of its printed modes
    (playParseGraveModes). EVERYTHING is validated before
    anything is paid — the mode, the target, the additional
@@ -19798,7 +20264,11 @@ function playGraveModeCheck(G, who, card, mode) {
    re-checks them here. The spell goes on the stack with its
    grave-mode flags; playResolveStackItem routes the
    exile-after (flashback / jump-start / aftermath) and the
-   escape counters, and disturb rides its own flag. */
+   escape counters, and disturb rides its own flag.
+   v89: opts may also carry kicks / kickFlags / extraOpts /
+   entwine — a kicker is paid IN ADDITION to the mode's cost
+   and entwine composes the modes, per the real rules
+   (playSettleCastExtras89). */
 function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
   opts = opts || {};
   const P = G.players[who];
@@ -19815,13 +20285,31 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
   /* a modal graveyard spell with no mode supplied (the
      headless / AI path) falls back to its first resolvable
      mode, exactly like playCast; the human UI always supplies
-     the chosen mode (one button per mode in the panel). */
-  if (!opts.modeEffect && effect.kind === 'modal') {
+     the chosen mode (one button per mode in the panel). An
+     ENTWINE request keeps the modal whole — the composition
+     happens in the extras settlement just below. */
+  if (!opts.modeEffect && effect.kind === 'modal' && !opts.entwine) {
     const pick = effect.modes.find(m2 => m2.effect);
     opts = Object.assign({}, opts, { modeText: pick ? pick.text : effect.modes[0].text });
     effect = pick ? pick.effect : { kind: 'manual', text: opts.modeText };
   }
   if (!isPerm && effect.kind === 'counter') return { ok: false, reason: 'counter-window' };
+  /* v89: KICKER / ENTWINE on the graveyard cast — settled
+     here, before target collection, so the target rules see
+     the composed effect and the kick-aware enters read (the
+     same settlement playCast performs for a hand cast,
+     playSettleCastExtras89). The additions the settlement
+     priced (kick + entwine mana) are merged into the payment
+     below; a dash-cost kicker's non-mana components are
+     checked with the other supplies and paid with them. */
+  const extras89 = playSettleCastExtras89(G, who, castCard, effect, mode.cost, opts, isPerm);
+  if (!extras89.ok) return { ok: false, reason: extras89.reason };
+  effect = extras89.effect;
+  let graveModeText = opts.modeText || null;
+  if (extras89.modeText) graveModeText = extras89.modeText;
+  const needsTarget89 = extras89.entwineInfo
+    ? (extras89.effect.modes || []).some(m2 => m2.effect && playEffectNeedsTarget(m2.effect))
+    : playSpellNeedsTarget(effect);
   /* the target, collected before anything is paid */
   let target = opts.target || null;
   const auraSpec = (modeKind === 'disturb' && castCard.isAura) ? (castCard.auraTarget || playParseAuraTarget(castCard)) : null;
@@ -19830,11 +20318,14 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
     if (!playAuraHost(G, auraSpec, who, target)) return { ok: false, reason: 'That is not a legal host for ' + castCard.name + ' — it enchants ' + auraSpec.text.toLowerCase() + '.' };
     const la = target.kind === 'perm' ? playTargetLegal(G, who, castCard, target.player, G.players[target.player].battlefield.find(x => x.id === target.permId)) : { ok: true };
     if (!la.ok) return { ok: false, reason: la.reason };
-  } else if (!isPerm && playSpellNeedsTarget(effect)) {
+  } else if (!isPerm && needsTarget89) {
     if (!target) return { ok: false, reason: 'needs-target' };
     if (target.kind === 'perm') {
       const tpm = G.players[target.player].battlefield.find(x => x.id === target.permId);
-      const te = effect.kind === 'multi' ? (effect.effects || []).find(playEffectNeedsTarget) : effect;
+      /* v89: for an entwined cast the spec re-check reads the
+         one targeted MODE's effect, as in playCast. */
+      const te = extras89.entwineInfo ? ((extras89.effect.modes || []).map(m2 => m2.effect).find(playEffectNeedsTarget) || null)
+        : (effect.kind === 'multi' ? (effect.effects || []).find(playEffectNeedsTarget) : effect);
       if (te && te.spec && !(tpm && playSpecMatchesPm(te.spec, tpm))) return { ok: false, reason: 'That spell needs ' + playSpecNoun(te.spec) + '.' };
       if (tpm) { const lt = playTargetLegal(G, who, castCard, target.player, tpm); if (!lt.ok) return { ok: false, reason: lt.reason }; }
       if (playTwoTargetEffect(effect) && !opts.target2) return { ok: false, reason: 'needs-target' };
@@ -19844,7 +20335,12 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
       }
     }
   } else if (isPerm) {
-    const etbT = playEtbTargetEffect(castCard);
+    /* v89: the enters target is read KICK-AWARE — a kicked
+       clause's target is a real target of this cast (the
+       Battlemage shape), exactly as playCast collects it. */
+    const etbT = extras89.kickInfo
+      ? (extras89.kickFlags ? playEtbTargetForDualKicks(castCard, extras89.kickFlags) : playEtbTargetForKicks(castCard, extras89.kicks))
+      : playEtbTargetEffect(castCard);
     if (etbT && !target) return { ok: false, reason: 'needs-target' };
     if (etbT && target && target.kind === 'perm') {
       const tpm = G.players[target.player].battlefield.find(x => x.id === target.permId);
@@ -19870,11 +20366,38 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
       exileCards.push(P.graveyard[idxs[ii]]);
     }
   }
+  /* v89: the cast's X, settled BEFORE the extra-cost check so
+     the check validates the very number the payment will use.
+     Two caps bind: the mana cap (playMaxX, as for a v73 X
+     spell) when the mana part carries an {X}, and the supply
+     cap (playExtraCostMaxX) when an alternate-cost component
+     carries it (Conflagrate's discard, Firecat Blitz's
+     sacrifice). The caller's chosen value is clamped to the
+     tighter cap and written back into the opts the checks and
+     the payment read. */
+  let xValue = 0;
+  {
+    const caps89 = [];
+    if (mode.cost.x > 0) caps89.push(playMaxX(G, who, castCard, mode.cost));
+    if (mode.extra && mode.extra.hasX) caps89.push(playExtraCostMaxX(G, who, mode.extra, opts));
+    if (caps89.length) {
+      const cap89 = Math.min.apply(null, caps89);
+      xValue = Math.max(0, Math.min(opts.xValue != null ? Math.floor(opts.xValue) : 0, cap89));
+      opts = Object.assign({}, opts, { xValue: xValue });
+    }
+  }
   /* v87: a dash-cost mode's non-mana components are re-checked
      with the caller's collected choices before anything is
      paid, like every other supply above. */
   if (mode.extra) {
     const xc = playCheckExtraCost(G, who, mode.extra, opts);
+    if (!xc.ok) return { ok: false, reason: xc.reason };
+  }
+  /* v89: a dash-cost KICKER's non-mana components get the same
+     pre-payment check (playCast's rule — validated whole,
+     refused whole, before the mana is touched). */
+  if (extras89.kickInfo && extras89.kickInfo.extra && extras89.kicks > 0) {
+    const xc = playCheckExtraCost(G, who, extras89.kickInfo.extra, extras89.kickExtraOpts || {});
     if (!xc.ok) return { ok: false, reason: xc.reason };
   }
   /* v87: a permission mode is re-validated at cast time (the
@@ -19884,9 +20407,25 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
     const pc = playGravePermissionModeCheck(G, who, card, mode);
     if (!pc.ok) return { ok: false, reason: pc.reason };
   }
-  /* X, then the mana (paid only now that everything checks out) */
-  const xValue = mode.cost.x > 0 ? Math.max(0, Math.min(opts.xValue != null ? opts.xValue : 0, playMaxX(G, who, castCard, mode.cost))) : 0;
-  const paid = playPayCost(G, who, mode.cost, { payFor: { kind: 'spell', card: castCard }, xValue: xValue });
+  /* the mana (paid only now that everything checks out).
+     v89: the settled X is FOLDED into the mana cost before
+     payment — the planner prices generic + pips only, so an
+     unfolded {X} would be silently free. (Pre-v89 this path
+     passed the raw cost through: a Devil's Play flashback
+     charged its {R}{R}{R} but never its X. Corrected here;
+     the harness pins the tapped count.) The v89 kick /
+     entwine additions the settlement priced are merged on
+     top of the folded mode cost — the settlement composed
+     them against the UNfolded mode cost, so only the
+     difference is added here. (The grave path's long-standing
+     no-reducer rule applies to the whole total, additions
+     included, exactly as it applies to the mode cost.) */
+  const folded89 = mode.cost.x > 0 ? { generic: (mode.cost.generic || 0) + xValue * mode.cost.x, pips: (mode.cost.pips || []).slice(), x: 0 } : mode.cost;
+  const paidCost89 = (extras89.kicks > 0 || extras89.entwineInfo)
+    ? { generic: folded89.generic + (extras89.cost.generic - (mode.cost.generic || 0)),
+        pips: folded89.pips.concat(extras89.cost.pips.slice((mode.cost.pips || []).length)), x: 0 }
+    : folded89;
+  const paid = playPayCost(G, who, paidCost89, { payFor: { kind: 'spell', card: castCard }, xValue: xValue });
   if (!paid) return { ok: false, reason: 'Not enough mana for the ' + mode.label.toLowerCase() + ' cost ' + (mode.costText || '') + '.' };
   /* pay the additional costs */
   P.graveyard.splice(P.graveyard.indexOf(card), 1);
@@ -19908,19 +20447,37 @@ function playCastFromGraveyard(G, who, graveIdx, modeKind, opts) {
     const xp = playPayExtraCost(G, who, mode.extra, opts, card.name + '’s ' + mode.label.toLowerCase());
     if (!xp.ok) playLog(G, card.name + '’s extra cost could not be paid in full (' + xp.reason + ') — check the board by hand.');
   }
+  /* v89: a dash-cost kicker's non-mana components, paid now
+     the mana has succeeded (validated above with these same
+     choices, so the payment cannot come up short). */
+  if (extras89.kickInfo && extras89.kickInfo.extra && extras89.kicks > 0) {
+    const xp = playPayExtraCost(G, who, extras89.kickInfo.extra, extras89.kickExtraOpts || {}, castCard.name + '’s kicker');
+    if (!xp.ok) playLog(G, castCard.name + '’s kicker cost could not be paid in full (' + xp.reason + ') — check the board by hand.');
+  }
   /* v87: a permission cast spends its per-turn usage (the
      Muldrotha per-type slot, or the once-form's single use)
      as the cast is made. */
   if (mode.kind === 'permission') playMarkGravePermissionUsed(G, who, mode, castCard);
   const item = { kind: 'spell', who: who, card: castCard, wholeCard: (castCard === card ? null : card),
     label: castCard.name + ' (' + mode.label.toLowerCase() + ')', effect: effect, target: target, target2: opts.target2 || null,
-    modeText: opts.modeText || null, isPerm: isPerm,
+    modeText: graveModeText, isPerm: isPerm,
     xValue: xValue, graveMode: mode.kind, exileAfter: !!mode.exileAfter,
+    /* v89: the compleated count rides a graveyard cast too. */
+    phyrexianLife: paid.phyrexianLife || 0,
+    /* v89: the kick state rides the item exactly as a hand
+       cast's does — the count for multikicker counters, the
+       dual flags, and the spell's kicked clauses for
+       playResolveStackItem / playEnterPermanent. */
+    kicks: extras89.kicks, kickFlags: extras89.kickFlags,
+    kickedEffects: extras89.kickedEffects, kickedReplace: extras89.kickedReplace,
+    kickedManual: extras89.kickedManual, hadKickedClauses: extras89.hadKickedClauses,
     escaped: mode.kind === 'escape', escapeCounters: mode.escapeCounters || 0, disturb: mode.kind === 'disturb' };
-  if (!isPerm && playSpellNeedsTarget(effect)) { item.needsTarget = true; item.effects = [effect]; }
+  if (!isPerm && needsTarget89) { item.needsTarget = true; item.effects = extras89.entwineInfo ? extras89.effect.modes.map(m2 => m2.effect).filter(Boolean) : [effect]; }
   playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
   G.stack.push(item);
-  playLog(G, P.name + ' cast ' + castCard.name + ' from the graveyard (' + mode.label + ' ' + (mode.costText || '') + ').');
+  playLog(G, P.name + ' cast ' + castCard.name + ' from the graveyard (' + mode.label + ' ' + (mode.costText || '') + ')' + (xValue > 0 ? ' with X = ' + xValue : '') +
+    (extras89.kickName ? ' — ' + extras89.kickName : (extras89.kicks === 1 ? ' — kicked (' + extras89.kickInfo.costText + ')' : extras89.kicks > 1 ? ' — kicked ' + extras89.kicks + ' times (' + extras89.kickInfo.costText + ' each)' : '')) +
+    (extras89.entwineInfo ? ' — entwined (' + extras89.entwineInfo.costText + '): all modes' : '') + '.');
   playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: castCard }, playEventWatchers(G)));
   playResolveStack(G);
   return { ok: true };
@@ -20276,7 +20833,14 @@ function playAiGraveWants(G, who, card, mode) {
     if (!ao) return null;
     Object.assign(out, ao);
   }
-  if (mode.cost.x > 0) out.xValue = playMaxX(G, who, mode.castCard, mode.cost);
+  /* v89: a mana {X} caps the AI's value as before; when an
+     alternate-cost component carries the X too, the tighter
+     of the two settled values wins (playAiExtraOpts already
+     put its supply-capped pick in out.xValue). */
+  if (mode.cost.x > 0) {
+    const mx89 = playMaxX(G, who, mode.castCard, mode.cost);
+    out.xValue = (mode.extra && mode.extra.hasX && out.xValue) ? Math.min(out.xValue, mx89) : mx89;
+  }
   const castCard = mode.castCard;
   const isPerm = !!(castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker || castCard.isBattle);
   if (mode.kind === 'disturb') {
@@ -22051,7 +22615,10 @@ function playPayCost(G, who, cost, ctx) {
      honest behaviour for an unmodelled restriction/rider: the
      mana flows, the text is flagged for the player to check. */
   (plan.notes || []).forEach(n => playLog(G, 'Mana note — part of this mana’s text is not auto-run; check it by hand. ' + n));
-  return { taps: plan.taps.map(t => t.pm), desc: desc, damage: plan.damage, energy: plan.energy || 0, lifePaid: plan.lifePaid || 0 };
+  /* v89: phyrexianLife — how many phyrexian symbols this
+     payment settled with life (the compleated count; the
+     lifePips labels are the symbols themselves). */
+  return { taps: plan.taps.map(t => t.pm), desc: desc, damage: plan.damage, energy: plan.energy || 0, lifePaid: plan.lifePaid || 0, phyrexianLife: (plan.lifePips || []).length };
 }
 
 function playPlayLand(G, who, handIdx, faceIdx) {
@@ -22114,7 +22681,7 @@ function playPlayLand(G, who, handIdx, faceIdx) {
    it. A look/scry effect for the human pauses the game in
    G.pendingLook until he orders the cards; the AI just keeps the
    order. Returns the new permanent. */
-function playEnterPermanent(G, who, card, target, xValue, kicks, readAheadChapter, kickFlags) {
+function playEnterPermanent(G, who, card, target, xValue, kicks, readAheadChapter, kickFlags, phyrexianLife) {
   const P = G.players[who];
   const pm = playNewPerm(G, card);
   P.battlefield.push(pm);
@@ -22128,8 +22695,26 @@ function playEnterPermanent(G, who, card, target, xValue, kicks, readAheadChapte
      (playSweepDeaths). */
   if (card.isPlaneswalker) {
     pm.loyalty = card.loyalty != null ? card.loyalty : 0;
-    playLog(G, card.name + ' entered with ' + pm.loyalty + ' loyalty counters.');
+    /* v89: COMPLEATED — two fewer loyalty counters for each
+       phyrexian symbol of the cast that was paid with life
+       (the count rides the stack item from the payment; a
+       mana-paid symbol costs nothing). A walker reduced to 0
+       loyalty is swept as dead by the usual check. */
+    if (card.compleated && (phyrexianLife || 0) > 0) {
+      pm.loyalty = Math.max(0, pm.loyalty - 2 * phyrexianLife);
+      playLog(G, card.name + ' is compleated — ' + phyrexianLife + ' phyrexian symbol' + (phyrexianLife > 1 ? 's were' : ' was') +
+        ' paid with life, so it entered with ' + pm.loyalty + ' loyalty counters instead of ' + (card.loyalty != null ? card.loyalty : 0) + '.');
+    } else {
+      playLog(G, card.name + ' entered with ' + pm.loyalty + ' loyalty counters.');
+    }
   }
+  /* v89: VANISHING / FADING — the printed counters are placed
+     by the v88 enters-with named-counter read (the reminder
+     text's "enters with N time/fade counters" sentence, which
+     already ran at v88); v89 adds only the countdown, an
+     upkeep trigger synthesised in playCollectStepTriggers.
+     (An earlier v89 draft placed them here too — the harness
+     caught the doubling: 6 time counters on a Vanishing 3.) */
   /* v75: a Saga enters with ONE lore counter (a replacement
      effect — the counter is simply there, like entering with
      +1/+1 counters); chapter I is queued at the END of this
@@ -22580,6 +23165,30 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
      both are chosen as the spell is cast, as the rules have
      it. */
   if (!fuseMode && playTwoTargetEffect(effect) && !target2) return { ok: false, reason: 'needs-target' };
+  /* v89: a QUALIFIED spec target is refused at collection in
+     the engine too, not only by the UI's tap routing — the
+     same check playCastFromGraveyard has always run (a Doom
+     Blade aimed at a black creature is not a cast that
+     fizzles later; it is not a legal cast at all). The spec
+     read mirrors the grave path: the entwined cast's targeted
+     mode, a multi's targeted inner effect, the spell's own
+     effect, or — for a permanent — the kick-aware enters
+     read. Targeting legality proper (protection / hexproof /
+     shroud) keeps its long-standing split: the UI refuses,
+     the resolution backstop fizzles. */
+  if (!auraSpec && target && target.kind === 'perm') {
+    const tpm89 = G.players[target.player] ? G.players[target.player].battlefield.find(x => x.id === target.permId) : null;
+    const spellEff89 = effect.kind === 'entwine'
+      ? ((effect.modes || []).map(m2 => m2.effect).find(playEffectNeedsTarget) || null)
+      : (effect.kind === 'multi' ? ((effect.effects || []).find(playEffectNeedsTarget) || effect) : effect);
+    const etbEff89 = isPerm
+      ? (kickFlagsProv ? playEtbTargetForDualKicks(castCard, kickFlagsProv) : playEtbTargetForKicks(castCard, kicksProv))
+      : null;
+    const specEff89 = (spellEff89 && spellEff89.spec) ? spellEff89 : ((etbEff89 && etbEff89.spec) ? etbEff89 : null);
+    if (specEff89 && !(tpm89 && playSpecMatchesPm(specEff89.spec, tpm89))) {
+      return { ok: false, reason: 'That spell needs ' + playSpecNoun(specEff89.spec) + '.' };
+    }
+  }
   if (auraSpec && target) {
     const host = playAuraHost(G, auraSpec, who, target);
     if (!host) return { ok: false, reason: castCard.name + ' needs ' + auraSpec.text.toLowerCase() + ' as its target.' };
@@ -22787,6 +23396,10 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
     /* v85: the read-ahead starting chapter (0 = not a
        read-ahead cast). */
     readAheadChapter: readAheadChapter,
+    /* v89: how many phyrexian symbols this cast paid with
+       life — a compleated planeswalker enters short by two
+       loyalty per symbol (playEnterPermanent). */
+    phyrexianLife: pay.phyrexianLife || 0,
     kickedReplace: kickedReplace,
     kickedManual: kickedManual,
     hadKickedClauses: hadKickedClauses,
@@ -22892,6 +23505,15 @@ function playApplyEffect(G, who, card, effect, target) {
      source the target has protection from is PREVENTED, not
      fizzled — the spell resolved, the damage just doesn't land. */
   if (effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump' || effect.kind === 'exile' || effect.kind === 'bounce' || effect.kind === 'baseset') {
+    /* v89: a qualified spec is re-checked at resolution, not
+       only when the target was chosen — if the permanent no
+       longer matches the printed qualifier (it changed colour,
+       gained a forbidden type, or stopped matching), the
+       effect does not land on it. */
+    if (effect.spec && !playSpecMatchesPm(effect.spec, pm)) {
+      playLog(G, card.name + ' fizzled — its target no longer matches (' + playSpecNoun(effect.spec) + ' needed).');
+      return;
+    }
     playRefreshEquip(G);
     const legal = playTargetLegal(G, who, card, target.player, pm);
     if (!legal.ok) {
@@ -23288,11 +23910,27 @@ function playCommanderCost(G, who) {
   return { generic: base.generic + 2 * P.commanderCasts, pips: base.pips.slice(), x: base.x };
 }
 
-function playCastCommander(G, who, target, xValue) {
+function playCastCommander(G, who, target, xValue, castOpts) {
   const P = G.players[who];
   if (!P.commandZone) return { ok: false, reason: 'Your commander is not in the command zone.' };
   const card = P.commandZone;
-  if (playEtbTargetEffect(card) && !target) return { ok: false, reason: 'needs-target' };
+  /* v89: the enters target is read KICK-AWARE, with the
+     provisional kick state playCast uses for its own target
+     collection (the caster's choice from castOpts; the AI's
+     provisional both-paid read; anyone else unkicked) — a
+     kicked clause's target is a real target of this cast. */
+  const kickInfoC = playParseKicker(card);
+  const flagsProvC = (kickInfoC && kickInfoC.dual)
+    ? ((castOpts && castOpts.kickFlags) ? [!!castOpts.kickFlags[0], !!castOpts.kickFlags[1]] : (who === 'ai' ? [true, true] : [false, false]))
+    : null;
+  const kicksProvC = kickInfoC
+    ? (kickInfoC.dual ? flagsProvC.filter(Boolean).length
+      : ((castOpts && typeof castOpts.kicks === 'number') ? Math.max(0, Math.floor(castOpts.kicks)) : (who === 'ai' ? 1 : 0)))
+    : 0;
+  const etbTC = kickInfoC
+    ? (kickInfoC.dual ? playEtbTargetForDualKicks(card, flagsProvC) : playEtbTargetForKicks(card, kicksProvC))
+    : playEtbTargetEffect(card);
+  if (etbTC && !target) return { ok: false, reason: 'needs-target' };
   /* v73: a commander with {X} in its cost picks X the same way
      a hand cast does (the human's stepper value arrives as
      xValue; the AI takes the biggest it can pay). */
@@ -23306,21 +23944,52 @@ function playCastCommander(G, who, target, xValue) {
   const costWithX = hasX
     ? { generic: baseCmdCost.generic + xv * baseCmdCost.x, pips: baseCmdCost.pips.slice(), x: 0 }
     : baseCmdCost;
+  /* v89: KICKER on a commander cast — settled against the
+     tax-inclusive, X-inclusive total (playSettleCastExtras89,
+     the same rules as a hand cast): the kicker is paid IN
+     ADDITION to the commander tax, per the real rules. The
+     AI's target for a kicked enters clause is filled from its
+     own targeting read when the caller supplied none. */
+  const extras89 = playSettleCastExtras89(G, who, card, { kind: 'none' }, costWithX, castOpts || {}, true);
+  if (!extras89.ok) return { ok: false, reason: extras89.reason };
+  if (!target && who === 'ai' && extras89.kicks > 0) {
+    const etbTA = extras89.kickFlags ? playEtbTargetForDualKicks(card, extras89.kickFlags) : playEtbTargetForKicks(card, extras89.kicks);
+    if (etbTA) target = playAiEtbTarget(G, who, card);
+  }
   /* v72: cost reducers apply to a commander cast too (the
-     reduction comes off the total, tax included, as printed). */
-  const cmdCost = playReducedCost(G, who, card, costWithX);
+     reduction comes off the total, tax and kicker included,
+     as printed). */
+  const cmdCost = playReducedCost(G, who, card, extras89.cost);
+  /* v89: a dash-cost kicker's non-mana components are checked
+     before the mana is touched, as in playCast. */
+  if (extras89.kickInfo && extras89.kickInfo.extra && extras89.kicks > 0) {
+    const xc = playCheckExtraCost(G, who, extras89.kickInfo.extra, extras89.kickExtraOpts || {});
+    if (!xc.ok) return { ok: false, reason: xc.reason };
+  }
   const pay = playPayCost(G, who, cmdCost, { payFor: { kind: 'spell', card: card, commander: true } });
   if (pay && cmdCost.reducedBy) playLog(G, 'Its cost was reduced by {' + cmdCost.reducedBy + '} (' + cmdCost.reducedNames.join(', ') + ').');
-  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') + '.' };
+  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') +
+    (extras89.kicks > 0 ? ' ' + (extras89.kickName || ('kicked ' + (extras89.kicks === 1 ? 'once' : extras89.kicks + ' times') + ' (' + extras89.kickInfo.costText + ' each)')) : '') + '.' };
+  /* v89: a dash-cost kicker's non-mana components, paid now
+     the mana has succeeded (validated above). */
+  if (extras89.kickInfo && extras89.kickInfo.extra && extras89.kicks > 0) {
+    const xp = playPayExtraCost(G, who, extras89.kickInfo.extra, extras89.kickExtraOpts || {}, card.name + '’s kicker');
+    if (!xp.ok) return { ok: false, reason: xp.reason };
+  }
   P.commandZone = null;
   P.commanderCasts++;
-  playLog(G, P.name + ' cast ' + (who === 'you' ? 'your' : 'their') + ' commander ' + card.name + ' from the command zone' + (hasX ? ' with X = ' + xv : '') + (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
+  playLog(G, P.name + ' cast ' + (who === 'you' ? 'your' : 'their') + ' commander ' + card.name + ' from the command zone' + (hasX ? ' with X = ' + xv : '') +
+    (extras89.kickName ? ' — ' + extras89.kickName : (extras89.kicks === 1 ? ' — kicked (' + extras89.kickInfo.costText + ')' : extras89.kicks > 1 ? ' — kicked ' + extras89.kicks + ' times (' + extras89.kickInfo.costText + ' each)' : '')) +
+    (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
   /* v66: through the stack, like any other spell (the commander
      flag rides on the item; resolution marks the permanent). */
   if (!G.stack) G.stack = [];
   const cmdItem = {
     kind: 'spell', who: who, card: card, effect: { kind: 'none' }, target: target || null,
-    isPerm: true, commander: true, label: card.name, xValue: xv
+    isPerm: true, commander: true, label: card.name, xValue: xv,
+    /* v89: the kick state and the compleated count ride the
+       commander item like any other cast's. */
+    kicks: extras89.kicks, kickFlags: extras89.kickFlags, phyrexianLife: pay.phyrexianLife || 0
   };
   if (who === 'ai') cmdItem.counterWindow = true; /* v69: a commander cast can be countered too */
   playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
@@ -24626,7 +25295,7 @@ const playUI = {
      spell-side forage route being chosen ({ idx, card,
      forage, route, foodId, stage }) — its choice rides the
      cast like kicks do. */
-  cycleCost: null, kickCost: null, graveCost: null, forageCast: null, pendingGraveExtra: null,
+  cycleCost: null, kickCost: null, graveCost: null, forageCast: null, pendingGraveExtra: null, pendingGraveKick: null, /* v89: pendingGraveKick = a graveyard cast's stashed kicker-chooser choice */
   selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {},
   /* v66: what to do once a paused stack fully settles
      ('attackers' after begin-combat triggers, 'end-turn' after
@@ -25348,6 +26017,23 @@ function renderPlayGravePanel(box) {
           btns = eff.modes.map((mm, mi2) =>
             '<button type="button" class="btn btn-accent" data-pact="btn" data-act="grave-cast" data-midx="' + x.i + '" data-pid="' + mode.kind + '" data-aidx="' + mi2 + '"' + (chk.ok ? '' : ' disabled') + '>' +
             'Cast — ' + esc(mode.label) + ' ' + esc(mode.costText || '') + esc(extra) + ': ' + esc(mm.text) + (mm.effect ? '' : ' (manual)') + '</button>').join('');
+          /* v89: ENTWINE from the graveyard — offered under
+             playCast's claim rule (the entwine cost parses,
+             every mode parses, at most one mode needs a
+             target), priced on the MODE's cost; an unpayable
+             entwine is disabled with its reason, like the
+             mode buttons. */
+          const entG89 = eff.entwine;
+          const entClaim89 = !!entG89 && eff.modes.every(m2 => m2.effect) &&
+            eff.modes.filter(m2 => m2.effect && playEffectNeedsTarget(m2.effect)).length <= 1;
+          if (entClaim89) {
+            const entAfford89 = !!playTryPayCard(G, 'you', mode.castCard,
+              { generic: (mode.cost.generic || 0) + (entG89.cost.generic || 0), pips: (mode.cost.pips || []).concat(entG89.cost.pips || []), x: 0 },
+              { kind: 'spell', card: mode.castCard });
+            btns += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="grave-cast" data-midx="' + x.i + '" data-pid="' + mode.kind + '" data-aidx="-2"' + (chk.ok && entAfford89 ? '' : ' disabled') + '>' +
+              'Cast — ' + esc(mode.label) + ' ' + esc(mode.costText || '') + esc(extra) + ' + Entwine (' + esc(entG89.costText) + ' extra): ALL modes</button>' +
+              (chk.ok && !entAfford89 ? '<span class="muted small">Not enough mana to entwine right now.</span>' : '');
+          }
         } else {
           btns = '<button type="button" class="btn btn-accent" data-pact="btn" data-act="grave-cast" data-midx="' + x.i + '" data-pid="' + mode.kind + '" data-aidx="-1"' + (chk.ok ? '' : ' disabled') + '>' +
             'Cast — ' + esc(mode.label) + ' ' + esc(mode.costText || '') + esc(extra) + '</button>';
@@ -25386,27 +26072,64 @@ function playBeginGraveCast(graveIdx, modeKind, modeIdx) {
   if (!chk.ok) { showNotice(chk.reason, 4500); renderPlay(); return; }
   const castCard = mode.castCard;
   const isPerm = !!(castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker || castCard.isBattle);
+  /* v89: the kick choice, stashed by the kicker chooser's
+     continuation when this cast detoured through it; consumed
+     here so the stages below are decided kick-aware. */
+  const kickOpts89 = playUI.pendingGraveKick || null;
+  playUI.pendingGraveKick = null;
+  /* v89: a castCard with kicker detours through the kicker
+     chooser first (its base is the MODE's cost — the kicker
+     is paid in addition to the graveyard cost). The entwine
+     button (modeIdx -2) takes its own route: no card prints
+     entwine and kicker together, and the chooser's caps are
+     priced on the mode cost either way. */
+  const kickInfo89 = modeIdx !== -2 ? playParseKicker(castCard) : null;
+  if (kickInfo89 && !kickOpts89) {
+    playUI.kickCast = { grave: { graveIdx: graveIdx, modeKind: modeKind, modeIdx: modeIdx }, card: castCard, kick: kickInfo89, kicks: 0,
+      max: playMaxKick(G, 'you', castCard, mode.cost), combos: kickInfo89.dual ? playDualKickCombos(G, 'you', castCard, mode.cost) : null, dualFlags: [false, false] };
+    playUI.graveView = false;
+    renderPlay();
+    return;
+  }
   let effect = isPerm ? { kind: 'none' } : playParseEffect(castCard);
   let modeEffect = null, modeText = null;
+  /* v89: ENTWINE from the graveyard — modeIdx -2 is the
+     panel's entwine button: no single mode is chosen, the
+     engine composes all of them (modeEffect stays null), and
+     the one targeted mode's effect (when there is one) drives
+     the target stage below. */
+  let gcEntwine89 = false;
   if (effect.kind === 'modal') {
-    const mm = effect.modes[modeIdx];
-    if (!mm) { renderPlay(); return; }
-    modeText = mm.text;
-    modeEffect = mm.effect || { kind: 'manual', text: mm.text };
-    effect = modeEffect;
+    if (modeIdx === -2) {
+      gcEntwine89 = true;
+      const tm89 = effect.modes.map(m2 => m2.effect).find(e2 => e2 && playEffectNeedsTarget(e2));
+      if (tm89) effect = tm89;
+    } else {
+      const mm = effect.modes[modeIdx];
+      if (!mm) { renderPlay(); return; }
+      modeText = mm.text;
+      modeEffect = mm.effect || { kind: 'manual', text: mm.text };
+      effect = modeEffect;
+    }
   }
   const aura = (modeKind === 'disturb' && castCard.isAura && (castCard.auraTarget || playParseAuraTarget(castCard))) ?
     { kind: 'aura', auraSpec: castCard.auraTarget || playParseAuraTarget(castCard) } : null;
+  /* v89: the enters target for the stage decision is read
+     kick-aware when this cast was kicked (a Battlemage cast
+     by permission collects its clause's target). */
+  const etbStage89 = isPerm ? (kickOpts89
+    ? (kickOpts89.kickFlags ? playEtbTargetForDualKicks(castCard, kickOpts89.kickFlags) : playEtbTargetForKicks(castCard, kickOpts89.kicks || 0))
+    : playEtbTargetEffect(castCard)) : null;
   const gc = { graveIdx: graveIdx, modeKind: modeKind, mode: mode, card: card, castCard: castCard,
     effect: aura || effect, modeEffect: modeEffect, modeText: modeText, aura: !!aura,
     stage: null, discardIdx: null, exileIdxs: [], x: 0, max: 0, target: null, target2: null, target1: null,
-    extraOpts: extraOpts87 };
+    extraOpts: extraOpts87, kickOpts: kickOpts89, entwine: gcEntwine89 };
   if (mode.discardLand || mode.discardCard) gc.stage = 'discard';
   else if (mode.exileOthers) gc.stage = 'exile';
   else if (mode.cost.x > 0) { gc.stage = 'x'; gc.max = playMaxX(G, 'you', castCard, mode.cost); }
-  else if (gc.aura || playSpellNeedsTarget(effect) || (isPerm && !!playEtbTargetEffect(castCard))) {
+  else if (gc.aura || playSpellNeedsTarget(effect) || !!etbStage89) {
     gc.stage = 'target';
-    if (isPerm && !gc.aura) gc.effect = playEtbTargetEffect(castCard);
+    if (isPerm && !gc.aura) gc.effect = etbStage89;
   }
   playUI.graveCast = gc;
   playUI.graveView = true;
@@ -25423,10 +26146,20 @@ function playFinishGraveCast() {
   playUI.graveCast = null;
   const res = playCastFromGraveyard(G, 'you', gc.graveIdx, gc.modeKind, {
     target: gc.target, target2: gc.target2, modeEffect: gc.modeEffect, modeText: gc.modeText,
-    xValue: gc.x, discardIdx: gc.discardIdx, exileIdxs: gc.exileIdxs,
+    /* v89: an alternate-cost X settled in the graveCost panel
+       (its extraOpts) governs over the mana-X stage's value —
+       the printed shapes never carry both, and the engine
+       clamps to the tighter cap either way. */
+    xValue: (gc.mode.extra && gc.mode.extra.hasX && gc.extraOpts && gc.extraOpts.xValue != null) ? gc.extraOpts.xValue : gc.x, discardIdx: gc.discardIdx, exileIdxs: gc.exileIdxs,
     /* v87: the mode as built (a permission mode exists only
        as this object) and a dash-cost mode's collected picks. */
     modeOverride: gc.mode,
+    /* v89: the kick state chosen in the chooser detour, and
+       the entwine flag from the panel's entwine button. */
+    kicks: gc.kickOpts ? gc.kickOpts.kicks : undefined,
+    kickFlags: gc.kickOpts ? (gc.kickOpts.kickFlags || undefined) : undefined,
+    extraOpts: gc.kickOpts ? (gc.kickOpts.extraOpts || undefined) : undefined,
+    entwine: gc.entwine ? true : undefined,
     sacPermId: gc.extraOpts ? gc.extraOpts.sacPermId : null,
     sacPermIds: gc.extraOpts ? gc.extraOpts.sacPermIds : null, /* v88 */
     discardIdxs: gc.extraOpts ? gc.extraOpts.discardIdxs : null,
@@ -25451,7 +26184,13 @@ function playAdvanceGraveCast() {
   if (gc.stage === 'discard' || gc.stage === 'exile' || gc.stage === 'x') {
     if (gc.aura) { gc.stage = 'target'; renderPlay(); return; }
     if (playSpellNeedsTarget(gc.effect)) { gc.stage = 'target'; renderPlay(); return; }
-    if (isPerm && playEtbTargetEffect(gc.castCard)) { gc.effect = playEtbTargetEffect(gc.castCard); gc.stage = 'target'; renderPlay(); return; }
+    /* v89: the enters read is kick-aware, as in
+       playBeginGraveCast — a kicked cast keeps its clause's
+       target stage after the earlier stages complete. */
+    const etbA89 = isPerm ? (gc.kickOpts
+      ? (gc.kickOpts.kickFlags ? playEtbTargetForDualKicks(gc.castCard, gc.kickOpts.kickFlags) : playEtbTargetForKicks(gc.castCard, gc.kickOpts.kicks || 0))
+      : playEtbTargetEffect(gc.castCard)) : null;
+    if (etbA89) { gc.effect = etbA89; gc.stage = 'target'; renderPlay(); return; }
   }
   playFinishGraveCast();
 }
@@ -26469,6 +27208,36 @@ function playContinueCastWithKicks(kc) {
   playUI.kickCast = null;
   /* v87: a dash kicker's collected picks ride along too. */
   const xo87 = kc.extraOpts || null;
+  /* v89: a COMMANDER cast leaves the hand flow here — the
+     kick state rides the commander route (X picker, enters
+     target, or the cast itself), with the tax added by the
+     engine on top of the kicker. */
+  if (kc.commander) {
+    if (card.cost && card.cost.x > 0) {
+      playUI.xCast = { commander: true, card: card, x: 0, max: playMaxX(G, 'you', card, playCommanderCost(G, 'you')), kicks: kicks, extraOpts: xo87 };
+      renderPlay();
+      return;
+    }
+    const etbC89 = playEtbTargetForKicks(card, kicks);
+    if (etbC89) {
+      playUI.pendingCast = { commander: true, card: card, effect: etbC89, etb: true, kicks: kicks, extraOpts: xo87 };
+      renderPlay();
+      return;
+    }
+    const resC89 = playCastCommander(G, 'you', null, undefined, { kicks: kicks, extraOpts: xo87 || undefined });
+    if (!resC89.ok) showNotice(resC89.reason, 4000);
+    if (G.pendingLook) playUI.lookBottom = new Set();
+    renderPlay();
+    return;
+  }
+  /* v89: a GRAVEYARD cast leaves the hand flow here — the
+     kick choice is stashed and playBeginGraveCast re-enters
+     with it, so its stages are decided kick-aware. */
+  if (kc.grave) {
+    playUI.pendingGraveKick = { kicks: kicks, kickFlags: null, extraOpts: xo87 };
+    playBeginGraveCast(kc.grave.graveIdx, kc.grave.modeKind, kc.grave.modeIdx);
+    return;
+  }
   if (card.cost && card.cost.x > 0) {
     playUI.xCast = { idx: idx, card: card, x: 0, max: playMaxX(G, 'you', card), faceIdx: kc.faceIdx, kicks: kicks, extraOpts: xo87 };
     renderPlay();
@@ -26519,6 +27288,32 @@ function playContinueCastWithDualKicks(kc) {
   const card = kc.card, idx = kc.idx, flags = kc.dualFlags || [false, false];
   const kicks = flags.filter(Boolean).length;
   playUI.kickCast = null;
+  /* v89: the commander and graveyard routes, as in
+     playContinueCastWithKicks — the chosen combination's
+     flags ride those casts the same way. */
+  if (kc.commander) {
+    if (card.cost && card.cost.x > 0) {
+      playUI.xCast = { commander: true, card: card, x: 0, max: playMaxX(G, 'you', card, playCommanderCost(G, 'you')), kicks: kicks, kickFlags: flags };
+      renderPlay();
+      return;
+    }
+    const etbC89 = playEtbTargetForDualKicks(card, flags);
+    if (etbC89) {
+      playUI.pendingCast = { commander: true, card: card, effect: etbC89, etb: true, kicks: kicks, kickFlags: flags };
+      renderPlay();
+      return;
+    }
+    const resC89 = playCastCommander(G, 'you', null, undefined, { kicks: kicks, kickFlags: flags });
+    if (!resC89.ok) showNotice(resC89.reason, 4000);
+    if (G.pendingLook) playUI.lookBottom = new Set();
+    renderPlay();
+    return;
+  }
+  if (kc.grave) {
+    playUI.pendingGraveKick = { kicks: kicks, kickFlags: flags, extraOpts: null };
+    playBeginGraveCast(kc.grave.graveIdx, kc.grave.modeKind, kc.grave.modeIdx);
+    return;
+  }
   if (card.cost && card.cost.x > 0) {
     playUI.xCast = { idx: idx, card: card, x: 0, max: playMaxX(G, 'you', card), faceIdx: kc.faceIdx, kicks: kicks, kickFlags: flags };
     renderPlay();
@@ -26621,6 +27416,10 @@ function playExtraCostMissing(st, x) {
   }
   if (x.sacrifice && st.sacId == null) return 'choose the permanent to sacrifice — tap one that matches (' + playSacSpecNoun(x.sacrifice) + ')';
   if (x.discard && (st.discardIdxs || []).length !== x.discard.n) return 'choose the ' + x.discard.n + ' card' + (x.discard.n > 1 ? 's' : '') + ' to discard — tap ' + (x.discard.n > 1 ? 'them' : 'it') + ' in your hand';
+  /* v89: the X components — the picks must number exactly
+     the chosen X (the stepper sets it; the picks follow). */
+  if (x.discardX && (st.discardIdxs || []).length !== (st.x || 0)) return 'choose the ' + (st.x || 0) + ' card' + ((st.x || 0) === 1 ? '' : 's') + ' to discard for X = ' + (st.x || 0) + ' — tap ' + ((st.x || 0) > 1 ? 'them' : 'it') + ' in your hand';
+  if (x.sacrificeX && playCostSacIds(st).length !== (st.x || 0)) return 'choose the ' + (st.x || 0) + ' ' + playSacSpecNoun(x.sacrificeX.spec).replace(/^an? /, '') + ((st.x || 0) === 1 ? '' : 's') + ' to sacrifice for X = ' + (st.x || 0) + ' — tap them on your battlefield';
   if (x.forage && !st.forageMode) return 'choose how to forage — sacrifice a Food, or exile three graveyard cards';
   if (x.forage && st.forageMode === 'food' && st.forageFoodId == null) return 'tap the Food you want to sacrifice';
   return null;
@@ -26630,7 +27429,9 @@ function playExtraCostMissing(st, x) {
 function playExtraCostOpts(st) {
   const ids = playCostSacIds(st); /* v88 */
   return { sacPermId: ids.length ? ids[0] : null, sacPermIds: ids.length ? ids : null, discardIdxs: (st.discardIdxs || []).slice(),
-    forageMode: st.forageMode || null, forageFoodId: st.forageFoodId != null ? st.forageFoodId : null, forageGraveIdxs: null };
+    forageMode: st.forageMode || null, forageFoodId: st.forageFoodId != null ? st.forageFoodId : null, forageGraveIdxs: null,
+    /* v89: the panel's chosen X (null when the cost has none). */
+    xValue: st.x != null ? st.x : null };
 }
 
 /* v87: one renderer for the three extra-cost collection
@@ -26658,6 +27459,23 @@ function playRenderCostPanel87(st, kind, titleHtml) {
     html += '<p>' + (v ? 'Sacrificing: <strong>' + esc(v.card.name) + '</strong> — tap a different matching permanent to change it.' : 'Tap one of your permanents that matches (' + esc(playSacSpecNoun(x.sacrifice)) + ') to choose the sacrifice.') + '</p>';
   }
   if (x.discard) html += '<p>' + ((st.discardIdxs || []).length >= x.discard.n ? 'Discard chosen — tap a chosen card again to unchoose it.' : 'Tap ' + x.discard.n + ' card' + (x.discard.n > 1 ? 's' : '') + ' in your hand to discard' + (x.discard.filter ? ' (matching the printed type)' : '') + ' — ' + (st.discardIdxs || []).length + ' of ' + x.discard.n + ' chosen.') + '</p>';
+  /* v89: the X stepper and the X pick lines — the stepper is
+     capped by the supply (playExtraCostMaxX: what the hand /
+     battlefield can actually feed), and the picks must
+     number exactly the chosen X. */
+  if (x.hasX) {
+    const cap89 = playExtraCostMaxX(G, 'you', x, {});
+    html += '<p>Choose X — capped at ' + cap89 + ' by what you can supply' + ((x.cost && x.cost.x > 0) ? ' (the mana cap applies too, at cast)' : '') + ': <strong>X = ' + (st.x || 0) + '</strong></p>' +
+      '<div class="play-actions">' +
+      '<button data-pact="btn" data-act="' + kind + 'cost-xminus">X − 1</button>' +
+      '<button data-pact="btn" data-act="' + kind + 'cost-xplus">X + 1</button></div>';
+    if (x.discardX) html += '<p>' + ((st.discardIdxs || []).length >= (st.x || 0) && (st.x || 0) > 0 ? 'Discard chosen — tap a chosen card again to unchoose it.' : 'Tap ' + (st.x || 0) + ' card' + ((st.x || 0) === 1 ? '' : 's') + ' in your hand to discard for X = ' + (st.x || 0) + (x.discardX.filter ? ' (matching the printed type)' : '') + ' — ' + (st.discardIdxs || []).length + ' of ' + (st.x || 0) + ' chosen.') + '</p>';
+    if (x.sacrificeX) {
+      const idsX = playCostSacIds(st);
+      const namesX = idsX.map(id => { const pm = P.battlefield.find(q => q.id === id); return pm ? pm.card.name : null; }).filter(Boolean);
+      html += '<p>Sacrifice ' + (st.x || 0) + ' ' + esc(playSacSpecNoun(x.sacrificeX.spec).replace(/^an? /, '')) + ((st.x || 0) === 1 ? '' : 's') + ' for X = ' + (st.x || 0) + ': tap the permanent' + ((st.x || 0) === 1 ? '' : 's') + ' to sacrifice (' + idsX.length + ' of ' + (st.x || 0) + ' chosen)' + (namesX.length ? ' — chosen: <strong>' + esc(namesX.join(', ')) + '</strong>. Tap a chosen one again to unchoose it.' : '.') + '</p>';
+    }
+  }
   if (x.forage) {
     html += '<p>' + (st.forageMode === 'exile' ? 'Foraging by exiling the three most recent cards of your graveyard.' : st.forageMode === 'food' ? (st.forageFoodId != null ? 'Foraging by sacrificing your Food.' : 'Tap the Food you want to sacrifice.') : 'Choose how to forage:') + '</p>';
     html += '<div class="play-actions">' +
@@ -26686,6 +27504,9 @@ function playUIOpenKickCost(kc) {
   if (!kc.kicks || !x || !(x.sacrifice || x.sacrifices || x.discard || x.forage)) return false; /* v88: sacrifices */
   playUI.kickCast = null;
   playUI.kickCost = { idx: kc.idx, card: kc.card, kick: kc.kick, kicks: kc.kicks, faceIdx: kc.faceIdx,
+    /* v89: a commander / graveyard cast's detour rides the
+       panel too, so its confirm returns to the right route. */
+    commander: kc.commander || null, grave: kc.grave || null,
     extra: x, sacId: null, sacIds: [], discardIdxs: [], forageMode: null, forageFoodId: null, forageStage: null }; /* v88: sacIds */
   renderPlay();
   return true;
@@ -26763,7 +27584,7 @@ function playResolvePendingCast(target) {
       pc.forageOpts ? { forageRoute: pc.forageOpts.forageRoute, forageFoodId: pc.forageOpts.forageFoodId, forageMode: pc.forageOpts.forageMode } : {});
   }
   if (pc.kickFlags) castOpts84 = Object.assign({}, castOpts84 || {}, { kickFlags: pc.kickFlags }); /* v88: dual-kicker flags ride the targeted cast too */
-  if (pc.commander) res = playCastCommander(G, 'you', target, pc.xValue);
+  if (pc.commander) res = playCastCommander(G, 'you', target, pc.xValue, { kicks: pc.kicks, kickFlags: pc.kickFlags || undefined, extraOpts: pc.extraOpts || undefined }); /* v89: a kicked commander cast's choices ride along */
   else if (pc.adventureCard) res = playCastFromExile(G, 'you', pc.adventureCard, target); /* v75: a creature cast from exile, off an adventure */
   else res = playCast(G, 'you', pc.idx, t1, pc.modeEffect || null, pc.faceIdx, pc.xValue, t2, castOpts84); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too; v77: a second target rides along; v84: fuse / entwine / kicks ride along */
   if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4000);
@@ -27189,6 +28010,19 @@ function playHandlePermTap(side, pid) {
         renderPlay();
         return;
       }
+      if (costTap87.extra && costTap87.extra.sacrificeX) {
+        /* v89: the sacrifice-X picks — toggle, capped at the
+           chosen X, matched against the printed noun; a wrong
+           tap says what the cost needs. */
+        const idsX = playCostSacIds(costTap87);
+        const ixX = idsX.indexOf(pid);
+        if (ixX >= 0) { idsX.splice(ixX, 1); costTap87.sacIds = idsX; costTap87.sacId = idsX.length ? idsX[0] : null; }
+        else if (!playSacMatches(costTap87.extra.sacrificeX.spec, pm)) showNotice('That permanent doesn’t match the cost — it needs ' + playSacSpecNoun(costTap87.extra.sacrificeX.spec) + ' to sacrifice.', 3500);
+        else if (idsX.length >= (costTap87.x || 0)) showNotice('Only ' + (costTap87.x || 0) + ' sacrifice' + ((costTap87.x || 0) === 1 ? ' is' : 's are') + ' part of this cost at X = ' + (costTap87.x || 0) + ' — raise X in the panel, or tap a chosen one to unchoose it first.', 3500);
+        else { idsX.push(pid); costTap87.sacIds = idsX; costTap87.sacId = idsX[0]; }
+        renderPlay();
+        return;
+      }
       if (costTap87.extra && costTap87.extra.sacrifice) {
         if (playSacMatches(costTap87.extra.sacrifice, pm)) costTap87.sacId = pid;
         else showNotice('That permanent doesn’t match the cost — it needs ' + playSacSpecNoun(costTap87.extra.sacrifice) + '.', 3500);
@@ -27455,6 +28289,20 @@ function playHandleHandTap(idx) {
      cycled itself is never a legal pick. */
   {
     const costHand87 = playUI.cycleCost || playUI.kickCost || playUI.graveCost;
+    /* v89: a hand tap can be the DISCARD-X pick of the grave
+       panel — toggled, capped at the chosen X, type-checked
+       against the printed filter. */
+    if (costHand87 && costHand87.extra && costHand87.extra.discardX) {
+      const hc = you.hand[idx];
+      if (!hc) return;
+      if (costHand87.extra.discardX.filter && !playGraveSpecMatches(costHand87.extra.discardX.filter, hc)) { showNotice('That discard has to match the printed type — ' + hc.name + ' doesn’t.', 3500); return; }
+      const di = costHand87.discardIdxs.indexOf(idx);
+      if (di >= 0) costHand87.discardIdxs.splice(di, 1);
+      else if (costHand87.discardIdxs.length < (costHand87.x || 0)) costHand87.discardIdxs.push(idx);
+      else showNotice('Only ' + (costHand87.x || 0) + ' discard' + ((costHand87.x || 0) === 1 ? ' is' : 's are') + ' part of this cost at X = ' + (costHand87.x || 0) + ' — raise X in the panel, or tap a chosen card to unchoose it first.', 3500);
+      renderPlay();
+      return;
+    }
     if (costHand87 && costHand87.extra && costHand87.extra.discard) {
       const hc = you.hand[idx];
       if (!hc) return;
@@ -27524,6 +28372,21 @@ function playHandleButton(act, midx, pid, aidx) {
   /* v87: the shared forage-route buttons of the three
      extra-cost collection panels — the route is a choice the
      player makes, never a default taken for them. */
+  /* v89: the extra-cost panels' X stepper — the value is
+     clamped to the supply cap, and picks already made beyond
+     the new X are trimmed back to it (the panel re-renders
+     with the trimmed picks shown). */
+  if (/^(cyclecost|kickcost|gravecost)-x(minus|plus)$/.test(act)) {
+    const st89 = act.indexOf('cyclecost') === 0 ? playUI.cycleCost : act.indexOf('kickcost') === 0 ? playUI.kickCost : playUI.graveCost;
+    if (st89 && st89.extra && st89.extra.hasX) {
+      const cap89 = playExtraCostMaxX(G, 'you', st89.extra, {});
+      st89.x = Math.max(0, Math.min(cap89, (st89.x || 0) + (/plus$/.test(act) ? 1 : -1)));
+      if (st89.discardIdxs && st89.discardIdxs.length > st89.x) st89.discardIdxs.length = st89.x;
+      if (st89.sacIds && st89.sacIds.length > st89.x) { st89.sacIds.length = st89.x; st89.sacId = st89.sacIds.length ? st89.sacIds[0] : null; }
+      renderPlay();
+    }
+    return;
+  }
   if (/^(cyclecost|kickcost|gravecost)-forage-(food|exile)$/.test(act)) {
     const st87 = act.indexOf('cyclecost') === 0 ? playUI.cycleCost : act.indexOf('kickcost') === 0 ? playUI.kickCost : playUI.graveCost;
     if (st87) {
@@ -27559,14 +28422,14 @@ function playHandleButton(act, midx, pid, aidx) {
     const missing = playExtraCostMissing(kc2, kc2.extra);
     if (missing) { showNotice('Still needed: ' + missing + '.', 4000); return; }
     playUI.kickCost = null;
-    playContinueCastWithKicks({ idx: kc2.idx, card: kc2.card, kicks: kc2.kicks, faceIdx: kc2.faceIdx, extraOpts: playExtraCostOpts(kc2) });
+    playContinueCastWithKicks({ idx: kc2.idx, card: kc2.card, kicks: kc2.kicks, faceIdx: kc2.faceIdx, extraOpts: playExtraCostOpts(kc2), commander: kc2.commander, grave: kc2.grave }); /* v89: the route rides along */
     return;
   }
   if (act === 'kickcost-unkicked') {
     const kc2 = playUI.kickCost;
     if (!kc2) return;
     playUI.kickCost = null;
-    playContinueCastWithKicks({ idx: kc2.idx, card: kc2.card, kicks: 0, faceIdx: kc2.faceIdx });
+    playContinueCastWithKicks({ idx: kc2.idx, card: kc2.card, kicks: 0, faceIdx: kc2.faceIdx, commander: kc2.commander, grave: kc2.grave }); /* v89: the route rides along */
     return;
   }
   if (act === 'kickcost-cancel') { playUI.kickCost = null; renderPlay(); return; }
@@ -27955,6 +28818,16 @@ function playHandleButton(act, midx, pid, aidx) {
   if (act === 'cast-commander') {
     if (!you.commandZone) return;
     const card = you.commandZone;
+    /* v89: a commander with kicker detours through the kicker
+       chooser first — its base is the tax-inclusive commander
+       cost, so the chooser's caps price tax + kicker together. */
+    const kickC89 = playParseKicker(card);
+    if (kickC89) {
+      const cmdBase89 = playCommanderCost(G, 'you');
+      playUI.kickCast = { commander: true, card: card, kick: kickC89, kicks: 0, max: playMaxKick(G, 'you', card, cmdBase89), combos: kickC89.dual ? playDualKickCombos(G, 'you', card, cmdBase89) : null, dualFlags: [false, false] };
+      renderPlay();
+      return;
+    }
     /* v73: an {X} commander picks X first, like a hand cast. */
     if (card.cost && card.cost.x > 0) {
       playUI.xCast = { commander: true, card: card, x: 0, max: playMaxX(G, 'you', card, playCommanderCost(G, 'you')) };
@@ -28126,9 +28999,13 @@ function playHandleButton(act, midx, pid, aidx) {
     const gCard87 = G.players.you.graveyard[Number(midx)];
     const gMode87 = gCard87 ? (playParseGraveModes(gCard87).find(mm => mm.kind === pid) ||
       (pid === 'permission' ? playGravePermissionCastMode(G, 'you', gCard87) : null)) : null;
-    if (gMode87 && gMode87.extra && (gMode87.extra.sacrifice || gMode87.extra.sacrifices || gMode87.extra.discard || gMode87.extra.forage)) { /* v88: sacrifices */
+    if (gMode87 && gMode87.extra && (gMode87.extra.sacrifice || gMode87.extra.sacrifices || gMode87.extra.discard || gMode87.extra.forage || gMode87.extra.hasX)) { /* v88: sacrifices; v89: hasX (discard-X / sacrifice-X modes collect their X and picks here too) */
       playUI.graveCost = { graveIdx: Number(midx), modeKind: pid, modeIdx: Number(aidx), cardName: gCard87.name, extra: gMode87.extra,
-        sacId: null, sacIds: [], discardIdxs: [], forageMode: null, forageFoodId: null, forageStage: null }; /* v88: sacIds */
+        sacId: null, sacIds: [], discardIdxs: [], forageMode: null, forageFoodId: null, forageStage: null,
+        /* v89: the X stepper starts at 1 when the supply
+           allows (stepping down to 0 stays the player's
+           choice, shown plainly in the panel). */
+        x: Math.min(1, playExtraCostMaxX(G, 'you', gMode87.extra, {})) }; /* v88: sacIds */
       playUI.graveView = false;
       renderPlay();
       return;
@@ -28234,13 +29111,19 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!xc) return;
     playUI.xCast = null;
     if (xc.commander) {
-      const etbT = playEtbTargetEffect(xc.card);
+      /* v89: the enters target is read kick-aware when the X
+         picker was reached through the kicker chooser, and
+         the kick state rides into the cast either way. */
+      const etbT = (typeof xc.kicks === 'number' || xc.kickFlags)
+        ? (xc.kickFlags ? playEtbTargetForDualKicks(xc.card, xc.kickFlags) : playEtbTargetForKicks(xc.card, xc.kicks || 0))
+        : playEtbTargetEffect(xc.card);
+      const cmdOpts89 = { kicks: xc.kicks, kickFlags: xc.kickFlags || undefined, extraOpts: xc.extraOpts || undefined };
       if (etbT) {
-        playUI.pendingCast = { commander: true, card: xc.card, effect: etbT, xValue: xc.x };
+        playUI.pendingCast = { commander: true, card: xc.card, effect: etbT, xValue: xc.x, kicks: xc.kicks, kickFlags: xc.kickFlags, extraOpts: xc.extraOpts };
         renderPlay();
         return;
       }
-      const res = playCastCommander(G, 'you', null, xc.x);
+      const res = playCastCommander(G, 'you', null, xc.x, cmdOpts89);
       if (!res.ok) showNotice(res.reason, 4000);
       renderPlay();
       return;
