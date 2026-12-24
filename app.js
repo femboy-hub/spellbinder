@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v75'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v76'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9615,7 +9615,20 @@ function playParseManaAbility(card) {
     const dm = body.match(/deals (\d+) damage to you/i);
     if (dm) damage = parseInt(dm[1], 10);
     body = body.split('.')[0].trim(); // mana only; later sentences are riders, not mana
-    if (/spend this mana/i.test(body) || /for each/i.test(body)) return;
+    if (/for each/i.test(body)) return;
+    /* v76: a "spend this mana only to …" tail on a NONLAND
+       source is a restriction like a land's — parsed with the
+       same reader and enforced by the same planner rule
+       (pre-v76 the whole line was skipped, so the source made
+       no mana at all). An unparseable restriction keeps the
+       v65 behaviour for this line: skipped, not mis-modelled. */
+    let restrict = null;
+    const spendM = body.match(/,?\s*spend this mana only (?:to|on)\s+(.+)$/i);
+    if (spendM) {
+      restrict = playParseSpendRestrict(spendM[1], card);
+      if (!restrict) return;
+      body = body.slice(0, spendM.index).trim();
+    }
     const parts = body.split(/\s+or\s+/i).map(s => s.trim()).filter(Boolean);
     if (!parts.length) return;
     const lineOptions = [];
@@ -9629,9 +9642,220 @@ function playParseManaAbility(card) {
       }
       ok = false;
     });
-    if (ok) lineOptions.forEach(o => options.push(o));
+    if (ok) lineOptions.forEach(o => { if (restrict) o.restrict = restrict; options.push(o); });
   });
   return options.length ? options : null;
+}
+
+/* ================= v76 (Play abilities batch 11): RESTRICTED
+   LAND MANA + the payment planner's payFor context =================
+   Audit pattern ⑦ (51 of Jakson's printings): "Spend this mana
+   only to cast …" was previously IGNORED — the mana spent on
+   anything. Now a land's "{T}: Add …" lines are parsed whole
+   into card.landMana (playParseLandMana): every colour choice
+   as its own option, multi-mana lines ({C}{C}), pain damage,
+   board-checkable "Activate only if …" conditions, the
+   commander-colour-identity and Exotic-Orchard colour pools,
+   the chosen-type machinery (Secluded Courtyard / Unclaimed
+   Territory), and the spend restriction, which the planner
+   enforces per payment: a restricted unit can only pay for a
+   spell or ability the restriction names (playRestrictLegal).
+   A rider the engine cannot model ("When that mana is spent
+   to cast your commander, …") is never silently dropped: the
+   mana still flows, but tapping the land logs the rider as a
+   note to resolve by hand. A restriction shape that fails to
+   parse does the same. A land whose lines ALL fail to parse
+   keeps the v65 producedMana fallback exactly as before. */
+
+/* The spend-restriction shapes. `phrase` is the text after
+   "spend this mana only to " (or "…only on "), lowercased,
+   trailing period stripped. Returns a restriction object or
+   null (unmodelled — the caller attaches a tap-time note). */
+function playParseSpendRestrict(phrase, card) {
+  const s = String(phrase || '').replace(/\s+/g, ' ').trim().replace(/[.,]$/, '');
+  let m;
+  if (s === 'cast creature spells' || s === 'cast a creature spell') return { kind: 'spellKind', flag: 'isCreature', label: 'creature spells only' };
+  if (s === 'cast instant and/or sorcery spells' || s === 'cast instant or sorcery spells' || s === 'cast instant and sorcery spells')
+    return { kind: 'spellKind', anyFlag: ['isInstant', 'isSorcery'], label: 'instant and sorcery spells only' };
+  if (s === 'cast your commander' || s === 'cast a commander you own') return { kind: 'commander', label: 'your commander only' };
+  /* the chosen-type shapes come FIRST — the generic subtype
+     reader below would otherwise swallow "creature spell of
+     the chosen type" as a plain "creature" subtype. */
+  m = s.match(/^cast (?:a |an )?creature spell of the chosen type or activate an ability of a creature source of the chosen type$/);
+  if (m) return { kind: 'courtyard', label: 'creature spells of the chosen type, or abilities of a creature source of the chosen type, only' };
+  m = s.match(/^cast (?:a |an )?spell of the chosen type$/);
+  if (m) return { kind: 'chosenType', label: 'spells of the chosen type only' };
+  m = s.match(/^cast (?:a |an )?creature spell of the chosen type$/);
+  if (m) return { kind: 'chosenType', creatureToo: true, label: 'creature spells of the chosen type only' };
+  m = s.match(/^cast (?:a |an )?([a-z]+) spells?(?: of the chosen type)?$/);
+  if (m) {
+    const sub = m[1].replace(/s$/, '');
+    return { kind: 'spellSubtype', subtype: sub, label: sub + ' spells only' };
+  }
+  m = s.match(/^cast (?:a |an )?([a-z]+) spells? or (?:to )?activate an ability of (?:a |an )?([a-z]+) source$/);
+  if (m && m[1].replace(/s$/, '') === m[2].replace(/s$/, '')) return { kind: 'subtypeAny', subtype: m[1].replace(/s$/, ''), label: m[1].replace(/s$/, '') + ' spells and abilities only' };
+  m = s.match(/^activate abilities of (?:a |an )?([a-z]+) source of the chosen type$/);
+  if (m) return { kind: 'abilityChosenType', label: 'abilities of a source of the chosen type only' };
+  return null;
+}
+
+/* Does a payment context satisfy a restriction? payFor is
+   { kind: 'spell'|'ability'|'other', card, commander } — the
+   thing being paid for. payFor null (a headless / legacy call)
+   is treated as legal, exactly as pre-v76: restrictions bite
+   only where the engine actually knows what is being bought. */
+function playRestrictLegal(restrict, payFor, chosenType) {
+  if (!restrict) return true;
+  if (!payFor) return true;
+  if (payFor.kind === 'other') return false;
+  const card = payFor.card;
+  if (restrict.kind === 'commander') return !!payFor.commander;
+  if (payFor.kind === 'ability') {
+    if (restrict.kind === 'subtypeAny') return !!card && playSubtypeIn(card.typeLine, restrict.subtype);
+    if (restrict.kind === 'abilityChosenType') return !!card && !!chosenType && playSubtypeIn(card.typeLine, chosenType);
+    if (restrict.kind === 'courtyard') return !!card && card.isCreature && !!chosenType && playSubtypeIn(card.typeLine, chosenType);
+    return false;
+  }
+  /* kind 'spell' */
+  if (!card) return false;
+  if (restrict.kind === 'spellKind') {
+    if (restrict.flag) return !!card[restrict.flag];
+    return restrict.anyFlag.some(f => !!card[f]);
+  }
+  if (restrict.kind === 'spellSubtype') return playSubtypeIn(card.typeLine, restrict.subtype);
+  if (restrict.kind === 'chosenType') {
+    if (restrict.creatureToo && !card.isCreature) return false;
+    return !!chosenType && playSubtypeIn(card.typeLine, chosenType);
+  }
+  if (restrict.kind === 'subtypeAny') return playSubtypeIn(card.typeLine, restrict.subtype);
+  if (restrict.kind === 'courtyard') return !!card.isCreature && !!chosenType && playSubtypeIn(card.typeLine, chosenType);
+  return false;
+}
+
+function playRestrictionLabel(restrict) {
+  return restrict ? restrict.label : '';
+}
+
+/* Parse one land's whole mana text into options.
+   Returns { options: [...], lineInfo: [...] } or null when no
+   "{T}: Add" line parses at all (the caller then falls back
+   to producedMana, the pre-v76 behaviour). Each option:
+   { mana: [symbols] } | { anyColor: true } |
+   { commanderOnly: true } | { orchard: true }, plus optional
+   damage / restrict / cond / note / chosenType fields.
+   lineInfo records, per printed line, how it was read —
+   { status: 'auto' | 'note' | 'unparsed', text } — the audit
+   classifier credits exactly this. */
+function playParseLandMana(card) {
+  if (!card || !card.isLand) return null;
+  const options = [];
+  const lineInfo = [];
+  /* the "choose a creature type" instruction is its OWN line
+     on these lands, not part of a mana line — scan the whole
+     text for it; the flag lands on the restricted options
+     after the loop (the {C} option never depends on the type). */
+  const hasChooseLine = /as (?:this land|it) enters, choose a creature type/i.test(String(card.oracleText || ''));
+  String(card.oracleText || '').split('\n').forEach(rawLine => {
+    const line = rawLine.replace(/\s+/g, ' ').trim().replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!line) return;
+    const m = line.match(/^(?:\{T\}|tap):\s*add (.+)$/i);
+    if (!m) return;
+    const info = { status: 'unparsed', text: line.slice(0, 120) };
+    lineInfo.push(info);
+    let rest = m[1].trim();
+    /* split into sentences on '. ' (symbol braces contain no
+       periods; reminder text was stripped above) */
+    const sents = rest.split(/\.\s+/).map(x => x.trim().replace(/\.$/, '')).filter(Boolean);
+    if (!sents.length) return;
+    let head = sents[0];
+    const tail = sents.slice(1);
+    let restrict = null, restrictNote = null, cond = null, condNote = null;
+    let chosenTypeFlag = false, cantBeCountered = false;
+    /* the restriction can trail the mana clause on the same
+       sentence (Cavern of Souls: "Add one mana of any color.
+       Spend this mana only to cast a creature spell of the
+       chosen type, and that spell can't be countered.") or
+       share it ("…, spend this mana only to …") */
+    const spendIdx = head.search(/,?\s*spend this mana only (?:to|on)\s+/i);
+    if (spendIdx >= 0) {
+      const phrase = head.slice(spendIdx).replace(/^,?\s*spend this mana only (?:to|on)\s+/i, '');
+      head = head.slice(0, spendIdx).trim();
+      const r = playParseSpendRestrict(phrase, card);
+      if (r) restrict = r; else restrictNote = 'Spend this mana only to ' + phrase + '.';
+    }
+    tail.forEach(ts => {
+      const low = ts.toLowerCase();
+      let mm = low.match(/^spend this mana only (?:to|on) (.+)$/);
+      if (mm) {
+        let phrase = mm[1];
+        const cc = phrase.match(/^(.*?), and that spell can'?t be countered$/);
+        if (cc) { phrase = cc[1]; cantBeCountered = true; }
+        const r = playParseSpendRestrict(phrase, card);
+        if (r) restrict = r; else restrictNote = ts + '.';
+        return;
+      }
+      mm = low.match(/^activate only if you control (?:a |an |another )?(.+)$/);
+      if (mm) {
+        const w = mm[1].trim();
+        if (w === 'five or more lands') cond = { minLands: 5 };
+        else {
+          const f = playCountFilter(w);
+          if (f) cond = { controlFilter: f };
+          else condNote = ts + '.';
+        }
+        return;
+      }
+      mm = low.match(/^as (?:this land|it) enters, choose a creature type$/);
+      if (mm) { chosenTypeFlag = true; return; }
+      /* the pain sentence is MODELLED (it becomes the
+         options' damage) — it is not an unmodelled rider. */
+      if (/^this land deals \d+ damage to you$/.test(low)) return;
+      /* anything else trailing a mana line is a rider the
+         engine does not model — the mana flows, the rider is
+         noted at tap time, never silently dropped. */
+      restrictNote = (restrictNote ? restrictNote + ' ' : '') + ts + '.';
+    });
+    /* the mana choices themselves: alternatives split on
+       " or " / ", or " at the top level of the head clause */
+    const alts = head.split(/\s+or\s+|,\s*or\s+/i).map(x => x.trim()).filter(Boolean);
+    const lineOptions = [];
+    let ok = alts.length > 0;
+    alts.forEach(alt => {
+      const low = alt.toLowerCase().replace(/,$/, '');
+      if (/^one mana of any colou?r$/.test(low)) { lineOptions.push({ anyColor: true }); return; }
+      if (/^one mana of any colou?r in your commander'?s colou?r identity$/.test(low)) { lineOptions.push({ commanderOnly: true }); return; }
+      if (/^one mana of any (?:type|colou?r) that a land an opponent controls could produce$/.test(low)) { lineOptions.push({ orchard: true }); return; }
+      if (/^one mana of any colou?r among lands you control$/.test(low)) { lineOptions.push({ orchardSelf: true }); return; }
+      const syms = alt.match(/\{([WUBRGC])\}/g);
+      if (syms && alt.replace(/\{[WUBRGC]\}/g, '').replace(/[\s,]/g, '') === '') {
+        lineOptions.push({ mana: syms.map(x => x.slice(1, -1).toUpperCase()) });
+        return;
+      }
+      ok = false;
+    });
+    if (!ok || !lineOptions.length) return;
+    /* pain damage rides the whole line ("This land deals 1
+       damage to you" / " deals 2 damage to you") */
+    let damage = 0;
+    const dm = (head + ' ' + tail.join(' ')).match(/deals (\d+) damage to you/i);
+    if (dm) damage = parseInt(dm[1], 10);
+    lineOptions.forEach(o => {
+      if (damage) o.damage = damage;
+      if (restrict) o.restrict = restrict;
+      if (restrictNote) o.note = restrictNote;
+      if (cond) o.cond = cond;
+      if (condNote) o.note = (o.note ? o.note + ' ' : '') + condNote;
+      if (chosenTypeFlag) o.chosenType = true;
+      if (cantBeCountered) o.note = (o.note ? o.note + ' ' : '') + 'A spell cast with this mana can’t be countered — noted only: the Practice AI never counters your spells.';
+      options.push(o);
+    });
+    info.status = (restrictNote || condNote) ? 'note' : 'auto';
+    info.restrict = restrict ? restrict.label : null;
+  });
+  if (hasChooseLine) options.forEach(o => {
+    if (o.restrict && (o.restrict.kind === 'chosenType' || o.restrict.kind === 'courtyard' || o.restrict.kind === 'abilityChosenType')) o.chosenType = true;
+  });
+  return options.length ? { options: options, lineInfo: lineInfo } : null;
 }
 
 /* ---- v67 (Play abilities batch 3): the combat keyword bundle ----
@@ -9897,7 +10121,29 @@ function playParseAuraGrants(card) {
     /* "Enchant creature" has no full stop, so it glues onto
        the grants sentence when the text is split on periods —
        the grants shapes are matched mid-sentence too. */
-    let m = s.match(/enchanted creature gets ([+-]?\d+)\/([+-]?\d+)(?:\s+and has (.+))?$/i);
+    /* v76: the SCALING grant — "Enchanted creature gets +N/+M
+       for each <count>" (Strong Back) — claimed only when the
+       count parses exactly; it rides out as `scale` and
+       playRefreshEquip re-takes the count per host. */
+    let m = s.match(/enchanted creature gets ([+-]?\d+)\/([+-]?\d+) for each (.+)$/i);
+    if (m) {
+      const cnt = playParseCountSpec(m[3]);
+      if (cnt) out.scale = { p: parseInt(m[1], 10), t: parseInt(m[2], 10), count: cnt };
+      return;
+    }
+    /* v76: a base-P/T setting on the host — "Enchanted
+       creature has base power and toughness N/M" (and the
+       Darksteel Mutation shape, "Enchanted creature is a …
+       creature with base power and toughness N/M"). Only the
+       SETTING is claimed: an accompanying "loses all other
+       abilities" is not modelled and stays manual text. The
+       "Enchanted artifact is a creature with base …" form
+       (Ensoul Artifact) is NOT claimed — making a noncreature
+       into a creature is a type change this engine does not
+       model. */
+    m = s.match(/enchanted creature (?:has|is an? .+? creature with) base power and toughness (\d+)\/(\d+)/i);
+    if (m) { out.baseSet = { p: parseInt(m[1], 10), t: parseInt(m[2], 10) }; return; }
+    m = s.match(/enchanted creature gets ([+-]?\d+)\/([+-]?\d+)(?:\s+and has (.+))?$/i);
     if (m) {
       out.p += parseInt(m[1], 10);
       out.t += parseInt(m[2], 10);
@@ -10254,7 +10500,7 @@ function playCastFromExile(G, who, card, target) {
   const etbT = playEtbTargetEffect(creature);
   if (etbT && !target) return { ok: false, reason: 'needs-target' };
   const effCost = playReducedCost(G, who, creature, creature.cost);
-  const pay = playPayCost(G, who, effCost);
+  const pay = playPayCost(G, who, effCost, { payFor: { kind: 'spell', card: creature } });
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (creature.manaCost || 'its cost') + '.' };
   P.exile.splice(ei, 1);
   G.adventures = G.adventures.filter(a => a !== adv);
@@ -10593,6 +10839,210 @@ function playReducerMatches(f, card) {
    / a base-P/T setting are never claimed here. A static whose
    "as long as" condition does not parse exactly is not claimed
    at all — the engine never half-applies a static. */
+/* ================= v76 (Play abilities batch 11): SCALING
+   STATICS, CHARACTERISTIC-DEFINING ABILITIES, BASE-P/T
+   SETTINGS, and RESTRICTED LAND MANA =================
+   The three named leftovers of batches 1 and 7.
+
+   SCALING ("for each") and CDA ("power and toughness are
+   each equal to …") statics share one COUNT vocabulary
+   (playParseCountSpec): a count the engine can take EXACTLY
+   from the tracked game state — permanents matching a filter
+   on either battlefield, cards in a graveyard (by kind,
+   subtype, or distinct card types), counters on the source
+   itself, attachments on the source, distinct colours or
+   basic land types among your permanents, life totals, hand
+   sizes, opponents (this is a two-player game: exactly one,
+   and the "below half their starting total" test is
+   checkable). Anything outside that vocabulary ("different
+   Universes", "the greatest mana value among …", named
+   non-+1/+1 counter kinds like soul counters) is NOT claimed
+   — the sentence stays manual, never approximated.
+
+   BASE-P/T SETTINGS come in three carriers, all feeding the
+   layer stack in playEffPower: continuous statics ("Other
+   creatures have base power and toughness 2/2"), attachments
+   ("Equipped creature has base power and toughness 7/7",
+   "Enchanted creature … base power and toughness 0/1"), and
+   until-end-of-turn effects ("Target creature has base power
+   and toughness 4/4 until end of turn" — these ride the v73
+   pm.baseP slot, which cleanup already clears).
+
+   RESTRICTED LAND MANA: a land's "{T}: Add …" lines are
+   parsed whole (playParseLandMana) — every colour choice, the
+   multi-mana lines ({C}{C}), pain damage, "Activate only if…"
+   conditions the board can check, commander-colour-identity
+   and Exotic-Orchard colour pools, and "Spend this mana only
+   to…" restrictions, which the payment planner now enforces
+   per payment (a restricted unit can only pay for a spell /
+   ability its restriction names). A restriction or rider the
+   engine cannot model is never silently dropped: the mana
+   still flows, but tapping the land logs the unmodelled text
+   as a note for the player to check by hand. */
+
+/* Parse the thing being counted in a "for each …" or
+   "equal to the number of …" phrase (already lowercased,
+   trailing period stripped). Returns a count spec or null. */
+function playParseCountSpec(rawPhrase) {
+  let s = String(rawPhrase || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  if (!s) return null;
+  s = s.replace(/^the number of /, '').replace(/^number of /, '');
+  if (s === 'your life total') return { of: 'life', scope: 'you' };
+  if (s === "each opponent's life total" || s === 'your starting life total') return null;
+  if (s === 'basic land types among lands you control') return { of: 'domain', scope: 'you' };
+  if (s === 'colors among permanents you control' || s === 'colours among permanents you control' || s === 'color among permanents you control') return { of: 'distinctColors', scope: 'you' };
+  if (s === 'card types among cards in your graveyard') return { of: 'graveyardTypes', scope: 'you' };
+  if (s === 'opponents') return { of: 'opponents' };
+  if (/^opponents whose life total is less than half/.test(s)) return { of: 'opponentsBelowHalf' };
+  let m = s.match(/^cards in (your|an opponent's|each opponent's) hand$/);
+  if (m) return { of: 'hand', scope: m[1] === 'your' ? 'you' : 'opp' };
+  m = s.match(/^(aura and equipment|auras and equipment|auras?|equipment) attached to (it|this creature|this permanent)$/);
+  if (m) return { of: 'attachments' };
+  m = s.match(/^(\+1\/\+1 counters?|-1\/-1 counters?|counters?) on (this creature|this permanent|this equipment|this aura|it|this land)$/i);
+  if (m) {
+    const kind = m[1].indexOf('+1/+1') === 0 ? 'plus' : (m[1].indexOf('-1/-1') === 0 ? 'minus' : 'any');
+    return { of: 'countersOnSelf', counterKind: kind };
+  }
+  /* a NAMED counter kind the engine does not track ("soul
+     counters on this Equipment", "charge counters on it") is
+     not the same as "counters" — never claim it. */
+  if (/counters? on (this|it)\b/.test(s)) return null;
+  m = s.match(/^(.+?) cards? in (your|an opponent's) graveyard$/);
+  if (m) {
+    const f = playCountFilter(m[1]);
+    if (f) return { of: 'graveyard', scope: m[2] === 'your' ? 'you' : 'opp', filter: f };
+  }
+  if (s === 'cards in your graveyard') return { of: 'graveyard', scope: 'you', filter: { kinds: [], subtypes: [], colors: [], legendary: false, token: null, colorless: false, excludeSelf: false } };
+  m = s.match(/^other creatures? on the battlefield named (.+)$/);
+  if (m) return { of: 'named', name: m[1], excludeSelf: true };
+  m = s.match(/^creatures? on the battlefield named (.+)$/);
+  if (m) return { of: 'named', name: m[1], excludeSelf: false };
+  m = s.match(/^(other )?(.+?) (you control|an opponent controls|your opponents control)$/);
+  if (m) {
+    const f = playCountFilter(m[2]);
+    if (!f) return null;
+    if (m[1]) f.excludeSelf = true;
+    return { of: 'permanents', scope: m[3] === 'you control' ? 'you' : 'opp', filter: f };
+  }
+  return null;
+}
+
+/* The filter inside a counted phrase — "legendary creatures",
+   "Swamps", "artifact and/or enchantment", "permanents".
+   Same grammar discipline as playCondFilter: any word the
+   filter cannot place exactly fails the whole count. */
+function playCountFilter(rawWords) {
+  let words = String(rawWords || '').replace(/\s+/g, ' ').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const f = { kinds: [], subtypes: [], colors: [], legendary: false, token: null, colorless: false, excludeSelf: false };
+  words = words.filter(w => w !== 'and/or' && w !== 'and' && w !== 'or');
+  if (!words.length) return null;
+  const noun = words[words.length - 1];
+  if (PLAY_GROUP_KIND_FLAGS[noun]) { f.kinds.push(PLAY_GROUP_KIND_FLAGS[noun]); words = words.slice(0, -1); }
+  else if (noun === 'permanent' || noun === 'permanents') { words = words.slice(0, -1); }
+  else if (words.length === 1) { f.subtypes.push(noun); words = []; }
+  else if (noun === 'cards' || noun === 'card') { words = words.slice(0, -1); }
+  else return null;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (PLAY_GROUP_KIND_FLAGS[w]) { if (f.kinds.indexOf(PLAY_GROUP_KIND_FLAGS[w]) < 0) f.kinds.push(PLAY_GROUP_KIND_FLAGS[w]); }
+    else if (PLAY_STATIC_COLORS[w]) { if (f.colors.indexOf(PLAY_STATIC_COLORS[w]) < 0) f.colors.push(PLAY_STATIC_COLORS[w]); }
+    else if (w === 'colorless') f.colorless = true;
+    else if (w === 'legendary') f.legendary = true;
+    else if (w === 'token') f.token = true;
+    else if (w === 'nontoken') f.token = false;
+    else if (/^[a-z]+$/.test(w)) { if (f.subtypes.indexOf(w) < 0) f.subtypes.push(w); }
+    else return null;
+  }
+  return f;
+}
+
+function playCountFilterMatches(f, selfPm, pm) {
+  if (!f || !pm) return false;
+  if (f.excludeSelf && pm === selfPm) return false;
+  const c = pm.card || pm;
+  /* the kind list is a UNION — a counted phrase names
+     alternatives ("artifact and/or enchantment you control"
+     counts a permanent that is either), never a conjunction. */
+  if (f.kinds.length && !f.kinds.some(k => !!c[k])) return false;
+  if (f.colors.length && !f.colors.some(col => (c.colors || []).indexOf(col) >= 0)) return false;
+  if (f.colorless && (c.colors || []).length) return false;
+  if (f.legendary && !c.isLegendary) return false;
+  if (f.token !== null && !!c.isToken !== f.token) return false;
+  for (let i = 0; i < f.subtypes.length; i++) { if (!playSubtypeIn(c.typeLine, f.subtypes[i])) return false; }
+  return true;
+}
+
+/* Take a parsed count against the LIVE game state. `who` is
+   the controller of the static's source; selfPm is that
+   source permanent (the thing "this creature" / "it" means,
+   and the permanent excludeSelf is measured against). */
+function playCountOf(G, who, spec, selfPm) {
+  if (!spec || !G || !G.players) return 0;
+  const foe = who === 'you' ? 'ai' : 'you';
+  if (spec.of === 'life') return G.players[spec.scope === 'opp' ? foe : who].life;
+  if (spec.of === 'hand') return G.players[spec.scope === 'opp' ? foe : who].hand.length;
+  if (spec.of === 'opponents') return 1; /* a two-player game has exactly one opponent */
+  if (spec.of === 'opponentsBelowHalf') {
+    const o = G.players[foe];
+    return (o.life * 2 < (o.startLife || 20)) ? 1 : 0;
+  }
+  if (spec.of === 'domain') {
+    const seen = {};
+    G.players[who].battlefield.forEach(pm => {
+      if (!pm.card.isLand) return;
+      ['plains', 'island', 'swamp', 'mountain', 'forest'].forEach(b => { if (playSubtypeIn(pm.card.typeLine, b)) seen[b] = 1; });
+    });
+    return Object.keys(seen).length;
+  }
+  if (spec.of === 'distinctColors') {
+    const seen = {};
+    G.players[who].battlefield.forEach(pm => { (pm.card.colors || []).forEach(c => { seen[c] = 1; }); });
+    return Object.keys(seen).length;
+  }
+  if (spec.of === 'graveyardTypes') {
+    const seen = {};
+    G.players[who].graveyard.forEach(c => {
+      ['creature', 'artifact', 'enchantment', 'instant', 'sorcery', 'land', 'planeswalker'].forEach(t => {
+        if (new RegExp('\\b' + t + '\\b', 'i').test(c.typeLine || '')) seen[t] = 1;
+      });
+    });
+    return Object.keys(seen).length;
+  }
+  if (spec.of === 'graveyard') {
+    const P = G.players[spec.scope === 'opp' ? foe : who];
+    return P.graveyard.filter(c => playCountFilterMatches(spec.filter, selfPm, c)).length;
+  }
+  if (spec.of === 'countersOnSelf') {
+    if (!selfPm) return 0;
+    if (spec.counterKind === 'plus') return selfPm.counters || 0;
+    if (spec.counterKind === 'minus') return selfPm.minusCounters || 0;
+    return (selfPm.counters || 0) + (selfPm.minusCounters || 0);
+  }
+  if (spec.of === 'attachments') {
+    if (!selfPm) return 0;
+    let n = 0;
+    ['you', 'ai'].forEach(w => { G.players[w].battlefield.forEach(pm => { if (pm.attachedTo === selfPm.id) n++; }); });
+    return n;
+  }
+  if (spec.of === 'named') {
+    let n = 0;
+    ['you', 'ai'].forEach(w => {
+      G.players[w].battlefield.forEach(pm => {
+        if (spec.excludeSelf && pm === selfPm) return;
+        if (pm.card.name === spec.name || String(pm.card.name || '').toLowerCase() === spec.name) n++;
+      });
+    });
+    return n;
+  }
+  if (spec.of === 'permanents') {
+    const scopes = spec.scope === 'opp' ? [foe] : [who];
+    let n = 0;
+    scopes.forEach(w => { G.players[w].battlefield.forEach(pm => { if (playCountFilterMatches(spec.filter, selfPm, pm)) n++; }); });
+    return n;
+  }
+  return 0;
+}
+
 function playParseStatics(card) {
   if (!card || card.isSplit) return [];
   const out = [];
@@ -10608,7 +11058,6 @@ function playParseStatics(card) {
     if (/^(when|whenever|at)\b/i.test(s)) return;
     if (s.indexOf(':') >= 0) return;
     if (/^equip\b/i.test(s)) return;
-    if (/for each/i.test(s)) return;
     let body = s, cond = null, condBad = false;
     const am = s.match(/^(.*?)\s+as long as\s+(.+)$/i);
     if (am) {
@@ -10621,6 +11070,97 @@ function playParseStatics(card) {
       if (rm) {
         const f = playParseSpellFilter(rm[1]);
         if (f) out.push({ kind: 'costreduce', generic: parseInt(rm[2], 10), filters: f, sentence: sRaw });
+        return;
+      }
+    }
+    /* v76: a characteristic-defining ability — "<Name>'s power
+       and toughness are each equal to <count>" (and the
+       power-only / toughness-only forms). Self only, and only
+       as the sentence's WHOLE claim: a sentence that also does
+       something else ("…and its toughness is equal to that
+       number plus 1") fails the count parse and stays
+       unclaimed rather than half-claimed. */
+    if (!cond) {
+      let cm = body.match(/^(.+?)'s power and toughness are each equal to (.+)$/i) ||
+        body.match(/^(.+?)'s power is equal to (.+)$/i) ||
+        body.match(/^(.+?)'s toughness is equal to (.+)$/i);
+      if (cm) {
+        const subj = cm[1].trim().toLowerCase();
+        const shortName = nameFirst.split(',')[0].trim().toLowerCase();
+        const isSelf = subj === 'this creature' || subj === 'this token' || subj === 'this permanent' ||
+          subj === nameFirst.toLowerCase() || subj === shortName;
+        if (isSelf) {
+          const cnt = playParseCountSpec(cm[2]);
+          if (cnt) {
+            const stats = /power and toughness/i.test(cm[0]) ? 'both' : (/power is equal/i.test(cm[0]) ? 'power' : 'toughness');
+            out.push({ kind: 'cda', count: cnt, stats: stats, sentence: sRaw });
+          }
+        }
+        return;
+      }
+    }
+    /* v76: SCALING buffs — "<group/self> gets +N/+M for each
+       <count>". Claimed only when the count parses exactly
+       (playParseCountSpec); the refresh pass re-takes the
+       count from the live board every time, so the buff moves
+       as the counted things come and go. */
+    {
+      const sm = body.match(/^(.+?)\s+gets?\s+([+-]?\d+)\/([+-]?\d+)\s+for each\s+(.+?)(?:\s+and\s+(?:have|has)\s+(.+))?$/i);
+      if (sm) {
+        if (condBad) return;
+        const cnt = playParseCountSpec(sm[4]);
+        if (!cnt) return;
+        let kw = null;
+        if (sm[5] != null) { kw = playParseKwList(sm[5]); if (!kw) return; }
+        const grp = playParseGroupPhrase(sm[1]);
+        if (grp) {
+          const d = { kind: 'scale', group: grp, p: parseInt(sm[2], 10), t: parseInt(sm[3], 10), count: cnt, cond: cond, sentence: sRaw };
+          if (kw) { d.keywords = kw.keywords; d.protection = kw.protection; }
+          out.push(d);
+          return;
+        }
+        if (playIsSelfSubject(sm[1], card, nameFirst)) {
+          const d = { kind: 'scaleself', p: parseInt(sm[2], 10), t: parseInt(sm[3], 10), count: cnt, cond: cond, sentence: sRaw };
+          if (kw) { d.keywords = kw.keywords; d.protection = kw.protection; }
+          out.push(d);
+          return;
+        }
+        return;
+      }
+    }
+    /* v76: base-P/T SETTING statics — "<group> have base power
+       and toughness N/M" (Kudo and kin), and the conditional
+       self form. An UNCONDITIONAL self form is not a printed
+       static shape (it would be a CDA), so — like selfbuff —
+       only the conditional self form is claimed. */
+    {
+      /* Kudo's form carries a type-adding rider ("…and are
+         Bears in addition to their other types") — the base
+         SETTING is claimed exactly; the type change itself is
+         not modelled (it is not a P/T fact) and the audit
+         classifier charges it separately. */
+      const bm = body.match(/^(.+?)\s+have base power and toughness (\d+)\/(\d+)(?:\s+and are [a-z]+s? in addition to their other types)?$/i) ||
+        body.match(/^(.+?)\s+has base power and toughness (\d+)\/(\d+)$/i);
+      if (bm) {
+        if (condBad) return;
+        let grp = playParseGroupPhrase(bm[1]);
+        if (!grp) {
+          /* Kudo's printed form — "Other creatures have base
+             power and toughness 2/2" — names NO controller:
+             in the rules that is every other creature on the
+             battlefield, both players'. The group-phrase
+             reader requires an explicit scope, so the
+             scopeless bare-creatures form is built here. */
+          const bare = bm[1].trim().toLowerCase();
+          if (bare === 'other creatures' || bare === 'all creatures' || bare === 'creatures') {
+            grp = { scope: 'all', excludeSelf: bare === 'other creatures', filters: { colors: [], subtypes: [], kinds: ['isCreature'], legendary: false, commander: false, attacking: false, tapped: null, token: null, colorless: false } };
+          }
+        }
+        if (grp) { out.push({ kind: 'baseset', group: grp, p: parseInt(bm[2], 10), t: parseInt(bm[3], 10), cond: cond, sentence: sRaw }); return; }
+        if (playIsSelfSubject(bm[1], card, nameFirst)) {
+          if (cond) out.push({ kind: 'selfbaseset', p: parseInt(bm[2], 10), t: parseInt(bm[3], 10), cond: cond, sentence: sRaw });
+          return;
+        }
         return;
       }
     }
@@ -10682,7 +11222,11 @@ function playRefreshStatics(G) {
   ['you', 'ai'].forEach(w => {
     const P = G.players[w];
     if (!P) return;
-    P.battlefield.forEach(pm => { pm.staticP = 0; pm.staticT = 0; pm.staticKw = []; pm.staticProt = []; });
+    P.battlefield.forEach(pm => {
+      pm.staticP = 0; pm.staticT = 0; pm.staticKw = []; pm.staticProt = [];
+      /* v76: the layered base values are recomputed here too */
+      pm.cdaP = null; pm.cdaT = null; pm.baseSetP = null; pm.baseSetT = null;
+    });
   });
   ['you', 'ai'].forEach(srcWho => {
     const SP = G.players[srcWho];
@@ -10693,10 +11237,45 @@ function playRefreshStatics(G) {
         if (d.cond && !playEvalStaticCond(G, srcWho, d.cond, src)) return;
         if (d.kind === 'selfbuff') { if (src.card.isCreature) { src.staticP += d.p; src.staticT += d.t; } return; }
         if (d.kind === 'selfgrant') { if (src.card.isCreature) addKw(src, d); return; }
+        /* v76: a characteristic-defining ability sets the
+           SOURCE's own base value from a live count (Serra
+           Avatar and kin). It applies to the permanent itself
+           whatever its printed type — the count is the value. */
+        if (d.kind === 'cda') {
+          const v = playCountOf(G, srcWho, d.count, src);
+          if (d.stats === 'both' || d.stats === 'power') src.cdaP = v;
+          if (d.stats === 'both' || d.stats === 'toughness') src.cdaT = v;
+          return;
+        }
+        if (d.kind === 'scaleself') {
+          if (src.card.isCreature) {
+            const n = playCountOf(G, srcWho, d.count, src);
+            src.staticP += d.p * n; src.staticT += d.t * n;
+            if (d.keywords) addKw(src, d);
+          }
+          return;
+        }
+        if (d.kind === 'selfbaseset') { if (src.card.isCreature) { src.baseSetP = d.p; src.baseSetT = d.t; } return; }
         ['you', 'ai'].forEach(tWho => {
           G.players[tWho].battlefield.forEach(tgt => {
             if (!playGroupMatches(G, d.group, srcWho, src, tWho, tgt)) return;
             if (d.kind === 'anthem') { tgt.staticP += d.p; tgt.staticT += d.t; }
+            /* v76: a scaling anthem — the count is re-taken
+               for every target (an "other creatures" count
+               differs per target only through excludeSelf,
+               which playCountOf measures against the TARGET
+               for group counts: the counted set is the
+               source's controller's board, self = target). */
+            if (d.kind === 'scale') {
+              const n = playCountOf(G, srcWho, d.count, tgt);
+              tgt.staticP += d.p * n; tgt.staticT += d.t * n;
+            }
+            /* v76: a base-P/T setting — assignment, not
+               addition: when two settings name the same
+               creature, the one from the permanent LATER in
+               battlefield order wins (the game's stated
+               approximation of the timestamp rule). */
+            if (d.kind === 'baseset') { tgt.baseSetP = d.p; tgt.baseSetT = d.t; }
             if (d.keywords) addKw(tgt, d);
           });
         });
@@ -10734,8 +11313,40 @@ function playReducedCost(G, who, card, cost) {
 /* playTryPay for a SPELL: the v65 planner over the reduced
    cost, so the UI, the AI and the counter window all quote the
    price the cast will actually charge. */
-function playTryPayCard(G, who, card, cost) {
-  return playTryPay(G.players[who], playReducedCost(G, who, card, cost));
+/* v76: WHY a spell can't be paid for, when the reason is a
+   mana RESTRICTION rather than a shortage: if the payment
+   succeeds with restrictions ignored but fails with them
+   enforced, name the restricted sources. Returns null when
+   the payment works, or when it fails for plain lack of mana
+   (the caller then shows the usual "Not enough mana yet.").
+   This is the v71 rule applied to affordability: a spell the
+   planner can't legally pay for says why, in place. */
+function playUnpayableReason(G, who, card, cost, payFor) {
+  const P = G.players[who];
+  if (!P || !cost) return null;
+  const eff = playReducedCost(G, who, card, cost);
+  if (playPlanPayment(P, eff, { G: G, who: who, payFor: payFor })) return null;
+  if (!playPlanPayment(P, eff, { G: G, who: who, payFor: payFor, ignoreRestrict: true })) return null;
+  const names = [];
+  playManaSources(P, { G: G, who: who }).forEach(s => {
+    s.options.forEach(o => {
+      if (o.restrict && !playRestrictLegal(o.restrict, payFor, o.chosenType)) {
+        const line = s.pm.card.name + ' — ' + o.restrict.label;
+        if (names.indexOf(line) < 0) names.push(line);
+      }
+    });
+  });
+  if (!names.length) return null;
+  return 'Your mana can’t legally pay for this — restricted mana doesn’t fit it: ' + names.join('; ') + '.';
+}
+
+function playTryPayCard(G, who, card, cost, payFor) {
+  /* v76: payFor (optional) is the planner's restriction
+     context — { kind: 'spell', card } for a cast. Without it
+     the check is the pre-v76 permissive one. */
+  const ctx = { G: G, who: who };
+  if (payFor) ctx.payFor = payFor;
+  return playTryPay(G.players[who], playReducedCost(G, who, card, cost), ctx);
 }
 
 /* Does a source card match a protection quality? Colours by the
@@ -10943,6 +11554,13 @@ function playNormalizeCard(raw) {
      card so every payment / land-play path sees them. */
   norm.entersTapped = norm.isSplit ? null : playParseEntersTapped(norm);
   norm.manaAbility = norm.isSplit ? null : playParseManaAbility(norm);
+  /* v76: a commander's colour identity (for Command Tower /
+     Path of Ancestry mana) and a land's fully parsed mana —
+     restrictions, conditions, pain, riders (playParseLandMana).
+     landMana null = the producedMana fallback, unchanged. */
+  norm.colorIdentity = (face.color_identity && face.color_identity.length) ? face.color_identity.slice()
+    : ((face.colors && face.colors.length) ? face.colors.slice() : []);
+  norm.landMana = (norm.isLand && !norm.isSplit) ? playParseLandMana(norm) : null;
   /* v66: the combat damage steps consult first strike / double
      strike. v67: those two booleans are now sourced from the full
      keyword parse (playParseKeywordInfo), so a card whose text
@@ -10994,7 +11612,7 @@ function playNormalizeCard(raw) {
     ['manaCost', 'cost', 'cmc', 'typeLine', 'oracleText', 'power', 'toughness', 'colors',
       'isLand', 'isCreature', 'isLegendary', 'isEquipment', 'isArtifact', 'isEnchantment',
       'isInstant', 'isSorcery', 'isPlaneswalker', 'producedMana', 'loyalty', 'entersTapped',
-      'manaAbility', 'keywords', 'protection', 'equipGrants', 'statics',
+      'manaAbility', 'landMana', 'colorIdentity', 'keywords', 'protection', 'equipGrants', 'statics',
       'isAura', 'auraTarget', 'auraBonus', 'auraGrants', 'totemArmor',
       'isVehicle', 'crewN', 'isSaga', 'saga'].forEach(k => { norm[k] = f0[k]; });
     norm.isAdventure = true;
@@ -11328,6 +11946,17 @@ function playParseXClause(raw) {
     const sg = m[1] === '-' ? -1 : 1;
     return { kind: 'pump', p: sg, t: sg, xScale: 1, target: 'creature' };
   }
+  /* v76: a base-P/T SETTING as a clause — "Target creature has
+     base power and toughness 4/4 until end of turn" (Square Up)
+     and the each-creature forms. The setting rides the v73
+     pm.baseP slot, which cleanup already clears; counters and
+     +/- modifiers still apply on top of it (layer 7b). */
+  m = s.match(/^(?:target|another target) creature has base power and toughness (\d+)\/(\d+) until end of turn$/);
+  if (m) return { kind: 'baseset', p: parseInt(m[1], 10), t: parseInt(m[2], 10), target: 'creature' };
+  m = s.match(/^each creature (you control|your opponents control) has base power and toughness (\d+)\/(\d+) until end of turn$/);
+  if (m) return { kind: 'basesetall', scope: m[1] === 'you control' ? 'you' : 'opp', p: parseInt(m[2], 10), t: parseInt(m[3], 10) };
+  m = s.match(/^all creatures have base power and toughness (\d+)\/(\d+) until end of turn$/);
+  if (m) return { kind: 'basesetall', scope: 'all', p: parseInt(m[1], 10), t: parseInt(m[2], 10) };
   if ((m = s.match(/^each creature gets (twice )?-X\/-X until end of turn$/i))) {
     return { kind: 'pumpall', p: m[1] ? -2 : -1, t: m[1] ? -2 : -1, all: true, xScale: 1 };
   }
@@ -11456,6 +12085,12 @@ function playParseEffect(card) {
      instant, a bare "Proliferate." sorcery) — the clause reader
      claims them and they resolve through the shared resolver. */
   if (clauseEff && (clauseEff.kind === 'rad' || clauseEff.kind === 'proliferate' || clauseEff.kind === 'investigate')) {
+    playAttachRest(card, clauseEff, first);
+    return clauseEff;
+  }
+  /* v76: a base-P/T setting can BE a spell's whole job too
+     (Square Up) — same shared-resolver routing. */
+  if (clauseEff && (clauseEff.kind === 'baseset' || clauseEff.kind === 'basesetall')) {
     playAttachRest(card, clauseEff, first);
     return clauseEff;
   }
@@ -11594,12 +12229,44 @@ function playParseEtb(card) {
      parsers already do. */
   const shortEsc = String(card.name || '').split(' // ')[0].split(',')[0].trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + (shortEsc && shortEsc !== nameEsc ? '|' + shortEsc : '') + ') enters', 'i');
-  let s = null;
-  for (let i = 0; i < sentences.length; i++) { if (subjRe.test(sentences[i].trim())) { s = sentences[i]; break; } }
+  let s = null, sIdx = -1;
+  for (let i = 0; i < sentences.length; i++) {
+    /* v76: an ABILITY WORD can prefix the whole trigger
+       ("Cosmo Memory — When Red XIII enters, return target
+       Aura or Equipment card …") — it names the ability, it is
+       not part of the trigger, and it hides the "When …"
+       subject from the anchored reader above. Strip a leading
+       "Word(s) — " when a "when" follows it (the event parser
+       has done the equivalent since v68). Red XIII, Proud
+       Warrior's real enters trigger was invisible to this
+       parser for exactly this reason — the v75 live check
+       chased it under a misremembered name and text; see the
+       v76 dev folder. */
+    const cand = sentences[i].replace(/^[a-z][a-z' ]{0,30}?\s+—\s+(?=when )/i, '');
+    if (subjRe.test(cand.trim())) { s = cand; sIdx = i; break; }
+  }
   if (!s) return effects;
   if (/you may/i.test(s)) return effects; // optional triggers stay manual
-  m = s.match(/look at the top (\d+|a|an|one|two|three|four|five) cards? of your library/i);
+  m = s.match(/look at the top (\d+|a|an|one|two|three|four|five|six|seven) cards? of your library/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'look', n: n }); }
+  /* v76: the look-and-take-a-land follow-through — when the
+     NEXT two sentences are exactly "You may put a land card
+     from among them onto the battlefield tapped." and "Put
+     the rest on the bottom of your library in a random/any
+     order.", the plain look upgrades to lookland (the panel
+     lets the human pick the land; the rest bottom). Any other
+     follow-through keeps the plain look, with the remainder
+     honestly unrun. */
+  if (sIdx >= 0) {
+    const li = effects.findIndex(e => e.kind === 'look');
+    if (li >= 0) {
+      const s2 = (sentences[sIdx + 1] || '').trim(), s3 = (sentences[sIdx + 2] || '').trim();
+      if (/^you may put a land card from among them onto the battlefield tapped\.?$/i.test(s2) &&
+          /^put the rest on the bottom of your library in (a random|any) order\.?$/i.test(s3)) {
+        effects[li] = { kind: 'lookland', n: effects[li].n };
+      }
+    }
+  }
   m = s.match(/\bscry (\d+|one|two|three|four|five)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'scry', n: n }); }
   m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
@@ -11821,6 +12488,13 @@ function playParseTriggerEffectText(clause) {
   if (m) take(m, { kind: 'pump', p: parseInt(m[2], 10), t: parseInt(m[3], 10), target: 'self' });
   m = s.match(/target creature gets \+(\d+)\/([+-]?\d+) until end of turn/i);
   if (m) take(m, { kind: 'pump', p: parseInt(m[1], 10), t: parseInt(m[2], 10), target: 'creature' });
+  /* v76: base-P/T settings in trigger / ETB text. */
+  m = s.match(/target creature has base power and toughness (\d+)\/(\d+) until end of turn/i);
+  if (m) take(m, { kind: 'baseset', p: parseInt(m[1], 10), t: parseInt(m[2], 10), target: 'creature' });
+  m = s.match(/each creature (you control|your opponents control) has base power and toughness (\d+)\/(\d+) until end of turn/i);
+  if (m) take(m, { kind: 'basesetall', scope: m[1].toLowerCase() === 'you control' ? 'you' : 'opp', p: parseInt(m[2], 10), t: parseInt(m[3], 10) });
+  m = s.match(/all creatures have base power and toughness (\d+)\/(\d+) until end of turn/i);
+  if (m) take(m, { kind: 'basesetall', scope: 'all', p: parseInt(m[1], 10), t: parseInt(m[2], 10) });
   m = s.match(/(you lose|target player loses|target opponent loses|each opponent loses|each player loses) (\d+) life/i);
   if (m) { const w = m[1].toLowerCase(); take(m, { kind: 'loselife', amount: parseInt(m[2], 10), who: w === 'you lose' ? 'controller' : (w === 'each player loses' ? 'each' : 'opponent') }); }
   m = s.match(/(each opponent mills|target opponent mills|that player mills) (\d+|a|an|one|two|three|four|five|six|seven) cards?/i);
@@ -12407,6 +13081,7 @@ function playFireEventItems(G, recs) {
 function playGainLife(G, who, amount) {
   G.players[who].life += amount;
   if (amount > 0) playQueueEventItems(G, playCollectEventItems(G, { type: 'gainlife', who: who }, playEventWatchers(G)));
+  playRefreshStatics(G); /* v76: life-total counts (Serra Avatar) track immediately */
 }
 
 /* Explicit life loss (an effect that says "lose life") with its
@@ -12415,6 +13090,7 @@ function playGainLife(G, who, amount) {
 function playLoseLife(G, who, amount) {
   G.players[who].life -= amount;
   if (amount > 0) playQueueEventItems(G, playCollectEventItems(G, { type: 'loselife', who: who }, playEventWatchers(G)));
+  playRefreshStatics(G); /* v76: life-total counts track immediately */
 }
 
 /* The engine's choice when a player must discard without choosing
@@ -12461,7 +13137,7 @@ function playEffectNeedsTarget(e) {
   /* v73: "target player gets N rad counters" (The Master,
      Transcendent) targets a player, collected like damage's. */
   if (e.kind === 'rad') return e.who === 'targetPlayer';
-  return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump') && e.target === 'creature';
+  return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump' || e.kind === 'baseset') && e.target === 'creature';
 }
 /* Does this effect (a spell's, or a chosen modal mode's) need a
    target chosen at cast time? */
@@ -12480,6 +13156,7 @@ function playDescribeEffect(e) {
   if (e.kind === 'token') return 'create ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '');
   if (e.kind === 'counters') return 'put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '');
   if (e.kind === 'look' || e.kind === 'scry') return (e.kind === 'look' ? 'look at' : 'scry') + ' the top ' + e.n;
+  if (e.kind === 'lookland') return 'look at the top ' + e.n + ' — you may put a land from among them onto the battlefield tapped, the rest on the bottom';
   /* v68 effect kinds */
   if (e.kind === 'loselife') return (e.who === 'opponent' ? 'an opponent loses ' : e.who === 'each' ? 'each player loses ' : 'you lose ') + e.amount + ' life';
   if (e.kind === 'mill') return (e.who === 'opponent' ? 'an opponent mills ' : 'mill ') + e.n + ' card' + (e.n > 1 ? 's' : '');
@@ -12508,6 +13185,8 @@ function playDescribeEffect(e) {
   if (e.kind === 'counters-milled') return 'put a +1/+1 counter on each of up to X target creatures (X = the nonland cards milled)';
   if (e.kind === 'radmill') return 'mill for your rad counters, losing life and shedding a counter per nonland card milled';
   if (e.kind === 'setbase') return 'creatures you control have base power and toughness X/X until end of turn';
+  if (e.kind === 'baseset') return 'a target creature has base power and toughness ' + e.p + '/' + e.t + ' until end of turn';
+  if (e.kind === 'basesetall') return (e.scope === 'all' ? 'all creatures' : (e.scope === 'opp' ? "each creature your opponents control" : 'each creature you control')) + ' has base power and toughness ' + e.p + '/' + e.t + ' until end of turn';
   if (e.kind === 'counter') return e.soft ? 'counter a spell unless its controller pays {' + e.soft.generic + '}' : 'counter a spell';
   return 'an effect';
 }
@@ -13028,6 +13707,32 @@ function playResolveTriggerEffects(G, item) {
       let hits = 0;
       P.battlefield.forEach(pm => { if (pm.card.isCreature) { pm.baseP = e.xv || 0; pm.baseT = e.xv || 0; hits++; } });
       playLog(G, item.label + ': creatures ' + P.name + ' controls have base power and toughness ' + (e.xv || 0) + '/' + (e.xv || 0) + ' until end of turn (' + hits + ' creature' + (hits === 1 ? '' : 's') + ' set).');
+    } else if (e.kind === 'baseset') {
+      /* v76: a single-target base-P/T setting until end of
+         turn — same pm.baseP slot as Biomass Mutation, so
+         cleanup clears it and counters / pumps / anthems keep
+         applying on top in the layered order. */
+      const tgt = e.target === 'self'
+        ? P.battlefield.find(x => x.id === item.sourcePermId)
+        : (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null);
+      if (tgt && e.target !== 'self' && item.target) {
+        const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tgt);
+        if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+      }
+      if (tgt) {
+        tgt.baseP = e.p; tgt.baseT = e.t;
+        playLog(G, item.label + ': ' + tgt.card.name + ' has base power and toughness ' + e.p + '/' + e.t + ' until end of turn.');
+      } else {
+        playLog(G, item.label + ' fizzled — its target was already gone.');
+      }
+    } else if (e.kind === 'basesetall') {
+      /* v76: the each-creature base-P/T setting until end of
+         turn — only creatures on the battlefield at resolution
+         are set, exactly like the X setbase above. */
+      const scopes = e.scope === 'all' ? ['you', 'ai'] : (e.scope === 'opp' ? [item.who === 'you' ? 'ai' : 'you'] : [item.who]);
+      let hits = 0;
+      scopes.forEach(w => G.players[w].battlefield.forEach(pm => { if (pm.card.isCreature) { pm.baseP = e.p; pm.baseT = e.t; hits++; } }));
+      playLog(G, item.label + ': ' + (e.scope === 'all' ? 'all creatures have' : 'creatures in scope have') + ' base power and toughness ' + e.p + '/' + e.t + ' until end of turn (' + hits + ' creature' + (hits === 1 ? '' : 's') + ' set).');
     } else if (e.kind === 'pump') {
       const tgt = e.target === 'self'
         ? P.battlefield.find(x => x.id === item.sourcePermId)
@@ -13098,6 +13803,29 @@ function playResolveTriggerEffects(G, item) {
         playLog(G, item.label + ': look at the top ' + e.n + ' cards of your library — send any of them to the bottom, the rest stay on top.');
       } else {
         playLog(G, item.label + ': ' + P.name + ' looked at the top ' + e.n + ' cards of its library and kept the order.');
+      }
+    } else if (e.kind === 'lookland') {
+      /* v76: look at the top N, MAY put a land from among them
+         onto the battlefield tapped, rest on the bottom. The
+         human picks through the look panel (pickLand mode);
+         the AI takes the first land from the top. */
+      if (item.who === 'you') {
+        G.pendingLook = { player: 'you', n: e.n, kind: 'look', pickLand: true, pickIdx: -1, cardName: item.sourceName };
+        playLog(G, item.label + ': look at the top ' + e.n + ' cards of your library — tap a land to put it onto the battlefield tapped, or tap Done to put them all on the bottom.');
+      } else {
+        const shown = playPeekTop(G, 'ai', e.n);
+        const land = shown.find(c => c.isLand) || null;
+        const rest = shown.filter(c => c !== land);
+        P.library.splice(Math.max(0, P.library.length - shown.length), shown.length);
+        playShuffleArr(rest);
+        P.library = rest.concat(P.library);
+        if (land) {
+          const pm = playEnterPermanent(G, 'ai', land, null);
+          if (pm) pm.tapped = true;
+          playLog(G, item.label + ': the Practice AI put ' + land.name + ' onto the battlefield tapped from the top of its library; the rest went on the bottom.');
+        } else {
+          playLog(G, item.label + ': the Practice AI found no land in the top ' + e.n + ' and put them all on the bottom.');
+        }
       }
     } else if (e.kind === 'counters-each' || e.kind === 'counters-minus-each') {
       /* v72: "put a +1/+1 counter on each creature you control"
@@ -13351,7 +14079,7 @@ function playCounterOptions(G) {
       if (cm) eff = cm.effect; else return;
     }
     if (eff.kind !== 'counter') return;
-    if (playTryPayCard(G, 'you', c, c.cost)) out.push({ idx: i, card: c, effect: eff }); /* v72: reducers count here too */
+    if (playTryPayCard(G, 'you', c, c.cost, { kind: 'spell', card: c })) out.push({ idx: i, card: c, effect: eff }); /* v72: reducers count here too; v76: restrictions too */
   });
   return out;
 }
@@ -13367,7 +14095,7 @@ function playApplyCounter(G, handIdx) {
     playResolveStack(G);
     return true;
   }
-  if (!playPayCost(G, 'you', opt.card.cost)) {
+  if (!playPayCost(G, 'you', opt.card.cost, { payFor: { kind: 'spell', card: opt.card } })) {
     playLog(G, 'The counterspell could not be paid for — ' + pend.spellItem.card.name + ' resolves.');
     playResolveStack(G);
     return true;
@@ -13389,9 +14117,13 @@ function playResolveCounterItem(G, item) {
   }
   if (item.effect.soft) {
     const cp = G.players[tgt.who];
-    if (playTryPay(cp, item.effect.soft)) {
-      /* the stated heuristic: the AI pays whenever it can. */
-      playPayCost(G, tgt.who, item.effect.soft);
+    if (playTryPay(cp, item.effect.soft, { payFor: { kind: 'other' } })) {
+      /* the stated heuristic: the AI pays whenever it can.
+         v76: paying a soft counter's cost is not casting a
+         spell or activating an ability, so restricted mana
+         (which is only ever spendable on what it names) can
+         never pay it — the 'other' payment kind. */
+      playPayCost(G, tgt.who, item.effect.soft, { payFor: { kind: 'other' } });
       playLog(G, cp.name + ' paid {' + item.effect.soft.generic + '} — ' + tgt.card.name + ' is NOT countered.');
       if (item.effect.partial && item.effect.restText) playLog(G, 'Part of ' + item.card.name + ' is not auto-run — resolve it manually from the card text: ' + item.effect.restText);
       return;
@@ -13468,7 +14200,7 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'rad', 'proliferate', 'investigate'].indexOf(effect.kind) >= 0) {
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'rad', 'proliferate', 'investigate', 'basesetall'].indexOf(effect.kind) >= 0) {
     playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [effect], target: item.target || null, partial: false });
     return false;
   }
@@ -13801,10 +14533,36 @@ function playParseEquipCost(card) {
 }
 
 /* The simple static bonus "Equipped creature gets +N/+M". Keyword
-   grants alongside it are shown as card text but not simulated. */
+   grants alongside it are shown as card text but not simulated.
+   v76: the SCALING form joins it — "Equipped creature gets
+   +N/+M for each <count>" (Nettlecyst, Conqueror's Flail,
+   Malefic Scythe) — with the count spec riding along for
+   playRefreshEquip to re-take from the live board. A count the
+   engine cannot take exactly leaves the bonus unclaimed, as
+   before. */
 function playParseEquipBonus(card) {
   if (!card || !card.isEquipment) return null;
-  const m = String(card.oracleText || '').match(/equipped creature gets \+(\d+)\/([+-]?\d+)/i);
+  const text = String(card.oracleText || '');
+  const sm = text.match(/equipped creature gets \+(\d+)\/([+-]?\d+) for each (.+?)(?=\.|$)/i);
+  if (sm) {
+    const cnt = playParseCountSpec(sm[3]);
+    if (cnt) return { p: parseInt(sm[1], 10), t: parseInt(sm[2], 10), count: cnt };
+    return null;
+  }
+  const m = text.match(/equipped creature gets \+(\d+)\/([+-]?\d+)/i);
+  if (!m) return null;
+  return { p: parseInt(m[1], 10), t: parseInt(m[2], 10) };
+}
+
+/* v76: "Equipped creature has base power and toughness N/M"
+   (Wrecking Ball Arm) — a base-P/T SETTING that holds while
+   the Equipment stays attached, applied by playRefreshEquip
+   into the host's equipBase slot (layer 7b, see playEffPower).
+   Any rider on the same sentence ("…and can't be blocked by
+   creatures with power 2 or less") is NOT part of this claim. */
+function playParseEquipBaseSet(card) {
+  if (!card || !card.isEquipment) return null;
+  const m = String(card.oracleText || '').match(/equipped creature has base power and toughness (\d+)\/(\d+)/i);
   if (!m) return null;
   return { p: parseInt(m[1], 10), t: parseInt(m[2], 10) };
 }
@@ -14099,7 +14857,7 @@ function playActivatedOptions(G, who, pm, ctx) {
            has a {T} cost, so the source cannot pay for itself */
         const wasTapped = pm.tapped;
         if (ab.tapCost) pm.tapped = true;
-        const plan = playPlanPayment(P, ab.manaCost);
+        const plan = playPlanPayment(P, ab.manaCost, { G: G, who: who, payFor: { kind: 'ability', card: pm.card } });
         pm.tapped = wasTapped;
         if (!plan) return false;
       }
@@ -14162,7 +14920,7 @@ function playActivateAbility(G, who, permId, idx, opts) {
   if (ab.tapCost) pm.tapped = true;
   let payDesc = '';
   if (ab.manaCost) {
-    const pay = playPayCost(G, who, ab.manaCost);
+    const pay = playPayCost(G, who, ab.manaCost, { payFor: { kind: 'ability', card: pm.card } });
     if (!pay) { pm.tapped = wasTapped; return { ok: false, reason: 'Not enough mana to pay ' + (ab.manaText || 'its cost') + '.' }; }
     payDesc = pay.desc;
   }
@@ -14284,7 +15042,7 @@ function playShuffleArr(a) {
 
 function playNewPlayer(name, cards, life) {
   return {
-    name: name, life: life || 20, library: cards.slice(), hand: [], battlefield: [], graveyard: [], exile: [],
+    name: name, life: life || 20, startLife: life || 20, library: cards.slice(), hand: [], battlefield: [], graveyard: [], exile: [],
     landsPlayed: 0, lost: false,
     commandZone: null, commanderCasts: 0, commanderPermId: null, cmdrDmgFrom: {},
     /* v73: counters ON THE PLAYER (rad now; the framework is
@@ -14372,6 +15130,7 @@ function playDraw(G, who, n) {
     P.hand.push(P.library.pop());
     playQueueEventItems(G, playCollectEventItems(G, { type: 'draw', who: who }, watchers));
   }
+  playRefreshStatics(G); /* v76: hand-size counts track draws */
 }
 
 /* v73: mill N cards off a player's library into their graveyard
@@ -14396,6 +15155,7 @@ function playMillCards(G, who, n) {
     const nonland = milled.filter(c => !c.isLand).length;
     playQueueEventItems(G, playCollectEventItems(G,
       { type: 'mill', who: who, cards: milled, total: milled.length, nonland: nonland }, watchers));
+    playRefreshStatics(G); /* v76: graveyard counts track the mill */
   }
   return milled;
 }
@@ -14557,16 +15317,54 @@ function playNewPerm(G, card) {
        Vehicle's true card rides on baseCard while pm.card is
        the derived creature copy. */
     lore: null, sagaMax: 0, sagaResolved: 0,
-    crewed: false, baseCard: null
+    crewed: false, baseCard: null,
+    /* v76: the layered base P/T values (see playEffPower):
+       cdaP/cdaT — a characteristic-defining "power and toughness
+       are each equal to …" value, recomputed by
+       playRefreshStatics; baseSetP/baseSetT — a continuous
+       base-P/T SETTING from a static ability (Kudo and kin),
+       also recomputed there; equipBaseP/equipBaseT — a base-P/T
+       setting from an attached Equipment or Aura (Wrecking Ball
+       Arm, Darksteel Mutation), recomputed by playRefreshEquip.
+       chosenType — the creature type a "choose a creature type"
+       land picked as it entered (Unclaimed Territory and kin);
+       its restricted mana reads it. */
+    cdaP: null, cdaT: null, baseSetP: null, baseSetT: null,
+    equipBaseP: null, equipBaseT: null, chosenType: null
   };
 }
 
 /* v73: pm.baseP / pm.baseT are a base-power/toughness SETTING
    (Biomass Mutation) — while set they replace the printed
    numbers, and pumps / equipment / statics / counters still
-   apply on top, as the rules have it. Cleared at cleanup. */
-function playEffPower(pm) { return (pm.baseP != null ? pm.baseP : (pm.card.power || 0)) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.staticP || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
-function playEffToughness(pm) { return (pm.baseT != null ? pm.baseT : (pm.card.toughness || 0)) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.staticT || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
+   apply on top, as the rules have it. Cleared at cleanup.
+   v76: the full layer stack the game now applies, in the
+   order the rules apply them — a characteristic-defining
+   value (layer 7a: "power and toughness are each equal to …")
+   at the bottom, then base-P/T SETTINGS (layer 7b), then the
+   +/- modifiers and counters (7c/7d) on top. Three setting
+   slots compete in 7b; with no timestamps tracked, the game
+   applies them in this fixed order (a stated approximation):
+   an until-end-of-turn effect (pm.baseP, resolved last in
+   real time) over a static setting (pm.baseSetP) over an
+   attachment setting (pm.equipBaseP) over the CDA value over
+   the printed numbers. */
+function playBasePower(pm) {
+  if (pm.baseP != null) return pm.baseP;
+  if (pm.baseSetP != null) return pm.baseSetP;
+  if (pm.equipBaseP != null) return pm.equipBaseP;
+  if (pm.cdaP != null) return pm.cdaP;
+  return pm.card.power || 0;
+}
+function playBaseToughness(pm) {
+  if (pm.baseT != null) return pm.baseT;
+  if (pm.baseSetT != null) return pm.baseSetT;
+  if (pm.equipBaseT != null) return pm.equipBaseT;
+  if (pm.cdaT != null) return pm.cdaT;
+  return pm.card.toughness || 0;
+}
+function playEffPower(pm) { return playBasePower(pm) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.staticP || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
+function playEffToughness(pm) { return playBaseToughness(pm) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.staticT || 0) + (pm.counters || 0) - (pm.minusCounters || 0); }
 
 /* Recompute every creature's equipment bonus from the current
    attachments. Called whenever an attachment changes or a permanent
@@ -14577,6 +15375,7 @@ function playRefreshEquip(G) {
     P.battlefield.forEach(pm => {
       if (!pm.card.isCreature) return;
       let p = 0, t = 0;
+      let ebP = null, ebT = null;
       const gk = [], gp = [];
       P.battlefield.forEach(eq => {
         if (eq.attachedTo === pm.id) {
@@ -14590,13 +15389,26 @@ function playRefreshEquip(G) {
             if (ab) { p += ab.p || 0; t += ab.t || 0; }
             const agr = eq.card.auraGrants;
             if (agr) {
+              /* v76: a scaling aura grant re-takes its count
+                 against the host (Strong Back counts the
+                 host's own attachments). */
+              if (agr.scale) { const n = playCountOf(G, who, agr.scale.count, pm); p += agr.scale.p * n; t += agr.scale.t * n; }
+              /* v76: an aura's base-P/T setting on its host. */
+              if (agr.baseSet) { ebP = agr.baseSet.p; ebT = agr.baseSet.t; }
               (agr.keywords || []).forEach(k => { if (gk.indexOf(k) < 0) gk.push(k); });
               (agr.protection || []).forEach(q => { if (gp.indexOf(q) < 0) gp.push(q); });
             }
             return;
           }
           const b = playParseEquipBonus(eq.card);
-          if (b) { p += b.p; t += b.t; }
+          /* v76: a scaling equip bonus re-takes its count
+             (the count's "you" is the Equipment's controller;
+             a counters-on-source count reads the Equipment
+             itself). */
+          if (b) { const n = b.count ? playCountOf(G, who, b.count, eq) : 1; p += b.p * n; t += b.t * n; }
+          /* v76: an Equipment's base-P/T setting on its host. */
+          const ebs = playParseEquipBaseSet(eq.card);
+          if (ebs) { ebP = ebs.p; ebT = ebs.t; }
           /* v67: keyword grants from attached Equipment ride the
              same recompute, so they appear and disappear with the
              attachment itself. */
@@ -14608,6 +15420,9 @@ function playRefreshEquip(G) {
         }
       });
       pm.equipP = p; pm.equipT = t;
+      /* v76: the base-P/T setting an attachment carries, if
+         any (null when no attached card sets a base). */
+      pm.equipBaseP = ebP; pm.equipBaseT = ebT;
       pm.grantedKw = gk; pm.grantedProt = gp;
     });
   });
@@ -14724,11 +15539,74 @@ function playRemovePerm(G, who, pm, dest) {
    the v60 live failure this fixes. Lands are tapped freely as
    before, creature lands included (the engine has never made a
    land wait). */
-function playManaSources(P) {
+function playManaSources(P, ctx) {
   const sources = [];
+  const G = ctx && ctx.G, who = ctx && ctx.who;
+  const foeKey = who === 'you' ? 'ai' : 'you';
   P.battlefield.forEach(pm => {
     if (pm.tapped) return;
     if (pm.card.isLand) {
+      const lm = pm.card.landMana;
+      if (lm && lm.options && lm.options.length) {
+        /* v76: the parsed land-mana options. Context pools
+           (commander identity / Exotic Orchard) resolve here;
+           board-checkable "activate only if" conditions filter
+           options out; the chosen type rides each option copy
+           (the shared card-level option objects are never
+           mutated). Without a game context the pools read as
+           any-colour — the permissive reading headless callers
+           have always assumed. */
+        const chosenType = playLandChosenType(G, who, pm);
+        const opts = [];
+        lm.options.forEach(opt => {
+          if (opt.cond) {
+            if (opt.cond.minLands && P.battlefield.filter(x => x.card.isLand).length < opt.cond.minLands) return;
+            if (opt.cond.controlFilter && !P.battlefield.some(x => playCountFilterMatches(opt.cond.controlFilter, pm, x))) return;
+          }
+          const o = Object.assign({}, opt);
+          /* A colour POOL of 2–4 colours becomes one option per
+             colour (the planner's option = one tap choice, so
+             this models the choice exactly); 5 colours is the
+             any-colour option; 1 colour is a plain mana option. */
+          let poolCols = null;
+          if (o.commanderOnly) {
+            const cz = P.commandZone;
+            const ident = cz && cz.colorIdentity && cz.colorIdentity.length ? cz.colorIdentity : null;
+            delete o.commanderOnly;
+            if (ident) poolCols = ident.slice();
+            else {
+              o.anyColor = true;
+              if (!o.note) o.note = 'This mana can be any colour of your commander’s colour identity — no commander is known here, so any colour was allowed.';
+            }
+          } else if (o.orchard) {
+            const foe = G && G.players[foeKey];
+            const cols = [];
+            if (foe) foe.battlefield.forEach(fpm => {
+              if (!fpm.card.isLand) return;
+              (fpm.card.producedMana || []).forEach(c => { if (c !== 'C' && cols.indexOf(c) < 0) cols.push(c); });
+            });
+            delete o.orchard;
+            if (cols.length) poolCols = cols; else o.anyColor = true;
+          } else if (o.orchardSelf) {
+            const cols = [];
+            P.battlefield.forEach(lpm => {
+              if (!lpm.card.isLand || lpm === pm) return;
+              (lpm.card.producedMana || []).forEach(c => { if (c !== 'C' && cols.indexOf(c) < 0) cols.push(c); });
+            });
+            delete o.orchardSelf;
+            if (cols.length) poolCols = cols; else o.anyColor = true;
+          }
+          if (chosenType) o.chosenType = chosenType;
+          if (poolCols) {
+            if (poolCols.length >= 5) { o.anyColor = true; opts.push(o); }
+            else poolCols.forEach(c => { const oc = Object.assign({}, o); oc.mana = [c]; opts.push(oc); });
+          } else {
+            opts.push(o);
+          }
+        });
+        if (opts.length) sources.push({ pm: pm, options: opts });
+        return;
+      }
       const cols = (pm.card.producedMana && pm.card.producedMana.length) ? pm.card.producedMana : ['C'];
       sources.push({ pm: pm, options: cols.map(c => ({ mana: [c], damage: 0 })) });
     } else if (pm.card.manaAbility && pm.card.manaAbility.length) {
@@ -14737,6 +15615,59 @@ function playManaSources(P) {
     }
   });
   return sources;
+}
+
+/* v76: when a land whose mana depends on a CHOSEN creature
+   type enters, the game picks the controller's most common
+   creature subtype and LOGS the pick (changing it isn't
+   offered; "How it plays" says so). Called from both entry
+   paths: playEnterPermanent and playPlayLand. */
+function playChooseLandTypeOnEnter(G, who, pm) {
+  const card = pm && pm.card;
+  if (!card || !card.isLand || !card.landMana) return;
+  if (!card.landMana.options.some(o => o.chosenType)) return;
+  pm.chosenType = playPickChosenType(G, who);
+  if (pm.chosenType) playLog(G, card.name + ' entered — the game chose ' + pm.chosenType + ' as its creature type (the most common type among ' + G.players[who].name + '’s cards).');
+}
+
+/* v76: the creature type a "choose a creature type" land is
+   set to. Chosen when the land enters (playChooseLandTypeOnEnter
+   logs the pick); this is the lazy fallback for a permanent
+   that arrived some other way — the same pick, memoised on
+   the permanent, no log line. */
+function playLandChosenType(G, who, pm) {
+  if (!pm || !pm.card || !pm.card.landMana) return null;
+  const needs = pm.card.landMana.options.some(o => o.chosenType || (o.restrict && (o.restrict.kind === 'chosenType' || o.restrict.kind === 'abilityChosenType')));
+  if (!needs) return null;
+  if (pm.chosenType) return pm.chosenType;
+  if (!G || !who || !G.players[who]) return null;
+  pm.chosenType = playPickChosenType(G, who);
+  return pm.chosenType;
+}
+
+/* v76: the game's pick for a chosen-type land: the creature
+   subtype appearing on the most of the controller's cards
+   (library + hand + battlefield + graveyard, one count per
+   card per subtype). Deterministic (alphabetical tiebreak) so
+   tests and replays agree. */
+function playPickChosenType(G, who) {
+  const P = G.players[who];
+  const counts = {};
+  const tally = c => {
+    if (!c) return;
+    const tl = String(c.typeLine || '');
+    const dash = tl.indexOf('—');
+    if (dash < 0) return;
+    const subs = tl.slice(dash + 1).toLowerCase().split(/[^a-z]+/).filter(Boolean);
+    const seen = {};
+    subs.forEach(s2 => { if (!seen[s2]) { seen[s2] = 1; counts[s2] = (counts[s2] || 0) + 1; } });
+  };
+  P.library.forEach(tally); P.hand.forEach(tally);
+  P.battlefield.forEach(pm => tally(pm.card));
+  P.graveyard.forEach(tally);
+  let best = null, bestN = -1;
+  Object.keys(counts).sort().forEach(k => { if (counts[k] > bestN) { bestN = counts[k]; best = k; } });
+  return best;
 }
 
 /* Work out how P could pay `cost`, or return null. The plan is
@@ -14752,13 +15683,25 @@ function playManaSources(P) {
    colour last), pay the generic part. Note a real Magic rule the
    planner honours: "any color" mana is coloured mana — it can
    never pay a {C} pip, which needs true colourless. */
-function playPlanPayment(P, cost) {
-  const sources = playManaSources(P);
+function playPlanPayment(P, cost, ctx) {
+  ctx = ctx || {};
+  const sources = playManaSources(P, ctx);
   const used = new Array(sources.length).fill(false);
   const taps = [];
   const pool = []; // mana units already produced by chosen taps ('*' = any colour, WUBRG only)
   let flexGeneric = 0; // v70: generic owed by {2/X} pips settled the generic way (see payPip)
   function unitsOf(opt) { return opt.anyColor ? ['*'] : opt.mana.slice(); }
+  /* v76: a restricted option can only be spent on a payment
+     its restriction names. ctx.payFor says what is being
+     bought ({ kind: 'spell'|'ability'|'other', card,
+     commander }); ctx.ignoreRestrict lifts the rule (the UI
+     uses it to tell "not enough mana" apart from "your mana
+     can't legally pay for this"). No payFor = legacy call =
+     restrictions don't bite, exactly as pre-v76. */
+  function optLegal(opt) {
+    if (!opt.restrict || ctx.ignoreRestrict) return true;
+    return playRestrictLegal(opt.restrict, ctx.payFor, opt.chosenType);
+  }
   function flexScore(opt, opts) {
     if (opt.anyColor) return 90 + (opt.damage ? 100 : 0);
     let score = opt.mana.length; // fewer units wasted = sooner
@@ -14781,6 +15724,7 @@ function playPlanPayment(P, cost) {
     sources.forEach((s, si) => {
       if (used[si]) return;
       s.options.forEach(opt => {
+        if (!optLegal(opt)) return; /* v76: restricted mana can't pay for this */
         const canPay = unitsOf(opt).some(u => opts.indexOf(u) >= 0) ||
           (opt.anyColor && opts.some(c => 'WUBRG'.indexOf(c) >= 0));
         if (canPay) cands.push({ si: si, opt: opt, score: flexScore(opt, opts) });
@@ -14839,7 +15783,7 @@ function playPlanPayment(P, cost) {
     for (let ri = 0; ri < rest.length && genericLeft > 0; ri++) {
       const s = sources[rest[ri]];
       let best = null;
-      s.options.forEach(opt => { if (!best || genericScore(opt) < genericScore(best)) best = opt; });
+      s.options.forEach(opt => { if (!optLegal(opt)) return; if (!best || genericScore(opt) < genericScore(best)) best = opt; });
       if (!best) continue;
       used[rest[ri]] = true;
       taps.push({ pm: s.pm, option: best });
@@ -14848,15 +15792,24 @@ function playPlanPayment(P, cost) {
   }
   if (genericLeft > 0) return null;
   let damage = 0;
-  taps.forEach(t => { damage += (t.option.damage || 0); });
-  return { taps: taps, damage: damage };
+  const notes = [];
+  taps.forEach(t => {
+    damage += (t.option.damage || 0);
+    /* v76: an unmodelled rider on a tapped source is surfaced,
+       never silently dropped — playPayCost logs these. */
+    if (t.option.note) {
+      const line = t.pm.card.name + ': ' + t.option.note;
+      if (notes.indexOf(line) < 0) notes.push(line);
+    }
+  });
+  return { taps: taps, damage: damage, notes: notes };
 }
 
 /* Can P pay `cost` right now? Returns the permanents that would
    be tapped, or null. Pure affordability check (the UI and the AI
    use it to decide what is castable) — nothing is tapped. */
-function playTryPay(P, cost) {
-  const plan = playPlanPayment(P, cost);
+function playTryPay(P, cost, ctx) {
+  const plan = playPlanPayment(P, cost, ctx);
   return plan ? plan.taps.map(t => t.pm) : null;
 }
 
@@ -14865,9 +15818,11 @@ function playTryPay(P, cost) {
    describe the taps for the log (nonland sources are named —
    damage is never silent). Returns { taps, desc, damage } or
    null when the cost cannot be paid. */
-function playPayCost(G, who, cost) {
+function playPayCost(G, who, cost, ctx) {
   const P = G.players[who];
-  const plan = playPlanPayment(P, cost);
+  ctx = ctx || {};
+  if (!ctx.G) ctx = Object.assign({}, ctx, { G: G, who: who });
+  const plan = playPlanPayment(P, cost, ctx);
   if (!plan) return null;
   plan.taps.forEach(t => { t.pm.tapped = true; });
   const rockNames = plan.taps.filter(t => !t.pm.card.isLand).map(t => t.pm.card.name);
@@ -14883,7 +15838,13 @@ function playPayCost(G, who, cost) {
     P.life -= plan.damage;
     const srcNames = plan.taps.filter(t => (t.option.damage || 0) > 0).map(t => t.pm.card.name);
     playLog(G, srcNames.join(' and ') + ' dealt ' + plan.damage + ' damage to ' + P.name + ' for its coloured mana (' + P.life + ' life left).');
+    playRefreshStatics(G); /* v76: life-total counts (Serra Avatar) track payment damage too */
   }
+  /* v76: riders the engine could not model on mana that was
+     actually spent are logged, once per distinct note — the
+     honest behaviour for an unmodelled restriction/rider: the
+     mana flows, the text is flagged for the player to check. */
+  (plan.notes || []).forEach(n => playLog(G, 'Mana note — part of this mana’s text is not auto-run; check it by hand. ' + n));
   return { taps: plan.taps.map(t => t.pm), desc: desc, damage: plan.damage };
 }
 
@@ -14916,6 +15877,7 @@ function playPlayLand(G, who, handIdx, faceIdx) {
   if (et.tapped) pm.tapped = true;
   P.battlefield.push(pm);
   P.landsPlayed++;
+  playChooseLandTypeOnEnter(G, who, pm); /* v76: a chosen-type land gets its type as it is played */
   playLog(G, P.name + ' played ' + landCard.name + (whole ? ' (the land face of ' + card.name + ' — the other face does not happen)' : '') + (et.tapped ? ' (it entered tapped, as printed)' : '') + '.');
   if (et.note) playLog(G, et.note);
   /* v68: landfall — a land entering fires the enters watchers
@@ -14936,6 +15898,10 @@ function playEnterPermanent(G, who, card, target, xValue) {
   const P = G.players[who];
   const pm = playNewPerm(G, card);
   P.battlefield.push(pm);
+  /* v76: a land whose mana depends on a CHOSEN creature type
+     gets its type chosen as it enters (shared with the
+     play-a-land path, which builds its permanent itself). */
+  playChooseLandTypeOnEnter(G, who, pm);
   /* v74: a planeswalker enters with loyalty counters equal to
      its printed loyalty — that number IS its health: combat
      and spell damage remove them, and at 0 the walker dies
@@ -15060,7 +16026,7 @@ function playMaxX(G, who, card, costOverride) {
   cap = Math.min(cap, 20);
   for (let x = cap; x > 0; x--) {
     const cost = { generic: (base.generic || 0) + x * base.x, pips: (base.pips || []).slice(), x: 0 };
-    if (playPlanPayment(P, playReducedCost(G, who, card, cost))) return x;
+    if (playPlanPayment(P, playReducedCost(G, who, card, cost), { G: G, who: who, payFor: { kind: 'spell', card: card } })) return x;
   }
   return 0;
 }
@@ -15155,7 +16121,7 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue) {
      GENERIC part of the cost (never a coloured pip); the
      reduction and its sources are logged, never silent. */
   const effCost = playReducedCost(G, who, castCard, costWithX);
-  const pay = playPayCost(G, who, effCost);
+  const pay = playPayCost(G, who, effCost, { payFor: { kind: 'spell', card: castCard } });
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (castCard.manaCost || 'its cost') + '.' };
   P.hand.splice(handIdx, 1);
   playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one face of ' + card.name + ' — the other face does not happen)' : '') + (hasX ? ' with X = ' + xv : '') + pay.desc + '.');
@@ -15273,7 +16239,7 @@ function playApplyEffect(G, who, card, effect, target) {
      this is the guarantee at resolution time. Damage from a
      source the target has protection from is PREVENTED, not
      fizzled — the spell resolved, the damage just doesn't land. */
-  if (effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump' || effect.kind === 'exile' || effect.kind === 'bounce') {
+  if (effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump' || effect.kind === 'exile' || effect.kind === 'bounce' || effect.kind === 'baseset') {
     playRefreshEquip(G);
     const legal = playTargetLegal(G, who, card, target.player, pm);
     if (!legal.ok) {
@@ -15334,6 +16300,11 @@ function playApplyEffect(G, who, card, effect, target) {
   } else if (effect.kind === 'pump') {
     pm.pumpP += effect.p; pm.pumpT += effect.t;
     playLog(G, pm.card.name + ' gets +' + effect.p + '/+' + effect.t + ' until end of turn.');
+  } else if (effect.kind === 'baseset') {
+    /* v76: a spell's base-P/T setting (Square Up) — the v73
+       pm.baseP slot, cleared at cleanup like any pump. */
+    pm.baseP = effect.p; pm.baseT = effect.t;
+    playLog(G, pm.card.name + ' has base power and toughness ' + effect.p + '/' + effect.t + ' until end of turn.');
   }
 }
 
@@ -15344,6 +16315,10 @@ function playSweepDeaths(G) {
      records from every removal in the sweep process together at
      the end, in APNAP order. */
   G._sweepWatchers = playEventWatchers(G);
+  /* v76: counts are re-taken before any death is judged, so a
+     scaling toughness that just dropped (a land died, life was
+     lost in the damage step) is already reflected here. */
+  playRefreshStatics(G);
   /* v72: the sweep LOOPS until a full pass removes nothing.
      State-based checks use the CURRENT board: when a lord dies,
      playRemovePerm's refresh drops its anthem at once, and the
@@ -15486,7 +16461,7 @@ function playCastCommander(G, who, target, xValue) {
   /* v72: cost reducers apply to a commander cast too (the
      reduction comes off the total, tax included, as printed). */
   const cmdCost = playReducedCost(G, who, card, costWithX);
-  const pay = playPayCost(G, who, cmdCost);
+  const pay = playPayCost(G, who, cmdCost, { payFor: { kind: 'spell', card: card, commander: true } });
   if (pay && cmdCost.reducedBy) playLog(G, 'Its cost was reduced by {' + cmdCost.reducedBy + '} (' + cmdCost.reducedNames.join(', ') + ').');
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') + '.' };
   P.commandZone = null;
@@ -15520,7 +16495,7 @@ function playEquip(G, who, equipPermId, creaturePermId) {
   const cost = playParseEquipCost(eq.card);
   if (!cost) return { ok: false, reason: 'no-equip-cost' };
   if (eq.attachedTo === cr.id) return { ok: false, reason: 'It is already equipped to that creature.' };
-  const pay = playPayCost(G, who, cost);
+  const pay = playPayCost(G, who, cost, { payFor: { kind: 'ability', card: eq.card } });
   if (!pay) return { ok: false, reason: 'Not enough mana to pay the equip cost.' };
   eq.attachedTo = cr.id;
   playRefreshEquip(G);
@@ -15537,7 +16512,7 @@ function playUnequip(G, who, equipPermId) {
   if (eq.attachedTo == null) return { ok: false, reason: 'It is not attached to anything.' };
   const cost = playParseEquipCost(eq.card);
   if (!cost) return { ok: false, reason: 'no-equip-cost' };
-  const pay = playPayCost(G, who, cost);
+  const pay = playPayCost(G, who, cost, { payFor: { kind: 'ability', card: eq.card } });
   if (!pay) return { ok: false, reason: 'Not enough mana to pay the equip cost.' };
   eq.attachedTo = null;
   playRefreshEquip(G);
@@ -15551,6 +16526,39 @@ function playUnequip(G, who, equipPermId) {
 function playPeekTop(G, who, n) {
   const P = G.players[who];
   return P.library.slice(Math.max(0, P.library.length - n)).reverse();
+}
+
+/* v76: finish a pending LOOK-AND-TAKE-A-LAND (Elvish
+   Rejuvenator, Ignis Scientia, the Red XIII shape the v75
+   live check chased). G.pendingLook carries pickLand: true and
+   pickIdx — the index (into playPeekTop's top-first order) of
+   the land the human tapped, or -1 for none. The picked land
+   enters the battlefield TAPPED; every other shown card goes
+   on the bottom of the library (the printed text says "in a
+   random order" — the bottom pile is shuffled here, which the
+   player cannot observe anyway). Taking no land is legal: the
+   printed "you may" is honoured by the Done button. */
+function playApplyLookLand(G) {
+  const pend = G.pendingLook;
+  if (!pend || !pend.pickLand) return false;
+  const P = G.players[pend.player];
+  const shown = playPeekTop(G, pend.player, pend.n);
+  const pick = (pend.pickIdx != null && pend.pickIdx >= 0) ? shown[pend.pickIdx] : null;
+  const taken = pick && pick.isLand ? pick : null;
+  const rest = shown.filter(c => c !== taken);
+  P.library.splice(Math.max(0, P.library.length - shown.length), shown.length);
+  playShuffleArr(rest);
+  P.library = rest.concat(P.library);
+  G.pendingLook = null;
+  if (taken) {
+    const pm = playEnterPermanent(G, pend.player, taken, null);
+    if (pm) pm.tapped = true;
+    playLog(G, P.name + ' put ' + taken.name + ' onto the battlefield tapped from the top of the library; the rest went on the bottom.');
+  } else {
+    playLog(G, P.name + ' put all ' + shown.length + ' looked-at cards on the bottom of the library.');
+  }
+  playResolveStack(G);
+  return true;
 }
 
 /* Finish a pending look/scry: bottomPositions are indices into the
@@ -15889,7 +16897,7 @@ function playCleanup(G) {
 function playDiscard(G, who, handIdx) {
   const P = G.players[who];
   const c = P.hand.splice(handIdx, 1)[0];
-  if (c) { P.graveyard.push(c); playLog(G, P.name + ' discarded ' + c.name + '.'); }
+  if (c) { P.graveyard.push(c); playLog(G, P.name + ' discarded ' + c.name + '.'); playRefreshStatics(G); /* v76: graveyard / hand counts track the discard */ }
 }
 
 function playCheckEnd(G) {
@@ -15941,7 +16949,7 @@ function playAiMain(G, who) {
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
     const cc = playCommanderCost(G, who);
-    if (cc && playTryPayCard(G, who, P.commandZone, cc)) { playCastCommander(G, who, playAiEtbTarget(G, who, P.commandZone)); if (paused()) return; }
+    if (cc && playTryPayCard(G, who, P.commandZone, cc, { kind: 'spell', card: P.commandZone, commander: true })) { playCastCommander(G, who, playAiEtbTarget(G, who, P.commandZone)); if (paused()) return; }
   }
   /* v75: a creature waiting on an adventure in the AI's exile
      is cast from there when the AI can pay for it — before the
@@ -15949,13 +16957,13 @@ function playAiMain(G, who) {
   (G.adventures || []).filter(a => a.who === who && P.exile.indexOf(a.card) >= 0).forEach(a => {
     if (G.winner || paused()) return;
     const cr = a.card.faces ? a.card.faces[0] : a.card;
-    if (playTryPayCard(G, who, cr, cr.cost)) playCastFromExile(G, who, a.card, playAiEtbTarget(G, who, cr));
+    if (playTryPayCard(G, who, cr, cr.cost, { kind: 'spell', card: cr })) playCastFromExile(G, who, a.card, playAiEtbTarget(G, who, cr));
   });
   if (paused()) return;
   let guard = 0;
   while (guard++ < 24 && !G.winner && !paused()) {
     const creatures = P.hand.map((c, i) => ({ c: c, i: i }))
-      .filter(x => x.c.isCreature && playTryPayCard(G, who, x.c, x.c.cost))
+      .filter(x => x.c.isCreature && playTryPayCard(G, who, x.c, x.c.cost, { kind: 'spell', card: x.c }))
       .sort((a, b) => b.c.cmc - a.c.cmc);
     /* v75: the AI always plays an Adventure card as its
        CREATURE (face 0) — it never sends one on an adventure. */
@@ -15964,7 +16972,7 @@ function playAiMain(G, who) {
       .filter(x => (x.c.isArtifact || x.c.isEnchantment || x.c.isPlaneswalker) &&
         /* v70: a split permanent (a Room) is payable if either half is;
            v72: affordability counts the AI's own cost reducers too */
-        (x.c.isSplit ? x.c.faces.some(f => !!playTryPayCard(G, who, f, f.cost)) : !!playTryPayCard(G, who, x.c, x.c.cost)))
+        (x.c.isSplit ? x.c.faces.some(f => !!playTryPayCard(G, who, f, f.cost, { kind: 'spell', card: f })) : !!playTryPayCard(G, who, x.c, x.c.cost, { kind: 'spell', card: x.c })))
       .sort((a, b) => b.c.cmc - a.c.cmc);
     if (perms.length) {
       /* v74: an aura is cast onto its host, not at an ETB
@@ -15978,9 +16986,9 @@ function playAiMain(G, who) {
       /* v70: a split spell is planned by its first PAYABLE half —
          that half's effect is what the branches below judge, and
          playCast's own fallback casts that same half. */
-      let eff = playParseEffect(c), payable = !!playTryPayCard(G, who, c, c.cost);
+      let eff = playParseEffect(c), payable = !!playTryPayCard(G, who, c, c.cost, { kind: 'spell', card: c });
       if (c.isSplit && c.faces) {
-        const fi = c.faces.findIndex(f => !!playTryPayCard(G, who, f, f.cost));
+        const fi = c.faces.findIndex(f => !!playTryPayCard(G, who, f, f.cost, { kind: 'spell', card: f }));
         payable = fi >= 0;
         eff = payable ? playParseEffect(c.faces[fi]) : { kind: 'none' };
       }
@@ -16850,6 +17858,23 @@ function renderPlayLook() {
   if (G && G.pendingMillPick) { box.hidden = false; renderPlayMillPick(box); return; } /* v73 */
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
   const cards = playPeekTop(G, 'you', G.pendingLook.n);
+  /* v76: pickLand mode — the look-and-take-a-land panel. Tap a
+     LAND to choose it for the battlefield (tapped); everything
+     else goes on the bottom when Done is tapped. Non-lands
+     can't be picked and say so on their label. */
+  if (G.pendingLook.pickLand) {
+    box.innerHTML = '<p><strong>' + esc(G.pendingLook.cardName) + '</strong> — the top ' + cards.length + ' cards of your library. ' +
+      'Tap a <strong>land</strong> to put it onto the battlefield tapped; the rest go on the <strong>bottom</strong>. ' +
+      'Done with no land picked puts them all on the bottom.</p>' +
+      '<div class="play-row">' + cards.map((c, i) =>
+        '<button type="button" class="play-tile play-hand-tile' + (G.pendingLook.pickIdx === i ? ' sel' : '') + '" data-pact="look" data-idx="' + i + '">' +
+        playTileArt(c) +
+        '<span class="play-tile-label">' + esc(c.name) + (G.pendingLook.pickIdx === i ? ' · → battlefield (tapped)' : (c.isLand ? ' · land — tap to take it' : ' · not a land')) + '</span></button>'
+      ).join('') + '</div>' +
+      '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="look-done">Done</button></div>';
+    box.hidden = false;
+    return;
+  }
   box.innerHTML = '<p><strong>' + esc(G.pendingLook.cardName) + '</strong> — the top ' + cards.length + ' cards of your library. ' +
     'Tap any you want on the <strong>bottom</strong>; the rest stay on top in this order.</p>' +
     '<div class="play-row">' + cards.map((c, i) =>
@@ -17189,7 +18214,7 @@ function renderPlayActions() {
               '<br><span class="small">' + esc(firstLine || f.typeLine) + '</span></button>';
           }
           const fEff = playParseEffect(f);
-          const fAfford = !!playTryPayCard(G, 'you', f, f.cost); /* v72: reducers count */
+          const fAfford = !!playTryPayCard(G, 'you', f, f.cost, { kind: 'spell', card: f }); /* v72: reducers count; v76: restrictions too */
           return '<button type="button" class="btn ' + (fAfford ? 'btn-accent' : 'btn-ghost') + '" data-pact="btn" data-act="cast-face" data-midx="' + fi + '"' + (fAfford ? '' : ' disabled') + '>' +
             esc(f.name) + (f.manaCost ? ' (' + esc(f.manaCost) + ')' : '') +
             (sc.card.isAdventure && fi === 1 ? ' — ' + (sc.card.isOmen ? 'Omen' : 'Adventure') : '') +
@@ -17245,14 +18270,20 @@ function renderPlayActions() {
            Cast button opens the half-chooser. v74: same for a
            modal double-faced card, whose land face counts as
            affordable while the turn's land play is unused. */
-        const afford = (sel.isSplit || sel.isMdfc || sel.isAdventure) ? sel.faces.some(f => f.isLand ? you.landsPlayed < 1 : !!playTryPayCard(G, 'you', f, f.cost)) : !!playTryPayCard(G, 'you', sel, sel.cost); /* v72: reducers count */
+        const afford = (sel.isSplit || sel.isMdfc || sel.isAdventure) ? sel.faces.some(f => f.isLand ? you.landsPlayed < 1 : !!playTryPayCard(G, 'you', f, f.cost, { kind: 'spell', card: f })) : !!playTryPayCard(G, 'you', sel, sel.cost, { kind: 'spell', card: sel }); /* v72: reducers count; v76: restrictions too */
         html = '<p><strong>' + esc(sel.name) + '</strong> — ' + esc(sel.typeLine) + (sel.manaCost ? ' · ' + esc(sel.manaCost) : '') + '</p><div class="row wrap gap">';
         if (sel.isLand) {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="play-land"' + (you.landsPlayed >= 1 ? ' disabled' : '') + '>Play land</button>';
           if (you.landsPlayed >= 1) html += '<span class="muted small">Already played a land this turn.</span>';
         } else {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford && eff.kind !== 'counter' ? '' : ' disabled') + '>Cast</button>';
-          if (!afford) html += '<span class="muted small">Not enough mana yet.</span>';
+          if (!afford) {
+            /* v76: when the blocker is a mana restriction, say
+               so (and name it) instead of the bare shortage
+               line — the v71 no-silent-dead-button rule. */
+            const whyNot = (sel.isSplit || sel.isMdfc || sel.isAdventure) ? null : playUnpayableReason(G, 'you', sel, sel.cost, { kind: 'spell', card: sel });
+            html += '<span class="muted small">' + esc(whyNot || 'Not enough mana yet.') + '</span>';
+          }
           if (sel.isSplit) html += '<span class="muted small">A split card — you cast ONE half at that half’s own cost; the other half does not happen.</span>';
           if (sel.isMdfc) html += '<span class="muted small">A modal double-faced card — you play ONE face at that face’s own cost (a land face is played as a land); the other face does not happen.</span>';
           if (sel.isAdventure && !sel.isOmen) html += '<span class="muted small">An Adventure card — Cast opens both halves: the creature itself, or the Adventure spell first. After the spell resolves the card waits in exile “on an adventure” and the creature can be cast from there later.</span>';
@@ -17268,7 +18299,7 @@ function renderPlayActions() {
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect">Put back</button></div>';
       } else if (selPm && selPm.card.isEquipment) {
         const cost = playParseEquipCost(selPm.card);
-        const affordEq = cost ? !!playTryPay(you, cost) : false;
+        const affordEq = cost ? !!playTryPay(you, cost, { G: G, who: 'you', payFor: { kind: 'ability', card: selPm.card } }) : false;
         html = '<p><strong>' + esc(selPm.card.name) + '</strong> — Equipment' +
           (selPm.attachedTo != null ? ' (attached)' : ' (unattached)') + '</p><div class="row wrap gap">';
         if (cost) {
@@ -17313,17 +18344,17 @@ function renderPlayActions() {
       }
       if (G.mode === 'commander' && you.commandZone) {
         const cc = playCommanderCost(G, 'you');
-        const affordC = cc ? !!playTryPayCard(G, 'you', you.commandZone, cc) : false; /* v72: reducers count */
+        const affordC = cc ? !!playTryPayCard(G, 'you', you.commandZone, cc, { kind: 'spell', card: you.commandZone, commander: true }) : false; /* v72: reducers count; v76: restrictions too */
         html += '<div class="row wrap gap" style="margin-top:8px;">' +
           '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-commander"' + (affordC ? '' : ' disabled') + '>' +
           '★ Cast commander — ' + esc(you.commandZone.name) + ' (' + esc(you.commandZone.manaCost || 'no cost') + (you.commanderCasts ? ' + tax {' + (2 * you.commanderCasts) + '}' : '') + ')</button>' +
-          (affordC ? '' : '<span class="muted small">Not enough mana yet.</span>') + '</div>';
+          (affordC ? '' : '<span class="muted small">' + esc((cc && playUnpayableReason(G, 'you', you.commandZone, cc, { kind: 'spell', card: you.commandZone, commander: true })) || 'Not enough mana yet.') + '</span>') + '</div>';
       }
       /* v75: creatures waiting on an adventure in your exile
          can be cast from there, at their own cost. */
       (G.adventures || []).filter(a => a.who === 'you' && you.exile.indexOf(a.card) >= 0).forEach(a => {
         const creature = a.card.faces ? a.card.faces[0] : a.card;
-        const affordA = !!playTryPayCard(G, 'you', creature, creature.cost);
+        const affordA = !!playTryPayCard(G, 'you', creature, creature.cost, { kind: 'spell', card: creature });
         html += '<div class="row wrap gap" style="margin-top:8px;">' +
           '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-adventure" data-midx="' + you.exile.indexOf(a.card) + '"' + (affordA ? '' : ' disabled') + '>' +
           '🧭 Cast ' + esc(creature.name) + ' from exile — on an adventure (' + esc(creature.manaCost || 'no cost') + ')</button>' +
@@ -18094,7 +19125,8 @@ function playHandleButton(act, midx, pid, aidx) {
     return;
   }
   if (act === 'look-done') {
-    playApplyLook(G, Array.from(playUI.lookBottom));
+    if (G.pendingLook && G.pendingLook.pickLand) playApplyLookLand(G);
+    else playApplyLook(G, Array.from(playUI.lookBottom));
     playUI.lookBottom = new Set();
     playAfterStack();
     return;
@@ -18224,7 +19256,20 @@ function initPlay() {
     else if (kind === 'zone') playHandleZoneTap(el.getAttribute('data-side'));
     else if (kind === 'look') {
       const i = Number(el.getAttribute('data-idx'));
-      if (playUI.lookBottom.has(i)) playUI.lookBottom.delete(i); else playUI.lookBottom.add(i);
+      const G2 = playUI.game;
+      if (G2 && G2.pendingLook && G2.pendingLook.pickLand) {
+        /* v76: pickLand mode — tapping a LAND chooses it for
+           the battlefield (tapping it again un-chooses it);
+           tapping a non-land says why instead of doing nothing
+           (the v71 rule: a shown control never fails silently). */
+        const shown = playPeekTop(G2, 'you', G2.pendingLook.n);
+        const c = shown[i];
+        if (!c) { /* nothing to pick */ }
+        else if (!c.isLand) showNotice(c.name + ' is not a land — only a land card can be put onto the battlefield this way.', 3500);
+        else G2.pendingLook.pickIdx = (G2.pendingLook.pickIdx === i ? -1 : i);
+      } else {
+        if (playUI.lookBottom.has(i)) playUI.lookBottom.delete(i); else playUI.lookBottom.add(i);
+      }
       renderPlay();
     }
     else if (kind === 'search') {
