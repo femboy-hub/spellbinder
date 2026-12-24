@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v63'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v64'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -10698,8 +10698,7 @@ function playPermTile(pm, side, extraClass, P) {
 function playFieldHtml(P, side) {
   const lands = P.battlefield.filter(pm => pm.card.isLand);
   const others = P.battlefield.filter(pm => !pm.card.isLand);
-  let html = '';
-  if (others.length) html += '<div class="play-row">' + others.map(pm => {
+  const othersRow = others.length ? '<div class="play-row">' + others.map(pm => {
     let cls = '';
     const G = playUI.game;
     if (G && G.step === 'attackers' && side === 'you' && playUI.attackers.has(pm.id)) cls = 'sel';
@@ -10708,8 +10707,17 @@ function playFieldHtml(P, side) {
     if (G && G.step === 'blockers' && side === 'ai' && Object.keys(playUI.blocks).some(bid => playUI.blocks[bid] === pm.id)) cls = 'blocked';
     if (G && (G.step === 'main1' || G.step === 'main2') && side === 'you' && playUI.selPerm === pm.id) cls = 'sel';
     return playPermTile(pm, side, cls, P);
-  }).join('') + '</div>';
-  if (lands.length) html += '<div class="play-row play-lands">' + lands.map(pm => playPermTile(pm, side, '', P)).join('') + '</div>';
+  }).join('') + '</div>' : '';
+  const landsRow = lands.length ? '<div class="play-row play-lands">' + lands.map(pm => playPermTile(pm, side, '', P)).join('') + '</div>' : '';
+  /* v64: presentation order mirrors a real duel across the table.
+     The opponent's half shows their lands at the BACK (top, furthest
+     from the divider) and their creatures on the front line (just
+     above the divider); your half shows your creatures on the front
+     line (just below the divider) and your lands behind them. The
+     two creature rows face each other across the divider. Only the
+     render order changes — the permanents and game state are the
+     same objects either way. */
+  const html = side === 'ai' ? landsRow + othersRow : othersRow + landsRow;
   return html || '<p class="muted small play-none">Nothing on the battlefield yet.</p>';
 }
 

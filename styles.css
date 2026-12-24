@@ -680,7 +680,7 @@ body.play-locked { height: 100%; }
 #page-play.play-active .play-bar-main { padding: .22rem .45rem; }
 #page-play.play-active .play-life { font-size: .98rem; }
 #page-play.play-active .play-zone { flex: 0 0 auto; margin: .1rem 0; }
-#page-play.play-active #play-ai-field, #page-play.play-active #play-you-field { flex: 1 1 0; min-height: 0; overflow-y: auto; margin-bottom: .1rem; }
+#page-play.play-active #play-ai-field, #page-play.play-active #play-you-field { flex: 1 1 0; min-height: 0; overflow-y: auto; margin-bottom: 0; }
 #page-play.play-active #play-hand { position: relative; z-index: 2; flex: 0 1 auto; min-height: 0; max-height: 30dvh; overflow-y: auto; margin-bottom: .1rem; }
 #page-play.play-active #play-look { flex: 0 1 auto; min-height: 0; max-height: 30dvh; overflow-y: auto; margin: .2rem 0; }
 #page-play.play-active .play-actions { position: relative; z-index: 1; flex: 0 1 auto; min-height: 0; margin: .2rem 0; padding: .3rem .45rem; max-height: 22dvh; overflow-y: auto; }
@@ -703,3 +703,34 @@ body.play-locked { height: 100%; }
 #page-play.play-active .play-actions p { margin-bottom: .3rem; }
 #page-play.play-active .play-topbar { gap: .35rem; }
 #page-play.play-active .play-row { gap: .35rem; margin-bottom: .35rem; }
+
+/* Play v64 — Arena-style facing board (Jakson: "my cards kind of
+   combine with where the enemy's cards are and it's hard to tell
+   who's are who's… make it similar to the actual MTG app where my
+   cards are facing their cards and their cards are facing me").
+   The board is two unmistakable halves split by a labelled
+   BATTLEFIELD divider that no card row crosses: the opponent's
+   half across the top (their bar + command zone anchored with it,
+   their lands at the back, their creatures on the front line) and
+   your half across the bottom (your creatures on the front line
+   facing theirs, your lands behind them, your command zone + bar
+   anchored with your side, above your hand). Each half carries its
+   own tint — opponent warm/red (from --danger), you the theme
+   accent — so ownership reads at a glance. The rgba line is the
+   fallback for engines without color-mix; the color-mix line wins
+   where supported, so member themes (Trans Pastel included) tint
+   from their own palette. Nothing here rotates a card: names and
+   power/toughness stay upright and legible on both sides; the only
+   "facing" cue beyond position + tint is a soft shadow gathering
+   on the divider edge of each tile's art (bottom edge for the
+   opponent's tiles, top edge for yours) — purely cosmetic. */
+.play-half { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .3rem .4rem; box-sizing: border-box; }
+.play-half-ai { background: rgba(229, 83, 75, .07); background: color-mix(in srgb, var(--danger) 8%, transparent); border-color: rgba(229, 83, 75, .35); border-color: color-mix(in srgb, var(--danger) 32%, transparent); }
+.play-half-you { background: rgba(201, 162, 39, .07); background: color-mix(in srgb, var(--accent) 8%, transparent); border-color: rgba(201, 162, 39, .35); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
+.play-divider { display: flex; align-items: center; gap: .55rem; margin: .3rem 0; }
+.play-divider::before, .play-divider::after { content: ''; flex: 1 1 auto; height: 2px; border-radius: 1px; background: var(--accent); opacity: .5; }
+.play-divider-label { font-size: .68rem; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; color: var(--accent); white-space: nowrap; }
+#page-play.play-active .play-half { flex: 1 1 0; min-height: 0; }
+#page-play.play-active .play-divider { flex: 0 0 auto; margin: .15rem 0; }
+#page-play.play-active #play-half-ai .play-tile-art::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(to bottom, transparent 65%, rgba(0, 0, 0, .22)); }
+#page-play.play-active #play-half-you .play-tile-art::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(to top, transparent 65%, rgba(0, 0, 0, .22)); }
