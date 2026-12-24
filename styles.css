@@ -191,6 +191,14 @@ input:focus, select:focus, textarea:focus {
 @media (max-width: 620px) {
   :root { --header-h: 50px; }
   .header-name { display: none; }
+  /* v63: Play moved to the front tab bar, so six entries now share
+     the row — tabs get slightly tighter padding/type at phone
+     widths so Binders / Look up / Trades / Decks / Play / ⋯ More
+     stay on one row down to ~384px wide. Below that the tab bar's
+     wrap drops ⋯ More to a second row (never sideways scrolling,
+     nothing cut off). */
+  .tabbar { gap: .25rem; }
+  .tab { padding: .28rem .46rem; font-size: .78rem; }
   .app-header { padding-top: .5rem; padding-bottom: .5rem; }
   .header-user { gap: .35rem; }
   .header-user .btn { padding: .32rem .5rem; font-size: .85rem; }
@@ -580,6 +588,14 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
    come from the member theme variables like the rest of the app
    (Trans Pastel included). */
 .play-deck-row { display: flex; gap: .6rem; align-items: flex-start; padding: .55rem .7rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: .5rem; }
+/* v63: on the setup screen each deck that has a commander shows
+   the commander's picture (small fixed-shape thumb — the same
+   playTileArt box as the game tiles, so it never collapses while
+   the image loads) next to its name, so the deck's commander is
+   visible at a glance before picking. */
+.play-deck-cmdr { display: flex; align-items: center; gap: .45rem; margin-top: .35rem; }
+.play-cmdr-thumb { width: 40px; flex: 0 0 auto; }
+.play-cmdr-thumb .play-tile-artname { font-size: .42rem; padding: .08rem; }
 .play-bar { margin: .6rem 0 .3rem; }
 .play-bar-main { display: flex; flex-wrap: wrap; gap: .4rem .8rem; align-items: baseline; width: 100%; text-align: left; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .5rem .7rem; color: var(--text); }
 .play-bar-name { font-weight: 700; }
@@ -605,6 +621,17 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 .play-topbar { display: flex; align-items: center; gap: .5rem; }
 .play-quit-btn { flex: 0 0 auto; white-space: nowrap; }
 .play-hand-tile { width: 88px; }
+/* v63: the hand is a WRAPPED GRID, never a sideways strip (Jakson:
+   "I don't want your hand to be sideways"). Every hand card is
+   visible at once, upright, in rows that wrap within the board's
+   width; renderPlay sets --htw from playHandTileWidth so the tiles
+   shrink as the hand grows and the whole grid fits the hand zone.
+   This container is the same element on the keep/mulligan screen
+   and in-game, so both get the grid. The battlefields (.play-row),
+   command zones (.play-zone) and the look panel (.play-row) already
+   wrap the same way — the hand was the only non-wrapping strip. */
+#play-hand { display: flex; flex-wrap: wrap; gap: .45rem; align-content: flex-start; }
+#play-hand .play-none { flex: 1 1 100%; }
 .play-none { padding: .3rem 0; }
 .play-mid { display: flex; flex-wrap: wrap; gap: .3rem .8rem; justify-content: space-between; font-size: .8rem; color: var(--muted); border-top: 1px dashed var(--border); border-bottom: 1px dashed var(--border); padding: .35rem 0; margin: .4rem 0; }
 .play-turn { color: var(--text); font-weight: 700; }
@@ -650,17 +677,29 @@ body.play-locked { height: 100%; }
 #page-play.play-active #play-topbar { flex: 0 0 auto; margin-bottom: .1rem; }
 #page-play.play-active .play-mid { flex: 1 1 auto; min-width: 0; margin: 0; padding: .1rem 0; border-top: 0; border-bottom: 0; font-size: .78rem; }
 #page-play.play-active .play-bar { flex: 0 0 auto; margin: .15rem 0 .1rem; }
-#page-play.play-active .play-bar-main { padding: .3rem .5rem; }
-#page-play.play-active .play-life { font-size: 1.05rem; }
+#page-play.play-active .play-bar-main { padding: .22rem .45rem; }
+#page-play.play-active .play-life { font-size: .98rem; }
 #page-play.play-active .play-zone { flex: 0 0 auto; margin: .1rem 0; }
 #page-play.play-active #play-ai-field, #page-play.play-active #play-you-field { flex: 1 1 0; min-height: 0; overflow-y: auto; margin-bottom: .1rem; }
-#page-play.play-active #play-hand { position: relative; z-index: 2; flex: 0 1 auto; min-height: 0; max-height: 26dvh; overflow-y: auto; margin-bottom: .1rem; }
+#page-play.play-active #play-hand { position: relative; z-index: 2; flex: 0 1 auto; min-height: 0; max-height: 30dvh; overflow-y: auto; margin-bottom: .1rem; }
 #page-play.play-active #play-look { flex: 0 1 auto; min-height: 0; max-height: 30dvh; overflow-y: auto; margin: .2rem 0; }
-#page-play.play-active .play-actions { position: relative; z-index: 1; flex: 0 1 auto; min-height: 0; margin: .2rem 0; padding: .4rem .55rem; max-height: 22dvh; overflow-y: auto; }
-#page-play.play-active .play-log { flex: 0 0 46px; max-height: 46px; overflow-y: auto; font-size: .78rem; padding: .3rem .5rem; }
-#page-play.play-active .play-tile { width: clamp(38px, 9.5dvh, 56px); }
-#page-play.play-active .play-lands .play-tile { width: clamp(30px, 7.5dvh, 44px); }
-#page-play.play-active .play-hand-tile { width: clamp(46px, 12.5dvh, 68px); }
+#page-play.play-active .play-actions { position: relative; z-index: 1; flex: 0 1 auto; min-height: 0; margin: .2rem 0; padding: .3rem .45rem; max-height: 22dvh; overflow-y: auto; }
+#page-play.play-active .play-log { flex: 0 0 40px; max-height: 40px; overflow-y: auto; font-size: .78rem; padding: .3rem .5rem; }
+#page-play.play-active .play-tile { width: clamp(38px, 9.5dvh, 60px); }
+#page-play.play-active .play-lands .play-tile { width: clamp(30px, 7.5dvh, 48px); }
+#page-play.play-active .play-hand-tile { width: var(--htw, clamp(46px, 12.5dvh, 68px)); }
 #page-play.play-active .play-zone-tile { width: clamp(34px, 8.5dvh, 46px); }
 #page-play.play-active .play-tile-label { padding: .12rem .2rem; }
 #page-play.play-active .play-zone-tile .play-tile-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Play v63 — compact chrome (Jakson: make the buttons smaller so
+   there's more room for the cards). Scoped to the active game board
+   only; the rest of the app keeps the standard .btn. Primary action
+   buttons keep a 32px minimum hit height so they stay comfortably
+   tappable; the space saved goes to the card areas (hand zone grew
+   26dvh -> 30dvh, battlefield tile maxima grew 56px -> 60px and
+   lands 44px -> 48px above). */
+#page-play.play-active .btn { padding: .3rem .55rem; font-size: .85rem; min-height: 32px; box-shadow: none; }
+#page-play.play-active .play-actions p { margin-bottom: .3rem; }
+#page-play.play-active .play-topbar { gap: .35rem; }
+#page-play.play-active .play-row { gap: .35rem; margin-bottom: .35rem; }

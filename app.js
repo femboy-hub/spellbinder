@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v62'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v63'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -371,7 +371,7 @@ function showPage(name) {
   });
   // The ⋯ More button lights up when one of its pages is showing.
   const moreBtn = $('#tab-more');
-  if (moreBtn) moreBtn.classList.toggle('active', ['spares', 'members', 'profile', 'play'].includes(name));
+  if (moreBtn) moreBtn.classList.toggle('active', ['spares', 'members', 'profile'].includes(name));
   window.scrollTo({ top: 0 });
 }
 
@@ -10281,6 +10281,31 @@ function playAiFinishTurn(G) {
     playStartTurn(G, 'you');
   }
 }
+
+/* v63: hand-grid tile sizing — pure arithmetic (no DOM) so the
+   harness can prove the fit. The hand is a wrapped grid, never a
+   sideways strip: given the hand size n, the board's inner width
+   and the hand zone's height budget (px), and the tile label's
+   height allowance, return the tile width that lays all n cards
+   out in at most 3 wrapped rows with every card visible — the
+   largest width (fewest rows) whose tiles fit BOTH the width per
+   column and the height per row, clamped to [34, 68]. If no row
+   count fits at 34px the minimum is returned and the hand zone's
+   internal vertical scroll remains as a last-resort safety valve
+   (it can never scroll sideways: the grid wraps). */
+function playHandTileWidth(n, innerW, handH, labelH) {
+  const GAP = 7, MINW = 34, MAXW = 68;
+  if (!n || n < 1 || !(innerW > 60) || !(handH > 40)) return MAXW;
+  let best = 0;
+  for (let rows = 1; rows <= 3; rows++) {
+    const cols = Math.ceil(n / rows);
+    const wCols = (innerW - (cols - 1) * GAP) / cols;
+    const wRows = ((handH - (rows - 1) * GAP) / rows - labelH) * 63 / 88;
+    const w = Math.min(wCols, wRows, MAXW);
+    if (w >= MINW && w > best) best = w;
+  }
+  return best ? Math.floor(best) : MINW;
+}
 /* PLAY-ENGINE-END */
 
 /* PLAY-UI-BEGIN — deck building (reads only) + rendering + input.
@@ -10290,7 +10315,7 @@ function playAiFinishTurn(G) {
 const playUI = {
   game: null, selHand: -1, attackers: new Set(), blocks: {},
   selBlocker: null, pendingCast: null, deckSizeNote: '', busy: false,
-  selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}
+  selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {}
 };
 
 /* The practice opponent's commander in Commander mode: one simple
@@ -10469,23 +10494,52 @@ async function loadPlaySetup() {
     if (error) throw error;
     const counts = {};
     playUI.deckCommanders = {};
+    playUI.deckCommanderCards = {};
     if ((decks || []).length) {
       const { data: dc } = await sb.from('deck_cards')
-        .select('deck_id, quantity, board').eq('owner_id', state.user.id);
+        .select('deck_id, quantity, board, scryfall_id').eq('owner_id', state.user.id);
+      const cmdrIds = {};
       (dc || []).forEach(c => {
         if (c.board === 'main' || c.board === 'commander') counts[c.deck_id] = (counts[c.deck_id] || 0) + (c.quantity || 1);
-        if (c.board === 'commander') playUI.deckCommanders[c.deck_id] = (playUI.deckCommanders[c.deck_id] || 0) + (c.quantity || 1);
+        if (c.board === 'commander') {
+          playUI.deckCommanders[c.deck_id] = (playUI.deckCommanders[c.deck_id] || 0) + (c.quantity || 1);
+          if (c.scryfall_id) (cmdrIds[c.deck_id] = cmdrIds[c.deck_id] || []).push(c.scryfall_id);
+        }
       });
+      /* v63: resolve the commander-board cards (the same cards the
+         v61 deck builder puts in the command zone) so the setup row
+         can show the commander's picture and name. Best-effort: if
+         a commander can't be fetched, the row falls back to the
+         plain "(has a commander)" note below. */
+      const allCmdrIds = Object.keys(cmdrIds).reduce((a, k) => a.concat(cmdrIds[k]), []);
+      if (allCmdrIds.length) {
+        try {
+          const byId = await playFetchByIds(allCmdrIds);
+          Object.keys(cmdrIds).forEach(deckId => {
+            const cards = cmdrIds[deckId].map(id => byId[id]).filter(Boolean).map(r => playNormalizeCard(r));
+            if (cards.length) playUI.deckCommanderCards[deckId] = cards;
+          });
+        } catch (e) { /* setup still renders with the fallback note */ }
+      }
     }
     let html = '';
     (decks || []).forEach((d, i) => {
       const n = counts[d.id] || 0;
+      const cmdrs = playUI.deckCommanderCards[d.id] || [];
+      let cmdrHtml = '';
+      if (cmdrs.length) {
+        cmdrHtml = '<span class="play-deck-cmdr">' +
+          cmdrs.slice(0, 2).map(c => '<span class="play-tile play-cmdr-thumb">' + playTileArt(c) + '</span>').join('') +
+          '<span>Commander: <strong>' + cmdrs.slice(0, 2).map(c => esc(c.name)).join(' & ') + '</strong></span></span>';
+      } else if (playUI.deckCommanders[d.id]) {
+        cmdrHtml = ' <span class="muted">(has a commander)</span>';
+      }
       html += '<label class="play-deck-row">' +
         '<input type="radio" name="play-deck-choice" value="' + esc(d.id) + '"' + (i === 0 ? ' checked' : '') + '>' +
         '<span><strong>' + esc(d.name) + '</strong> — ' + n + ' cards' +
-        (playUI.deckCommanders[d.id] ? ' <span class="muted">(has a commander)</span>' : '') +
         (n < 20 ? ' <span class="muted">(too small to play — a game needs at least 20)</span>' : '') +
         (n > 0 && n < 60 ? ' <span class="muted">(plays as a ' + n + '-card deck)</span>' : '') +
+        cmdrHtml +
         '</span></label>';
     });
     html += '<label class="play-deck-row">' +
@@ -10723,6 +10777,13 @@ function renderPlay() {
      log once at start (see playStartGame). */
   $('#play-mid').innerHTML = '<span class="play-turn">Turn ' + G.turn + ' — ' + (G.step === 'over' ? 'game over' : (G.active === 'you' ? 'your turn' : 'Practice AI’s turn')) + '</span>';
   const hand = $('#play-hand');
+  /* v63: the hand is a wrapped grid — size its tiles from the hand
+     count and the live viewport so every card stays visible at
+     once (see playHandTileWidth). The hand zone's height budget
+     matches its CSS max-height (30dvh). */
+  hand.style.setProperty('--htw', playHandTileWidth(
+    you.hand.length, Math.max(200, window.innerWidth - 16),
+    Math.round(window.innerHeight * 0.30), 38) + 'px');
   hand.innerHTML = you.hand.map((c, i) => {
     const cls = (i === playUI.selHand) ? 'sel' : '';
     return '<button type="button" class="play-tile play-hand-tile ' + cls + '" data-pact="hand" data-idx="' + i + '">' +
@@ -11125,6 +11186,10 @@ function initPlay() {
     }
     else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'));
   });
+  /* v63: if the phone rotates or the viewport changes mid-game,
+     re-render so the hand grid re-fits (renderPlay is idempotent —
+     it is already called after every game action). */
+  window.addEventListener('resize', () => { if (playUI.game) renderPlay(); });
   $('#play-start').addEventListener('click', playStartGame);
   $('#play-quit').addEventListener('click', playQuitGame);
   $('#play-zoom-close').addEventListener('click', () => { $('#play-zoom').hidden = true; });
