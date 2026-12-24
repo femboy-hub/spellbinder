@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v80'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v81'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -10173,6 +10173,28 @@ function playTotemSave(G, who, pm) {
   return true;
 }
 
+/* v81: regeneration — the other destruction replacement. If
+   the creature has a regeneration SHIELD (pm.regenShields,
+   placed by a "regenerate …" effect or ability and removed
+   at cleanup), the next destruction is replaced instead: tap
+   the creature, remove it from combat, remove all damage
+   from it, and consume ONE shield (multiple shields stack as
+   separate instances, each replacing one destruction).
+   Consulted by exactly the same two destruction paths as
+   totem armor — the death sweep's damage deaths and the
+   destroy effect — and, like totem armor, a 0-toughness death
+   is NOT destruction and never reaches here. Returns true
+   when a shield saved the creature. */
+function playRegenSave(G, who, pm) {
+  if (!pm || !(pm.regenShields > 0)) return false;
+  pm.regenShields -= 1;
+  pm.tapped = true;
+  pm.attacking = false;
+  pm.damage = 0; pm.dtDamage = 0; pm.indestructibleNoted = false;
+  playLog(G, pm.card.name + ' regenerated — instead of being destroyed it taps, is removed from combat, and all damage is removed from it (' + pm.regenShields + ' regeneration shield' + (pm.regenShields === 1 ? '' : 's') + ' left).');
+  return true;
+}
+
 /* ================= v75 (Play abilities batch 10): SAGAS,
    VEHICLES + CREW, and ADVENTURE cards =================
    The three remaining card structures Jakson's precons run:
@@ -12188,7 +12210,7 @@ function playParseEffect(card) {
      rider treatment proliferate / investigate get. v80: a
      surveil clause can be a spell's whole job too (Consider),
      with the same draw rider ("Surveil 1. Draw a card."). */
-  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil')) {
+  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate')) {
     const restTxt = text.slice(first.length).trim();
     const drawM = (clauseEff.kind === 'divided' || clauseEff.kind === 'surveil') ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
     if (drawM) clauseEff.after = [{ kind: 'draw', n: playNumWord(drawM[1]) || 1 }];
@@ -12374,6 +12396,13 @@ function playParseEtb(card) {
      through the look panel in bin mode, like scry's panel. */
   m = s.match(/\bsurveil (\d+|one|two|three|four|five)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'surveil', n: n }); }
+  /* v81: face-down enters triggers (Cryptic Coat's cloak, a
+     manifest-dread ETB) resolve through the shared resolver
+     like every other keyword action. */
+  if (/\bmanifest dread\b/i.test(s)) effects.push({ kind: 'manifestdread' });
+  else if (/\bmanifest the top card of your library\b/i.test(s)) effects.push({ kind: 'manifest', from: 'library' });
+  if (/\bcloak the top card of your library\b/i.test(s)) effects.push({ kind: 'cloak', from: 'library' });
+  if (/\bcloak a card from your hand\b/i.test(s)) effects.push({ kind: 'cloak', from: 'hand' });
   m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'draw', n: n }); }
   m = s.match(/gain (\d+) life/i);
@@ -12514,7 +12543,7 @@ function playParseEtb(card) {
   if (!/choose one/i.test(s)) {
     const effPart = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
     const clauses = effPart.split(/\s*,\s*|\s+and\s+/).map(x => x.trim()).filter(Boolean);
-    const OWNED = /(look at the top|scry \d|surveil \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power|explores|amass|incubate|discover)/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above; v79: explore / amass / incubate / discover are owned by the v79 patterns above; v80: surveil is owned by the ETB pattern above */
+    const OWNED = /(look at the top|scry \d|surveil \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power|explores|amass|incubate|discover|manifest|cloak)/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above; v79: explore / amass / incubate / discover are owned by the v79 patterns above; v80: surveil is owned by the ETB pattern above; v81: manifest / cloak are owned by the v81 patterns above */
     clauses.forEach(cl => {
       if (OWNED.test(cl)) return;
       if (/^(if|unless|where|as long as)\b/i.test(cl)) return;
@@ -12631,6 +12660,32 @@ function playParseTriggerEffectText(clause) {
      one line, exactly as the v79 keyword actions did. */
   m = s.match(/\bsurveil (\d+|one|two|three|four|five)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'surveil', n: n }); }
+  /* v81: the face-down keyword actions join the vocabulary —
+     manifest (the top card of your library), manifest dread
+     (look at the top two, one to the graveyard, manifest the
+     other) and cloak (from the library, or a card from your
+     hand). Only the plain "your library / your hand" shapes
+     are claimed: cloaking another player's library card
+     (Etrata) and the look-and-cloak spells (Hide in Plain
+     Sight) stay manual, named in "How it plays". */
+  m = s.match(/\bmanifest dread\b/i);
+  if (m) take(m, { kind: 'manifestdread' });
+  m = s.match(/\bmanifest the top card of your library\b/i);
+  if (m) take(m, { kind: 'manifest', from: 'library' });
+  m = s.match(/\bcloak the top card of your library\b/i);
+  if (m) take(m, { kind: 'cloak', from: 'library' });
+  m = s.match(/\bcloak a card from your hand\b/i);
+  if (m) take(m, { kind: 'cloak', from: 'hand' });
+  /* v81: regeneration — a shield on the creature that replaces
+     the next destruction (see playRegenSave). The self form,
+     the targeted form, and "each creature you control". The
+     destroy parser's "It can't be regenerated." rider never
+     reaches this pattern (it is consumed as a non-rider long
+     before, and "regenerated" does not match "regenerate "). */
+  m = s.match(/\bregenerate each creature you control\b/i);
+  if (m) take(m, { kind: 'regenerate', target: 'eachYours' });
+  m = s.match(/\bregenerate (target creature|this creature|it)\b/i);
+  if (m) take(m, { kind: 'regenerate', target: m[1].toLowerCase() === 'target creature' ? 'creature' : 'self' });
   m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'draw', n: n }); }
   m = s.match(/gain (\d+) life/i);
@@ -12670,6 +12725,14 @@ function playParseTriggerEffectText(clause) {
   if (m) take(m, { kind: 'gainlife', amount: parseInt(m[1], 10), who: 'each' });
   m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
+  /* v81: group counters join the shared vocabulary (the ETB
+     parser has claimed them since v72 and the resolver runs
+     them for any item; the gap was only here — it is what
+     Camellia, the Seedmiser's forage ability was waiting on). */
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on each ([a-z ]+?)(?=\.|,|$)/i);
+  if (m) { const n = playNumWord(m[1]); const grp = n ? playParseGroupPhrase(m[2].trim()) : null; if (n && grp) take(m, { kind: 'counters-each', n: n, group: grp }); }
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) -1\/-1 counters? on each ([a-z ]+?)(?=\.|,|$)/i);
+  if (m) { const n = playNumWord(m[1]); const grp = n ? playParseGroupPhrase(m[2].trim()) : null; if (n && grp) take(m, { kind: 'counters-minus-each', n: n, group: grp }); }
   /* v68 additions (batch 4) — the event-trigger framework shares
      this vocabulary: group damage, -1/-1 counters, pump until end
      of turn, lose life, mill, sacrifice-this, discard. */
@@ -13826,11 +13889,18 @@ function playApplyDiscard(G, handIdx) {
     (pend.connives || []).forEach(cv => {
       const discarded = (pend.cards || []).slice(cv.from, cv.from + cv.n);
       const nonland = discarded.filter(c => !c.isLand).length;
-      if (!nonland) { playLog(G, cv.label + ': only land was discarded for the connive — no +1/+1 counter.'); return; }
+      /* v81 (item 0): the settle line NAMES the discarded
+         card(s) and states the outcome with its reason, so a
+         counter claim can be settled from the log alone. The
+         v80 live check reported a +1/+1 counter on a LAND
+         discard that this code never placed (traced correct
+         end-to-end; the checker's claim was not quoted from
+         the log — a misread. §87a pins the full click path). */
+      if (!nonland) { playLog(G, cv.label + ': ' + discarded.map(c => c.name).join(', ') + (discarded.length === 1 ? ' was a land' : ' were all lands') + ' — so no +1/+1 counter for the conniving creature.'); return; }
       const pm = cv.permId != null ? G.players[cv.who].battlefield.find(x => x.id === cv.permId) : null;
       if (!pm) { playLog(G, cv.label + ': ' + nonland + ' nonland card' + (nonland > 1 ? 's were' : ' was') + ' discarded, but the conniving creature is gone — no counter.'); return; }
       pm.counters += nonland;
-      playLog(G, cv.label + ': ' + pm.card.name + ' got ' + nonland + ' +1/+1 counter' + (nonland > 1 ? 's' : '') + ' from conniving.');
+      playLog(G, cv.label + ': ' + discarded.filter(c => !c.isLand).map(c => c.name).join(', ') + (nonland > 1 ? ' were not lands' : ' was not a land') + ' — so ' + pm.card.name + ' got ' + nonland + ' +1/+1 counter' + (nonland > 1 ? 's' : '') + ' from conniving (' + pm.counters + ' total).');
     });
     /* v80: the discard instruction is complete — its watchers
        go on the stack now and drain with everything else
@@ -13868,6 +13938,11 @@ function playEffectNeedsTarget(e) {
      incubate, discover and a token's own transform never do. */
   if (e.kind === 'grantkw') return !e.self;
   if (e.kind === 'explore') return e.target === 'creature';
+  /* v81: a targeted regeneration names its creature at cast /
+     trigger time like any targeted effect; the self and
+     each-yours forms need no target. Manifest, cloak and
+     manifest dread never target. */
+  if (e.kind === 'regenerate') return e.target === 'creature';
   if (e.kind === 'multi') return (e.effects || []).some(playEffectNeedsTarget);
   return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump' || e.kind === 'baseset') && e.target === 'creature';
 }
@@ -13933,6 +14008,11 @@ function playDescribeEffect(e) {
   if (e.kind === 'incubate') return 'incubate ' + (e.n != null ? e.n : 'X') + (e.times > 1 ? ' twice' : '') + ' (create an Incubator token with that many +1/+1 counters; {2} transforms it into a 0/0 Phyrexian creature)';
   if (e.kind === 'discover') return 'discover ' + (e.n != null ? e.n : 'X') + ' (exile from the top until a nonland card with mana value ' + (e.n != null ? e.n : 'X') + ' or less — cast it free or put it into your hand)';
   if (e.kind === 'transform-self') return 'transform this token (it becomes a 0/0 Phyrexian artifact creature — its counters stay on it)';
+  /* v81 kinds */
+  if (e.kind === 'manifest') return 'manifest the top card of your library (put it onto the battlefield face down as a 2/2 creature)';
+  if (e.kind === 'cloak') return e.from === 'hand' ? 'cloak a card from your hand (face down as a 2/2 creature with ward {2})' : 'cloak the top card of your library (face down as a 2/2 creature with ward {2})';
+  if (e.kind === 'manifestdread') return 'manifest dread (look at the top two cards of your library: one goes to your graveyard, the other is manifested face down)';
+  if (e.kind === 'regenerate') return e.target === 'eachYours' ? 'regenerate each creature you control (each gains a shield that replaces its next destruction this turn)' : e.target === 'creature' ? 'regenerate target creature (it gains a shield that replaces its next destruction this turn)' : 'regenerate this creature (it gains a shield that replaces its next destruction this turn)';
   if (e.kind === 'multi') return (e.effects || []).map(playDescribeEffect).join(', then ');
   return 'an effect';
 }
@@ -14614,11 +14694,14 @@ function playResolveConnive(G, item, e) {
       if (c) discarded.push(c);
     }
     const nonland = discarded.filter(c => !c.isLand).length;
-    if (!nonland) { playLog(G, item.label + ': only land was discarded — no +1/+1 counter.'); return; }
+    /* v81 (item 0): name the discarded card(s) and the reason,
+       exactly like the human settle — a counter claim must be
+       settleable from the log alone. */
+    if (!nonland) { playLog(G, item.label + ': ' + discarded.map(c => c.name).join(', ') + (discarded.length === 1 ? ' was a land' : ' were all lands') + ' — so no +1/+1 counter for ' + (conniver ? conniver.card.name : 'the conniving creature') + '.'); return; }
     const pm = conniver ? P.battlefield.find(x => x.id === conniver.id) : null;
     if (!pm) { playLog(G, item.label + ': ' + nonland + ' nonland card' + (nonland > 1 ? 's were' : ' was') + ' discarded, but the conniving creature is gone — no counter.'); return; }
     pm.counters += nonland;
-    playLog(G, item.label + ': ' + pm.card.name + ' got ' + nonland + ' +1/+1 counter' + (nonland > 1 ? 's' : '') + ' from conniving.');
+    playLog(G, item.label + ': ' + discarded.filter(c => !c.isLand).map(c => c.name).join(', ') + (nonland > 1 ? ' were not lands' : ' was not a land') + ' — so ' + pm.card.name + ' got ' + nonland + ' +1/+1 counter' + (nonland > 1 ? 's' : '') + ' from conniving (' + pm.counters + ' total).');
   }
 }
 
@@ -15327,6 +15410,61 @@ function playResolveTriggerEffects(G, item) {
       } else {
         playAiSurveil(G, item.who, e.n, item.label);
       }
+    } else if (e.kind === 'manifest') {
+      /* v81: manifest the top card of the controller's
+         library, face down (playManifestCard). */
+      playResolveManifestTop(G, item, false);
+    } else if (e.kind === 'cloak') {
+      /* v81: cloak — from the library like manifest (with
+         ward {2}), or a card from the controller's hand: the
+         human picks through G.pendingManifest (the drain
+         pauses on it); the AI cloaks its most expensive
+         creature card, else its first card (a stated
+         heuristic — a face-down 2/2 is worth most when the
+         card underneath can turn into something big). */
+      if (e.from === 'hand') {
+        if (item.who === 'you') {
+          if (!P.hand.length) { playLog(G, item.label + ': your hand is empty — there is nothing to cloak.'); }
+          else {
+            G.pendingManifest = { player: 'you', label: item.label };
+            playLog(G, item.label + ' — tap a card in your hand to cloak it face down.');
+          }
+        } else if (P.hand.length) {
+          let pick = 0;
+          P.hand.forEach((c, i) => { if (c.isCreature && (P.hand[pick].cmc || 0) < (c.cmc || 0)) pick = i; });
+          const card = P.hand.splice(pick, 1)[0];
+          playManifestCard(G, 'ai', card, true, item.label);
+        } else {
+          playLog(G, item.label + ': the Practice AI’s hand is empty — there is nothing to cloak.');
+        }
+      } else {
+        playResolveManifestTop(G, item, true);
+      }
+    } else if (e.kind === 'manifestdread') {
+      /* v81: manifest dread (playResolveManifestDread — the
+         human's bin choice pauses on G.pendingDread). */
+      playResolveManifestDread(G, item);
+    } else if (e.kind === 'regenerate') {
+      /* v81: place regeneration shields (playRegenSave spends
+         them). The self form shields the source; the targeted
+         form shields the chosen creature (target legality was
+         checked when the target was collected, like the other
+         targeted effects); each-yours shields the whole team. */
+      if (e.target === 'eachYours') {
+        const mine = P.battlefield.filter(x => x.card.isCreature);
+        mine.forEach(x => { x.regenShields = (x.regenShields || 0) + 1; });
+        playLog(G, item.label + ': each of ' + P.name + '’s ' + mine.length + ' creature' + (mine.length === 1 ? '' : 's') + ' gains a regeneration shield until end of turn.');
+      } else {
+        const tgt = e.target === 'creature'
+          ? (item.target && item.target.kind === 'perm' ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null)
+          : P.battlefield.find(x => x.id === item.sourcePermId);
+        if (tgt && tgt.card.isCreature) {
+          tgt.regenShields = (tgt.regenShields || 0) + 1;
+          playLog(G, item.label + ': ' + tgt.card.name + ' gains a regeneration shield until end of turn (' + tgt.regenShields + ' total).');
+        } else {
+          playLog(G, item.label + ' fizzled — the creature it would regenerate is gone.');
+        }
+      }
     } else if (e.kind === 'lookland') {
       /* v76: look at the top N, MAY put a land from among them
          onto the battlefield tapped, rest on the bottom. The
@@ -15796,7 +15934,7 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover'].indexOf(effect.kind) >= 0) {
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate'].indexOf(effect.kind) >= 0) {
     /* v77: fight / bite / connive / divided resolve through the
        shared resolver like every other effect kind. A LINKED
        spell (multi) resolves its two halves in printed order
@@ -15891,6 +16029,10 @@ function playResolveStack(G) {
     }
     G.stack.pop();
     if (G.pendingStackTarget === item) G.pendingStackTarget = null;
+    /* v81: ward {2} on a cloaked face-down permanent — the
+       item's controller pays, or the item is countered before
+       it can resolve (playWardCheck). */
+    if (!playWardCheck(G, item)) continue;
     playResolveStackItem(G, item);
     if (G.pendingStackTarget) return 'target';
     if (G.pendingGravePick) return 'gravepick'; /* v72 */
@@ -15899,6 +16041,8 @@ function playResolveStack(G) {
     if (G.pendingDivide) return 'divide'; /* v77 */
     if (G.pendingSiege) return 'siege'; /* v78 */
     if (G.pendingDiscover) return 'discover'; /* v79 */
+    if (G.pendingManifest) return 'manifest'; /* v81 */
+    if (G.pendingDread) return 'dread'; /* v81 */
     if (G.pendingLook) return 'look';
     if (G.pendingDiscard) return 'discard'; /* v68 */
     if (G.pendingSearch) return 'search'; /* v69 */
@@ -16002,7 +16146,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -16011,7 +16155,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingDiscover || G.pendingManifest || G.pendingDread);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -16056,7 +16200,7 @@ function playDrawStep(G, who) {
        itself) and drain with them. */
     playProcessEvents(G);
     playFireStepTriggers(G, 'draw');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { G.beginPaused = 'main1'; return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { G.beginPaused = 'main1'; return; }
   }
   G.beginPaused = null;
   if (!G.winner) {
@@ -16080,7 +16224,7 @@ function playDrawStep(G, who) {
    playContinueBeginTurn picks it back up. */
 function playPrecombatPaused(G) {
   return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch ||
-    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide || G.pendingSiege);
+    G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread);
 }
 function playFirePrecombatMain(G, who) {
   if (G.winner) return;
@@ -16228,6 +16372,218 @@ function playMakePhyrexianTokenCard() {
   };
 }
 
+/* ================= v81 (Play abilities batch 16): FACE-DOWN
+   STATE (manifest / cloak), FORAGE, REGENERATION =============
+   Regeneration's shield lives with totem armor above
+   (playRegenSave); this section carries the face-down state
+   and the forage cost helpers.
+
+   A face-down permanent is a 2/2 creature with no name, no
+   text and no types beyond Creature — ward {2} if it was
+   cloaked. The engine models it exactly like a crewed
+   Vehicle: pm.card is a SYNTHETIC face-down card and the real
+   card rides on pm.faceDownCard, so every system that reads
+   pm.card (combat, statics, targeting, the death sweep) sees
+   the 2/2, and the real card is restored when the permanent
+   turns face up or leaves the battlefield (playRemovePerm
+   reveals it — the card arrives in its new zone face up).
+   The game LOG never names a face-down card: the opponent's
+   view and the log agree. The controller's own knowledge is
+   the UI's business (their tiles and zoom say what is
+   underneath); the AI "knows" its own face-down cards the
+   same way. */
+
+/* The synthetic card a face-down permanent wears. */
+function playMakeFaceDownCard(cloaked) {
+  return {
+    name: 'Face-down creature', manaCost: '', cost: { generic: 0, pips: [], x: 0 }, cmc: 0,
+    typeLine: 'Creature',
+    oracleText: cloaked
+      ? '(A face-down creature — a 2/2 with ward {2}. Its controller may turn it face up any time for its mana cost if the card underneath is a creature card.)'
+      : '(A face-down creature — a 2/2. Its controller may turn it face up any time for its mana cost if the card underneath is a creature card.)',
+    power: 2, toughness: 2, image: '', imageLarge: '', colors: [],
+    isLand: false, isCreature: true, isLegendary: false, isEquipment: false,
+    isArtifact: false, isEnchantment: false, isInstant: false, isSorcery: false,
+    isPlaneswalker: false, producedMana: null, isToken: false, entersTapped: null, manaAbility: null,
+    firstStrike: false, doubleStrike: false,
+    keywords: [], protection: [],
+    equipGrants: { keywords: [], protection: [] }, statics: [], faceDownShape: true
+  };
+}
+
+/* Put `card` onto who's battlefield face down (manifest when
+   cloaked is false, cloak when true) and fire the enters
+   event — watchers see a nameless 2/2 creature entering,
+   which is what the rules say they see. The log does NOT
+   name the card. */
+function playManifestCard(G, who, card, cloaked, label) {
+  const P = G.players[who];
+  const pm = playNewPerm(G, playMakeFaceDownCard(cloaked));
+  pm.faceDown = true;
+  pm.faceDownCard = card;
+  pm.cloaked = !!cloaked;
+  const watchers = playEventWatchers(G);
+  P.battlefield.push(pm);
+  playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: who, pm: pm, card: pm.card }, watchers));
+  playLog(G, (label ? label + ': ' : '') + P.name + (cloaked ? ' cloaked a card' : ' manifested the top card of their library') +
+    ' — it enters face down as a 2/2 creature' + (cloaked ? ' with ward {2}' : '') + '. (Its identity stays hidden until it turns face up or leaves the battlefield.)');
+  playRefreshStatics(G);
+  return pm;
+}
+
+/* Resolve a manifest / cloak effect from the library: the
+   top card (the library's LAST element). */
+function playResolveManifestTop(G, item, cloaked) {
+  const P = G.players[item.who];
+  const top = P.library[P.library.length - 1];
+  if (!top) {
+    playLog(G, item.label + ': ' + P.name + '’s library is empty — there is nothing to ' + (cloaked ? 'cloak' : 'manifest') + '.');
+    return;
+  }
+  P.library.pop();
+  playManifestCard(G, item.who, top, cloaked, item.label);
+}
+
+/* The human picked a hand card for a cloak-from-hand effect:
+   it goes onto the battlefield face down. Mirrors
+   playApplyDiscard's contract (engine only; the UI handler
+   re-renders / continues the turn flow). */
+function playApplyManifestPick(G, handIdx) {
+  const pend = G.pendingManifest;
+  if (!pend) return false;
+  const P = G.players[pend.player];
+  if (handIdx < 0 || handIdx >= P.hand.length) return false;
+  const card = P.hand.splice(handIdx, 1)[0];
+  G.pendingManifest = null;
+  playManifestCard(G, pend.player, card, true, pend.label);
+  playProcessEvents(G);
+  playResolveStack(G);
+  return true;
+}
+
+/* Manifest dread: look at the top two cards of the library;
+   one goes to the graveyard, the other is manifested. The
+   human chooses through G.pendingDread (playApplyDread); the
+   AI bins the lower-mana-value card and manifests the other
+   (a stated heuristic — the bigger card is worth more face
+   down, and binning the cheap one loses less). With one card
+   it is simply manifested; with none, nothing happens. */
+function playResolveManifestDread(G, item) {
+  const P = G.players[item.who];
+  const cards = [];
+  if (P.library.length) cards.push(P.library.pop());
+  if (P.library.length) cards.push(P.library.pop());
+  if (!cards.length) { playLog(G, item.label + ': ' + P.name + '’s library is empty — manifest dread does nothing.'); return; }
+  if (cards.length === 1) { playManifestCard(G, item.who, cards[0], false, item.label); return; }
+  if (item.who === 'you') {
+    G.pendingDread = { player: 'you', cards: cards, label: item.label };
+    playLog(G, item.label + ': manifest dread — choose which of the top two cards goes to your graveyard; the other is manifested face down.');
+    return;
+  }
+  const bin = (cards[0].cmc || 0) <= (cards[1].cmc || 0) ? cards[0] : cards[1];
+  const keep = bin === cards[0] ? cards[1] : cards[0];
+  P.graveyard.push(bin);
+  playLog(G, item.label + ': the Practice AI put ' + bin.name + ' into its graveyard for manifest dread.');
+  playManifestCard(G, item.who, keep, false, item.label);
+}
+
+/* The human chose which dread card goes to the graveyard:
+   bin it (face up — the graveyard is public) and manifest
+   the other. */
+function playApplyDread(G, binIdx) {
+  const pend = G.pendingDread;
+  if (!pend) return false;
+  const P = G.players[pend.player];
+  const bin = pend.cards[binIdx];
+  const keep = pend.cards[1 - binIdx];
+  if (!bin || !keep) return false;
+  G.pendingDread = null;
+  P.graveyard.push(bin);
+  playLog(G, pend.label + ': ' + bin.name + ' went to the graveyard for manifest dread.');
+  playManifestCard(G, pend.player, keep, false, pend.label);
+  playProcessEvents(G);
+  playResolveStack(G);
+  return true;
+}
+
+/* Turn a face-down permanent face up — a SPECIAL ACTION that
+   does not use the stack (the real rule): its controller pays
+   the real card's mana cost, and only if the card underneath
+   is a creature card. Nothing about the permanent resets: its
+   counters, damage, tapped state and summoning sickness all
+   stay exactly as they were, and NO enters-the-battlefield
+   ability triggers (it never left). A card with X in its cost
+   is not auto-run (X would have to be chosen, and the printed
+   rule for turning face up does not choose one here). */
+function playTurnFaceUp(G, who, permId) {
+  const P = G.players[who];
+  const pm = P.battlefield.find(x => x.id === permId);
+  if (!pm || !pm.faceDown || !pm.faceDownCard) return { ok: false, reason: 'That permanent is not face down.' };
+  const real = pm.faceDownCard;
+  if (!real.isCreature) return { ok: false, reason: 'The card underneath is ' + real.name + ' — not a creature card, so it cannot be turned face up. It stays face down.' };
+  if (real.cost && real.cost.x > 0) return { ok: false, reason: real.name + ' has X in its mana cost — turning it face up is not auto-run; resolve it manually from the card text.' };
+  /* the payment kind is 'other': turning face up is neither
+     casting a spell nor activating an ability, so restricted
+     mana (v76) can never pay for it. */
+  const pay = playPayCost(G, who, real.cost, { payFor: { kind: 'other', card: real } });
+  if (!pay) return { ok: false, reason: 'Not enough mana to turn ' + real.name + ' face up — it costs ' + (real.manaCost || '{0}') + '.' };
+  pm.card = real;
+  pm.faceDown = false;
+  pm.faceDownCard = null;
+  pm.cloaked = false;
+  playLog(G, P.name + ' turned a face-down creature face up — it was ' + real.name + ' all along (' + pay.desc + '). Turning face up does not use the stack and does not trigger enters-the-battlefield abilities.');
+  playRefreshEquip(G);
+  playRefreshStatics(G);
+  return { ok: true };
+}
+
+/* v81: ward {2} on a CLOAKED face-down permanent. When a
+   spell or ability an opponent controls targets it, that
+   spell or ability is countered unless its controller pays
+   {2}. The check sits in the stack drain, just before the
+   item resolves (the engine's one choke point for every
+   targeted spell, ability and trigger): the controller pays
+   from their untapped sources, or the item is countered —
+   a countered SPELL goes to its owner's graveyard, a
+   countered ability or trigger simply stops. A manifested
+   (uncloaked) permanent has no ward. Returns false when the
+   item was countered by ward. */
+function playWardCheck(G, item) {
+  const targets = [];
+  if (item.target && item.target.kind === 'perm') targets.push(item.target);
+  if (item.target2 && item.target2.kind === 'perm') targets.push(item.target2);
+  for (let ti = 0; ti < targets.length; ti++) {
+    const t = targets[ti];
+    if (t.player === item.who) continue;
+    const owner = G.players[t.player];
+    const pm = owner ? owner.battlefield.find(x => x.id === t.permId) : null;
+    if (!pm || !pm.faceDown || !pm.cloaked) continue;
+    const pay = playPayCost(G, item.who, { generic: 2, pips: [], x: 0 }, { payFor: { kind: 'other' } });
+    if (pay) {
+      playLog(G, G.players[item.who].name + ' paid {2} for the cloaked creature’s ward — ' + item.label + ' resolves.');
+      continue;
+    }
+    playLog(G, item.label + ' was countered by the cloaked creature’s ward {2} — ' + G.players[item.who].name + ' could not pay it.');
+    if (item.kind === 'spell') {
+      const c = item.wholeCard || item.card;
+      if (c) G.players[item.who].graveyard.push(c);
+    }
+    return false;
+  }
+  return true;
+}
+
+/* v81: forage cost helpers. To forage is to exile three
+   cards from your graveyard OR sacrifice a Food. */
+function playCardIsFood(card) {
+  if (!card) return false;
+  const sub = String(card.typeLine || '').split('—')[1] || '';
+  return /(^|\s)Food(\s|$)/.test(sub);
+}
+function playCanForage(P) {
+  return P.graveyard.length >= 3 || P.battlefield.some(pm => playCardIsFood(pm.card));
+}
+
 /* Equipment: the equip cost is the first "Equip {…}" symbol run in
    the text; anything fancier (Equip—pay life, equip to a subtype
    with a different cost…) returns null and stays manual. */
@@ -16339,7 +16695,7 @@ const PLAY_SAC_NOUNS = { creature: 'isCreature', artifact: 'isArtifact', enchant
 function playParseActivatedCost(costText) {
   const raw = String(costText || '').replace(/\s+/g, ' ').trim();
   if (!raw || /\{Q\}/i.test(raw)) return null; // the untap symbol stays manual (v80: {E} is claimed below — energy is a payable cost now)
-  const out = { manaCost: null, manaText: '', tapCost: false, sacrifice: null, discard: 0, payLife: 0, removeCounters: null, energy: 0, parts: [] };
+  const out = { manaCost: null, manaText: '', tapCost: false, sacrifice: null, discard: 0, payLife: 0, removeCounters: null, energy: 0, forage: false, parts: [] };
   const chunks = raw.split(/,\s*/).map(s => s.trim()).filter(Boolean);
   if (!chunks.length) return null;
   for (let ci = 0; ci < chunks.length; ci++) {
@@ -16412,6 +16768,17 @@ function playParseActivatedCost(costText) {
       if (!n) return null;
       out.removeCounters = { n: n };
       out.parts.push('Remove ' + (n === 1 ? 'a' : n) + ' +1/+1 counter' + (n === 1 ? '' : 's'));
+      continue;
+    }
+    /* v81: forage as an additional cost chunk (Camellia, the
+       Seedmiser's "{2}, Forage: …"). Paying it is a CHOICE —
+       sacrifice a Food or exile three cards from your
+       graveyard — collected by playActivateAbility like every
+       other multi-part cost; an unpayable forage means the
+       ability is never offered (playActivatedOptions). */
+    if (/^forage$/i.test(c)) {
+      out.forage = true;
+      out.parts.push('Forage');
       continue;
     }
     /* v80: the word form of an energy cost — "Pay {E}{E}"
@@ -16580,6 +16947,10 @@ function playActivatedOptions(G, who, pm, ctx, opts2) {
          the energy gate lifted, proving energy is the ONLY
          blocker before the shortfall is shown on the button. */
       if (ab.energy && !(opts2 && opts2.ignoreEnergy) && playGetPlayerCounter(P, 'energy') < ab.energy) return false;
+      /* v81: a forage cost is offered only when at least one
+         way to pay it exists — a Food to sacrifice, or three
+         cards in the graveyard to exile. */
+      if (ab.forage && !playCanForage(P)) return false;
       if (ab.removeCounters && (pm.counters || 0) < ab.removeCounters.n) return false;
       /* v74: a −N loyalty ability needs N loyalty on the walker
          to pay (a +N or 0 ability is always payable). */
@@ -16643,6 +17014,28 @@ function playActivateAbility(G, who, permId, idx, opts) {
     return { ok: false, reason: pm.card.name + '’s ability costs ' + ab.energy + ' energy — ' + (who === 'you' ? 'you have' : P.name + ' has') + ' ' + playGetPlayerCounter(P, 'energy') + '.' };
   if (ab.removeCounters && (pm.counters || 0) < ab.removeCounters.n)
     return { ok: false, reason: pm.card.name + ' does not have ' + ab.removeCounters.n + ' +1/+1 counter' + (ab.removeCounters.n > 1 ? 's' : '') + ' to remove.' };
+  /* v81: forage — validate the chosen way to pay BEFORE
+     anything is paid, like every other cost part. opts picks
+     the way: forageMode 'food' (with forageFoodId) or 'exile'
+     (with forageGraveIdxs, three graveyard indices). With no
+     choice supplied (the AI, headless callers) the default is
+     a Food if one is controlled, else the three most recent
+     graveyard cards. */
+  let forageFood = null, forageExile = null;
+  if (ab.forage) {
+    const mode = opts.forageMode || (P.battlefield.some(x => playCardIsFood(x.card)) ? 'food' : 'exile');
+    if (mode === 'food') {
+      forageFood = opts.forageFoodId != null ? P.battlefield.find(x => x.id === opts.forageFoodId) : P.battlefield.find(x => playCardIsFood(x.card));
+      if (!forageFood || !playCardIsFood(forageFood.card))
+        return { ok: false, reason: 'Foraging that way needs a Food to sacrifice — ' + (who === 'you' ? 'you do' : P.name + ' does') + ' not control one.' };
+    } else {
+      let idxs = (opts.forageGraveIdxs || []).slice();
+      if (!idxs.length) idxs = P.graveyard.map((c, i) => i).slice(-3);
+      if (idxs.length !== 3 || new Set(idxs).size !== 3 || idxs.some(i => !P.graveyard[i]))
+        return { ok: false, reason: 'Foraging that way needs three cards in the graveyard to exile.' };
+      forageExile = idxs;
+    }
+  }
   /* v74: a −N loyalty cost needs the loyalty on the walker
      before anything is paid (validated again here, like every
      other cost part). */
@@ -16695,6 +17088,25 @@ function playActivateAbility(G, who, permId, idx, opts) {
        victim is the permanent itself there). */
     playSacrifice(G, who, victim);
     playLog(G, P.name + ' sacrificed ' + vname + ' to pay for ' + pm.card.name + '’s ability.');
+  }
+  /* v81: pay the forage, now that the mana payment has
+     succeeded — a refused activation never forages. The Food
+     route is a real sacrifice through the funnel (a "whenever
+     you sacrifice a Food" watcher sees it, as the rules have
+     it); the exile route moves the three chosen graveyard
+     cards to exile. */
+  if (forageFood) {
+    const fname = forageFood.card.name;
+    playSacrifice(G, who, forageFood);
+    playLog(G, P.name + ' foraged — sacrificed ' + fname + ' to pay for ' + pm.card.name + '’s ability.');
+  }
+  if (forageExile) {
+    const names = forageExile.slice().sort((a, b) => b - a).map(i => {
+      const c = P.graveyard.splice(i, 1)[0];
+      P.exile.push(c);
+      return c.name;
+    });
+    playLog(G, P.name + ' foraged — exiled ' + names.join(', ') + ' from the graveyard to pay for ' + pm.card.name + '’s ability.');
   }
   if (ab.oncePerTurn) { pm.abUsed = pm.abUsed || {}; pm.abUsed[idx] = playTurnStamp(G); }
   if (!G.stack) G.stack = [];
@@ -16943,7 +17355,7 @@ function playFireRadTrigger(G, who) {
   G.stack.push(item);
   playLog(G, 'On the stack: ' + item.label + ' (' + rad + ' rad counter' + (rad === 1 ? '' : 's') + ' — mill ' + rad + ', then lose 1 life and remove a rad counter for each nonland card milled).');
   playResolveStack(G);
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) {
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) {
     G.beginPaused = 'rad';
   }
 }
@@ -16979,6 +17391,10 @@ function playNewGame(youCards, aiCards, opts) {
     /* v78: a defeated Siege of the human's waiting on the
        cast-the-back-face-or-not answer. */
     pendingSiege: null,
+    /* v81: a cloak-from-hand waiting on the human's hand pick,
+       and a manifest dread waiting on the human's choice of
+       which of the top two cards goes to the graveyard. */
+    pendingManifest: null, pendingDread: null,
     /* v75: Adventure cards waiting in exile — { who, card }
        entries; the card itself sits in that player's exile. */
     adventures: []
@@ -17039,7 +17455,7 @@ function playStartTurn(G, who) {
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { G.beginPaused = 'draw'; return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { G.beginPaused = 'draw'; return; }
   playDrawStep(G, who);
 }
 
@@ -17103,7 +17519,16 @@ function playNewPerm(G, card) {
        bookkeeping: 0 = the front face is up. A cast back face
        is a new permanent built from the face card itself, so
        nothing ever flips in place. */
-    defense: null, protector: null, faceUp: 0
+    defense: null, protector: null, faceUp: 0,
+    /* v81: face-down state (manifest / cloak). While faceDown
+       is set, pm.card is the synthetic 2/2 face-down card and
+       the REAL card rides on faceDownCard — the same swap
+       pattern as a crewed Vehicle's baseCard. cloaked marks a
+       card put face down by cloak (it has ward {2}; a
+       manifested one does not). regenShields counts the
+       regeneration shields on the permanent (each replaces
+       ONE destruction; all are removed at cleanup). */
+    faceDown: false, faceDownCard: null, cloaked: false, regenShields: 0
   };
 }
 
@@ -17268,6 +17693,18 @@ function playRemovePerm(G, who, pm, dest) {
      collected against the crewed creature first, which is what
      the rules say those triggers see). */
   if (pm.crewed && pm.baseCard) { pm.card = pm.baseCard; pm.baseCard = null; pm.crewed = false; }
+  /* v81: a face-down permanent that leaves the battlefield is
+     revealed as it goes — the real card is restored BEFORE the
+     zone move below, so the graveyard / exile / hand / command
+     zone receives the true card, face up (the leaves / dies
+     records above were collected against the face-down 2/2,
+     which is what those triggers see, exactly like the crewed
+     Vehicle above). */
+  if (pm.faceDown && pm.faceDownCard) {
+    const real = pm.faceDownCard;
+    pm.card = real; pm.faceDown = false; pm.faceDownCard = null; pm.cloaked = false;
+    playLog(G, 'The face-down creature was ' + real.name + ' all along — it leaves the battlefield face up.');
+  }
   P.battlefield = P.battlefield.filter(x => x !== pm);
   if (pm.isCommander) {
     P.commandZone = pm.card;
@@ -18115,6 +18552,8 @@ function playApplyEffect(G, who, card, effect, target) {
     }
     /* v74: totem armor — the aura is destroyed instead. */
     if (pm.card.isCreature && playTotemSave(G, target.player, pm)) return;
+    /* v81: regeneration — a shield replaces the destruction. */
+    if (pm.card.isCreature && playRegenSave(G, target.player, pm)) return;
     playRemovePerm(G, target.player, pm, 'graveyard');
     playLog(G, pm.card.name + ' was destroyed.');
   } else if (effect.kind === 'exile') {
@@ -18267,6 +18706,10 @@ function playSweepDeaths(G) {
              (a 0-toughness death is not destruction and never
              reaches this check). */
           if (tough > 0 && playTotemSave(G, who, pm)) { removedAny = true; return; }
+          /* v81: regeneration replaces destruction by damage
+             too — one shield per death, so a second lethal hit
+             in the same turn still kills. */
+          if (tough > 0 && playRegenSave(G, who, pm)) { removedAny = true; return; }
           playLog(G, pm.card.name + ' died (' + dmg + ' damage marked' + (dt >= 1 && dmg < tough ? ' — deathtouch makes any amount lethal' : '') + ').');
           playRemovePerm(G, who, pm, 'graveyard');
           removedAny = true;
@@ -18934,6 +19377,7 @@ function playCleanup(G) {
   ['you', 'ai'].forEach(who => {
     G.players[who].battlefield.forEach(pm => {
       pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; pm.dtDamage = 0; pm.indestructibleNoted = false; pm.baseP = null; pm.baseT = null; pm.tempKw = null; /* v73: base P/T settings end with the turn; v79: until-end-of-turn keyword grants end too */
+      pm.regenShields = 0; /* v81: regeneration shields last until end of turn, no longer */
       /* v75: a crewed Vehicle stops being a creature at
          cleanup — its true card comes back. */
       if (pm.crewed && pm.baseCard) { pm.card = pm.baseCard; pm.baseCard = null; pm.crewed = false; }
@@ -19056,7 +19500,7 @@ function playAiMain(G, who) {
      staged turn flow resumes it when the stack settles — it never
      plays on through a pending human decision. */
   const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice ||
-    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege); /* v69 pauses join the list; v72 adds the grave pick */
+    G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread); /* v69 pauses join the list; v72 adds the grave pick */
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
@@ -19070,6 +19514,19 @@ function playAiMain(G, who) {
     if (G.winner || paused()) return;
     const cr = a.card.faces ? a.card.faces[0] : a.card;
     if (playTryPayCard(G, who, cr, cr.cost, { kind: 'spell', card: cr })) playCastFromExile(G, who, a.card, playAiEtbTarget(G, who, cr));
+  });
+  if (paused()) return;
+  /* v81: the AI turns its face-down creatures face up when it
+     can pay and the real creature is worth more face-up than
+     a vanilla 2/2 — printed power + toughness of 5 or more, or
+     any printed keyword (a stated heuristic). Turning face up
+     does not use the stack, so it simply happens here. */
+  P.battlefield.filter(pm => pm.faceDown && pm.faceDownCard).forEach(pm => {
+    if (G.winner || paused()) return;
+    const real = pm.faceDownCard;
+    if (!real.isCreature || (real.cost && real.cost.x > 0)) return;
+    const worth = (parseInt(real.power, 10) || 0) + (parseInt(real.toughness, 10) || 0);
+    if (worth >= 5 || (real.keywords || []).length > 0) playTurnFaceUp(G, who, pm.id);
   });
   if (paused()) return;
   let guard = 0;
@@ -19378,7 +19835,7 @@ function playAiRunTurn(G) {
     playAiMain(G, 'ai');
     if (G.winner) { G.aiStage = null; return 'done'; }
     /* v68: the AI's main can pause on a human event trigger now. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) return 'paused';
     if (playBeginCombat(G)) return 'paused';
     G.aiStage = 'attack';
   }
@@ -19411,7 +19868,7 @@ function playAiFinishTurn(G) {
     playAiMain(G, 'ai');
     /* v68: the second main can pause on a human event trigger;
        resuming re-enters here and goes straight to the end step. */
-    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege)) { G.aiMain2Paused = true; return 'paused'; }
+    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread)) { G.aiMain2Paused = true; return 'paused'; }
     if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   } else if (!G.winner && G.aiMain2Paused) {
     G.aiMain2Paused = false;
@@ -19891,6 +20348,13 @@ function playTileLabel(pm, P) {
   if (P && pm.attachedToPlayer) s += ' · on ' + (pm.attachedToPlayer === 'you' ? 'you' : 'the Practice AI');
   if (P && c.isCreature && P.battlefield.some(x => x.attachedTo === pm.id && x.card.isEquipment)) s += ' · equipped';
   if (P && c.isCreature && P.battlefield.some(x => x.attachedTo === pm.id && x.card.isAura)) s += ' · enchanted';
+  /* v81: a regeneration shield rides the label like damage
+     does — it is the creature's visible "will not die next
+     time" state. A face-down permanent's label is just the
+     synthetic card's name (the identity stays hidden on the
+     tile for BOTH players — the controller's knowledge lives
+     in the selected-permanent panel, not the shared board). */
+  if (pm.regenShields) s += ' · regen shield' + (pm.regenShields > 1 ? ' ×' + pm.regenShields : '');
   if (pm.tapped) s += ' · tapped';
   if (pm.damage) s += ' · ' + pm.damage + ' dmg';
   if (pm.sick && c.isCreature) s += ' · sick';
@@ -20041,6 +20505,7 @@ function renderPlayLook() {
   if (G && G.pendingDivide) { box.hidden = false; renderPlayDivide(box); return; } /* v77 */
   if (G && G.pendingSiege) { box.hidden = false; renderPlaySiege(box); return; } /* v78 */
   if (G && G.pendingDiscover) { box.hidden = false; renderPlayDiscover(box); return; } /* v79 */
+  if (G && G.pendingDread) { box.hidden = false; renderPlayDread(box); return; } /* v81 */
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
   /* v79: the explore choice — the revealed nonland card is on
      top of the library and its creature already has its
@@ -20219,6 +20684,20 @@ function renderPlayDiscover(box) {
   box.hidden = false;
 }
 
+/* v81: the manifest dread choice — you LOOK at the top two
+   cards (they are shown to you, as the rule says), tap the
+   one that goes to your graveyard, and the other is
+   manifested face down. */
+function renderPlayDread(box) {
+  const G = playUI.game, pend = G.pendingDread;
+  box.innerHTML = '<p><strong>' + esc(pend.label) + '</strong> — manifest dread. You look at the top two cards of your library: ' +
+    pend.cards.map((c, i) => '<strong>' + esc(c.name) + '</strong>').join(' and ') +
+    '. Tap the one to put into your <strong>graveyard</strong> — the other is manifested face down as a 2/2 creature.</p>' +
+    '<div class="play-actions">' + pend.cards.map((c, i) =>
+      '<button type="button" class="btn" data-pact="btn" data-act="dread-bin" data-midx="' + i + '">Put ' + esc(c.name) + ' in the graveyard</button>').join('') + '</div>';
+  box.hidden = false;
+}
+
 /* v73: The Wise Mothman's mill pick — an instruction panel; the
    picks themselves are taps on creatures, routed by
    playHandlePermTap while G.pendingMillPick stands ("up to X
@@ -20319,7 +20798,8 @@ function playFinishPendingAbility() {
   if (!G || !pa) return;
   playUI.pendingAbility = null;
   const res = playActivateAbility(G, 'you', pa.permId, pa.idx, {
-    target: pa.target || null, target2: pa.target2 || null, sacPermId: pa.sacPermId, discardIdxs: pa.discardIdxs || [] /* v77: target2 for two-target fight abilities */
+    target: pa.target || null, target2: pa.target2 || null, sacPermId: pa.sacPermId, discardIdxs: pa.discardIdxs || [], /* v77: target2 for two-target fight abilities */
+    forageMode: pa.forageMode || null, forageFoodId: pa.forageFoodId != null ? pa.forageFoodId : null, forageGraveIdxs: pa.forageGraveIdxs || null /* v81: the forage route chosen in the collection stages */
   });
   if (!res.ok) showNotice(res.reason, 4500);
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -20389,6 +20869,13 @@ function renderPlayActions() {
     /* v79: the discover choice lives in the panel above the
        hand (renderPlayDiscover); this line just points at it. */
     html = '<p><strong>' + esc(G.pendingDiscover.label) + '</strong> — cast the discovered card for free, or put it into your hand, in the panel above your hand.</p>';
+  } else if (G.pendingDread) {
+    /* v81: the manifest dread choice lives in the panel above
+       the hand (renderPlayDread); this line just points at it. */
+    html = '<p><strong>' + esc(G.pendingDread.label) + '</strong> — choose which card goes to your graveyard in the panel above your hand; the other is manifested face down.</p>';
+  } else if (G.pendingManifest) {
+    /* v81: a cloak-from-hand is waiting on your hand pick. */
+    html = '<p><strong>' + esc(G.pendingManifest.label) + '</strong> — tap a card in your hand to cloak it face down (a 2/2 creature with ward {2}).</p>';
   } else if (G.pendingStackTarget) {
     /* v66: a trigger of YOURS is on the stack waiting for its
        target — this outranks every other action panel. */
@@ -20422,6 +20909,9 @@ function renderPlayActions() {
     const pa = playUI.pendingAbility;
     const stageText = pa.stage === 'sac' ? 'tap the permanent to sacrifice for it (on your side). Nothing is paid yet.' :
       pa.stage === 'discard' ? 'tap ' + (pa.discardLeft || 1) + ' more card' + ((pa.discardLeft || 1) > 1 ? 's' : '') + ' in your hand to discard for it. Nothing is paid yet.' :
+      /* v81: the forage stages — first choose HOW to forage,
+         then (on the Food route) tap the Food. */
+      pa.stage === 'foragefood' ? 'tap a Food you control to sacrifice for the forage. Nothing is paid yet.' :
       /* v77: a two-target fight ability (Ulvenwald Tracker)
          picks its own creature first, then the victim. */
       pa.targetKind === 'fight2' && !pa.target ? 'one of YOUR creatures first — it does the fighting. Nothing is paid yet.' :
@@ -20429,6 +20919,20 @@ function renderPlayActions() {
       'tap its target' + (pa.targetSpec ? ' — ' + playSpecNoun(pa.targetSpec) + ' on either battlefield.' : pa.targetKind === 'any' ? ' — a creature or a player’s life total (tap a name bar).' : ' — a creature on either battlefield.');
     html = '<p>Using <strong>' + esc(pa.label) + '</strong> — ' + stageText + '</p>' +
       '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-ability">Cancel</button></div>';
+    /* v81: the forage route choice is two buttons, not taps:
+       sacrifice a Food, or exile three cards from the
+       graveyard (the exile route takes the three most recent
+       cards — the choice is the ROUTE, stated on the button). */
+    if (pa.stage === 'forage') {
+      const hasFood = you.battlefield.some(pm => playCardIsFood(pm.card));
+      const gy = you.graveyard.length;
+      html = '<p>Using <strong>' + esc(pa.label) + '</strong> — it costs a <strong>forage</strong>: choose how to pay it. Nothing is paid yet.</p>' +
+        '<div class="row wrap gap">' +
+        '<button type="button" class="btn btn-accent" data-pact="btn" data-act="ability-forage-food"' + (hasFood ? '' : ' disabled') + '>Forage — sacrifice a Food</button>' +
+        '<button type="button" class="btn btn-accent" data-pact="btn" data-act="ability-forage-exile"' + (gy >= 3 ? '' : ' disabled') + '>Forage — exile the 3 most recent graveyard cards</button>' +
+        '<button type="button" class="btn" data-pact="btn" data-act="cancel-ability">Cancel</button></div>' +
+        (!hasFood && gy < 3 ? '<p class="muted small">You cannot forage right now — no Food to sacrifice and fewer than three cards in your graveyard.</p>' : '');
+    }
   } else if (G.step === 'over') {
     html = '<p class="play-result">' + (G.winner === 'you' ? '🏆 You win!' : 'The Practice AI wins this one.') + '</p>' +
       '<button type="button" class="btn btn-accent" data-pact="btn" data-act="again">Back to deck choice</button>';
@@ -20667,8 +21171,22 @@ function renderPlayActions() {
             (affordU ? '' : '<span class="muted small">Not enough mana to unlock that door yet.</span>');
         })() : '';
         const unlockNote = selPm.roomUnlocked ? '<span class="muted small">🚪 Both doors open — both halves of this Room count.</span>' : '';
+        /* v81: a face-down permanent of YOURS gets its Turn
+           face up button here — a special action that does not
+           use the stack: pay the real card's mana cost. You
+           know what is underneath (only you are told); an
+           unpayable or non-creature underside says why beside
+           the button (the v71 no-silent-dead-button rule). */
+        const faceUpBtn = (selPm.faceDown && selPm.faceDownCard) ? (() => {
+          const real = selPm.faceDownCard;
+          if (!real.isCreature) return '<span class="muted small">Face down — the card underneath is ' + esc(real.name) + ', not a creature, so it can never be turned face up. (Only you can see this.)</span>';
+          if (real.cost && real.cost.x > 0) return '<span class="muted small">Face down — it is ' + esc(real.name) + ' underneath, but cards with X in their cost are not turned face up automatically. (Only you can see this.)</span>';
+          const affordF = !!playTryPay(you, real.cost, { G: G, who: 'you', payFor: { kind: 'other', card: real } });
+          return '<button type="button" class="btn btn-accent" data-pact="btn" data-act="faceup" data-pid="' + selPm.id + '"' + (affordF ? '' : ' disabled') + '>Turn face up — ' + esc(real.name) + (real.manaCost ? ' (' + esc(real.manaCost) + ')' : '') + '</button>' +
+            (affordF ? '' : '<span class="muted small">Not enough mana to turn it face up yet.</span>');
+        })() : '';
         html = '<p><strong>' + esc(selPm.card.name) + '</strong>' + (hosts.length ? ' — carrying ' + esc(hosts.join(', ')) : '') + '</p>' +
-          '<div class="row wrap gap">' + crewBtn + unlockBtn + unlockNote + playAbilityButtonsHtml(G, selPm, 'main') + crewNote +
+          '<div class="row wrap gap">' + crewBtn + unlockBtn + unlockNote + faceUpBtn + playAbilityButtonsHtml(G, selPm, 'main') + crewNote +
           '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
       } else {
@@ -20775,7 +21293,7 @@ function playAfterStack() {
   if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
@@ -20982,12 +21500,33 @@ function playHandlePermTap(side, pid) {
       pa.sacPermId = pid;
       const ab = playParseActivatedAbilities((G.players.you.battlefield.find(x => x.id === pa.permId) || {}).card || {})[pa.idx];
       if (ab && ab.discard) { pa.stage = 'discard'; pa.discardLeft = ab.discard; renderPlay(); return; }
+      if (ab && ab.forage) { pa.stage = 'forage'; renderPlay(); return; } /* v81 */
       const te = ab ? ab.effects.find(playEffectNeedsTarget) : null;
       if (te) {
         pa.stage = 'target';
         pa.targetSpec = te.spec || null;
         pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
         if ((te.kind === 'fight' || te.kind === 'bite') && te.self === false) pa.targetKind = 'fight2'; /* v77: two picks — your creature, then its victim */
+        renderPlay();
+        return;
+      }
+      playFinishPendingAbility();
+      return;
+    }
+    /* v81: the forage Food route — tap a Food you control to
+       sacrifice for the forage. */
+    if (pa.stage === 'foragefood') {
+      if (side !== 'you' || !pm || !playCardIsFood(pm.card)) { showNotice('Tap a Food you control to sacrifice for the forage.', 3500); return; }
+      pa.forageMode = 'food';
+      pa.forageFoodId = pid;
+      const srcPm = G.players.you.battlefield.find(x => x.id === pa.permId);
+      const ab = srcPm ? playParseActivatedAbilities(srcPm.card)[pa.idx] : null;
+      const te = ab ? ab.effects.find(playEffectNeedsTarget) : null;
+      if (te) {
+        pa.stage = 'target';
+        pa.targetSpec = te.spec || null;
+        pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
+        if ((te.kind === 'fight' || te.kind === 'bite') && te.self === false) pa.targetKind = 'fight2';
         renderPlay();
         return;
       }
@@ -21269,6 +21808,14 @@ function playHandleHandTap(idx) {
     if (!G.pendingDiscard) playAfterStack(); else renderPlay();
     return;
   }
+  /* v81: a pending cloak-from-hand takes hand taps the same
+     way — the tapped card goes onto the battlefield face
+     down. */
+  if (G.pendingManifest) {
+    playApplyManifestPick(G, idx);
+    if (!G.pendingManifest) playAfterStack(); else renderPlay();
+    return;
+  }
   /* v70: a hand tap can be a discard CHOICE for an activated
      ability's cost — the cards are only actually discarded when
      every choice is in and the cost is paid. */
@@ -21280,6 +21827,7 @@ function playHandleHandTap(idx) {
     if (pa.discardLeft > 0) { renderPlay(); return; }
     const srcPm = you.battlefield.find(x => x.id === pa.permId);
     const ab = srcPm ? playParseActivatedAbilities(srcPm.card)[pa.idx] : null;
+    if (ab && ab.forage) { pa.stage = 'forage'; renderPlay(); return; } /* v81 */
     const te = ab ? ab.effects.find(playEffectNeedsTarget) : null;
     if (te) {
       pa.stage = 'target';
@@ -21327,7 +21875,7 @@ function playFinishYourCombat() {
   playUI.attackTargets = {}; /* v74 */
   if (G.winner) { renderPlay(); return; }
   /* an end-of-combat trigger of yours may be waiting on a target */
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
   G.step = 'main2';
   playLog(G, 'Second main phase.');
   renderPlay();
@@ -21437,6 +21985,9 @@ function playHandleButton(act, midx, pid, aidx) {
     const pa = { permId: pm.id, idx: abIdx, label: pm.card.name + ' — ' + ab.label, stage: null, sacPermId: null, discardIdxs: [], target: null };
     if (ab.sacrifice && ab.sacrifice.scope !== 'self') pa.stage = 'sac';
     else if (ab.discard) { pa.stage = 'discard'; pa.discardLeft = ab.discard; }
+    /* v81: a forage cost collects its route choice after any
+       sacrifice / discard parts, before the target. */
+    else if (ab.forage) pa.stage = 'forage';
     else {
       const te = ab.effects.find(playEffectNeedsTarget);
       if (te) {
@@ -21643,6 +22194,51 @@ function playHandleButton(act, midx, pid, aidx) {
     playAfterStack();
     return;
   }
+  /* v81: turn one of your face-down permanents face up — a
+     special action, not the stack. A refusal says why on
+     screen (the v71 rule). */
+  if (act === 'faceup') {
+    const r = playTurnFaceUp(G, 'you', Number(pid));
+    if (!r.ok) showNotice(r.reason, 4500);
+    renderPlay();
+    return;
+  }
+  /* v81: the manifest dread choice — tap the card that goes
+     to the graveyard; the other is manifested. */
+  if (act === 'dread-bin') {
+    playApplyDread(G, Number(midx));
+    playAfterStack();
+    return;
+  }
+  /* v81: the forage route choice for an activated ability
+     being collected. The Food route moves to a tap stage;
+     the exile route is complete at once (the three most
+     recent graveyard cards — stated on the button). */
+  if (act === 'ability-forage-food') {
+    const pa = playUI.pendingAbility;
+    if (pa) { pa.stage = 'foragefood'; renderPlay(); }
+    return;
+  }
+  if (act === 'ability-forage-exile') {
+    const pa = playUI.pendingAbility;
+    if (pa) {
+      pa.forageMode = 'exile';
+      pa.forageGraveIdxs = you.graveyard.map((c, i) => i).slice(-3);
+      const srcPm = you.battlefield.find(x => x.id === pa.permId);
+      const ab = srcPm ? playParseActivatedAbilities(srcPm.card)[pa.idx] : null;
+      const te = ab ? ab.effects.find(playEffectNeedsTarget) : null;
+      if (te) {
+        pa.stage = 'target';
+        pa.targetSpec = te.spec || null;
+        pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
+        if ((te.kind === 'fight' || te.kind === 'bite') && te.self === false) pa.targetKind = 'fight2';
+        renderPlay();
+        return;
+      }
+      playFinishPendingAbility();
+    }
+    return;
+  }
   /* v77: the divided-damage panel's Undo / Deal buttons. A
      refused Deal says why on screen (the v71 rule) and the
      panel stays up. */
@@ -21727,7 +22323,7 @@ function playHandleButton(act, midx, pid, aidx) {
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
     playFinishYourCombat();
     return;
   }
@@ -21749,7 +22345,7 @@ function playHandleButton(act, midx, pid, aidx) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.pendingGravePick || G.pendingProliferate || G.pendingMillPick || G.pendingDivide || G.pendingSiege || G.pendingManifest || G.pendingDread) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
