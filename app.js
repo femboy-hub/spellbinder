@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v69'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v70'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9468,8 +9468,17 @@ function playParseManaCost(costStr) {
     else if (t === 'C') cost.pips.push(['C']);
     else if (/^[WUBRG]$/.test(t)) cost.pips.push([t]);
     else if (t.indexOf('/') >= 0) {
-      const parts = t.split('/').filter(p => /^[WUBRG]$/.test(p));
-      if (parts.length) cost.pips.push(parts); // hybrid / phyrexian: any listed colour pays
+      const rawParts = t.split('/');
+      const parts = rawParts.filter(p => /^[WUBRG]$/.test(p));
+      const numPart = rawParts.find(p => /^\d+$/.test(p));
+      if (parts.length === 1 && numPart) {
+        /* v70: monocoloured hybrid ({2/G} and friends) — pay the
+           one colour OR that much generic mana. The pip carries
+           both options; the '#N' marker is the generic amount,
+           which the planner's generic phase settles. */
+        cost.pips.push([parts[0], '#' + numPart]);
+      }
+      else if (parts.length) cost.pips.push(parts); // hybrid / phyrexian: any listed colour pays
       else cost.generic += 1; // snow and friends: any mana
     } else cost.generic += 1;
   });
@@ -9948,10 +9957,36 @@ function playNormalizeCard(raw) {
     isPlaneswalker: /\bPlaneswalker\b/.test(typeLine),
     producedMana: produced
   };
+  /* v70: SPLIT cards (layout 'split' — Find // Finality, the
+     Duskmourn Rooms) are two half-cards in one physical card.
+     Scryfall's top-level object for them carries the COMBINED
+     mana cost ("{B/G}{B/G} // {4}{B}{G}"), the combined type
+     line and NO oracle text of its own — and because split
+     cards DO carry top-level image_uris, the card_faces merge
+     at the top of this function never runs for them. Before
+     v70 the engine therefore charged the sum of both halves
+     (8 mana for Find // Finality, whose halves cost 2 and 6)
+     and read no text at all: the live v69 defect, "Find //
+     Finality stays uncastable at 4 lands". Now each face is
+     normalized on its own and rides along on norm.faces;
+     casting picks ONE face and pays that face's own cost (see
+     playCast). The whole-card fields stay as display values:
+     the combined cost string on the tile, oracleText as the
+     two halves' text joined for the zoom view. The ability
+     parsers refuse the whole card (the guards below and in
+     playParseEffect / playParseEtb / the trigger parsers) —
+     a face is the unit they read. */
+  norm.isSplit = false;
+  norm.faces = null;
+  if (raw && raw.layout === 'split' && Array.isArray(raw.card_faces) && raw.card_faces.length >= 2) {
+    norm.isSplit = true;
+    norm.faces = raw.card_faces.map(f => playNormalizeCard(f));
+    norm.oracleText = norm.faces.map(f2 => f2.name + ' (' + (f2.manaCost || 'no mana cost') + ') — ' + f2.oracleText).join('\n');
+  }
   /* v65: the two batch-1 ability parses ride on the normalized
      card so every payment / land-play path sees them. */
-  norm.entersTapped = playParseEntersTapped(norm);
-  norm.manaAbility = playParseManaAbility(norm);
+  norm.entersTapped = norm.isSplit ? null : playParseEntersTapped(norm);
+  norm.manaAbility = norm.isSplit ? null : playParseManaAbility(norm);
   /* v66: the combat damage steps consult first strike / double
      strike. v67: those two booleans are now sourced from the full
      keyword parse (playParseKeywordInfo), so a card whose text
@@ -9959,10 +9994,12 @@ function playNormalizeCard(raw) {
      and the rest of the bundle (evasion, trample, lifelink,
      deathtouch, menace, defender, indestructible, hexproof,
      shroud, protection…) rides along on the same parse. */
-  const kwInfo = playParseKeywordInfo(norm);
+  const kwInfo = norm.isSplit
+    ? { keywords: norm.faces[0].keywords.slice(), protection: norm.faces[0].protection.slice() }
+    : playParseKeywordInfo(norm);
   norm.keywords = kwInfo.keywords;
   norm.protection = kwInfo.protection;
-  norm.equipGrants = playParseEquipGrants(norm);
+  norm.equipGrants = norm.isSplit ? { keywords: [], protection: [] } : playParseEquipGrants(norm);
   norm.doubleStrike = kwInfo.keywords.indexOf('double strike') >= 0;
   norm.firstStrike = kwInfo.keywords.indexOf('first strike') >= 0;
   return norm;
@@ -10191,7 +10228,7 @@ function playModalModesFromTail(tail, cardName) {
    OFFERED at cast time (choosing it logs a manual note), never
    silently auto-picked. */
 function playParseModal(card) {
-  if (!card || card.isLand) return null;
+  if (!card || card.isLand || card.isSplit) return null; // v70: a modal FACE parses on its own
   const lines = String(card.oracleText || '').split('\n');
   let headIdx = -1;
   for (let i = 0; i < lines.length; i++) {
@@ -10216,7 +10253,7 @@ function playParseModal(card) {
    (Charming Prince, Dawnbringer Cleric, Knight of Autumn — three
    of the 23 cards v67 un-claimed). Returns { modes } or null. */
 function playParseModalEtb(card) {
-  if (!card || card.isLand) return null;
+  if (!card || card.isLand || card.isSplit) return null; // v70: per face
   const lines = String(card.oracleText || '').split('\n');
   const nameEsc = String(card.name || '').split(' // ')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + ') enters', 'i');
@@ -10269,7 +10306,7 @@ function playAttachRest(card, effect, spanText) {
    counterspells, the v60 damage/destroy/pump/draw shapes, the
    new removal family, damage sweeps, and library search. */
 function playParseEffect(card) {
-  if (!card || card.isLand || card.isCreature) return { kind: 'none' };
+  if (!card || card.isLand || card.isCreature || card.isSplit) return { kind: 'none' }; // v70: a split card is parsed per face
   const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
   if (!text) return { kind: 'none' };
   const modal = playParseModal(card);
@@ -10325,7 +10362,7 @@ function playNumWord(s) {
    / "When <Name> enters" sentence is read. Anything else returns []
    and the caller logs a manual-resolution note. */
 function playParseEtb(card) {
-  if (!card || card.isLand) return [];
+  if (!card || card.isLand || card.isSplit) return []; // v70: per face, never the joined whole
   const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
   if (!text) return [];
   const effects = [];
@@ -10499,6 +10536,21 @@ function playParseTriggerEffectText(clause) {
     const spec = playParseTargetSpec(m[1]);
     if (spec) take(m, { kind: 'bounce', spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm' });
   }
+  /* v70 additions (batch 6) — tap / untap a target permanent
+     joins the shared vocabulary (activated abilities are its
+     main users; clean-shape triggers get it too). The type
+     phrase goes through the strict spec parser after comma
+     normalisation ("artifact, creature, or land"); any
+     qualifier ("target tapped creature") leaves it unparsed,
+     and the "tap or untap" CHOICE shape stays manual — the
+     engine never picks one side of a printed choice. */
+  if (!/tap or untap|untap or tap/i.test(s)) {
+    m = s.match(/\b(tap|untap) target ([a-z][a-z, ]*?)(?=\.|$)/i);
+    if (m) {
+      const spec = playParseTargetSpec(m[2].trim().replace(/,\s*/g, ' or ').replace(/\s+or\s+or\s+/g, ' or '));
+      if (spec) take(m, { kind: m[1].toLowerCase(), spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm' });
+    }
+  }
   return best ? { effect: best.effect, rest: best.rest } : null;
 }
 
@@ -10525,7 +10577,7 @@ const PLAY_STEP_TRIGGERS = [
    a note about the rest. scope 'yours' fires only on the
    controller's own turn step; 'each' fires on every player's. */
 function playParseStepTrigger(card) {
-  if (!card) return [];
+  if (!card || card.isSplit) return []; // v70: a split whole card never sits on the battlefield — its faces do
   const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
   if (!text) return [];
   /* v67: per-line sentence split, same repair as playParseEtb —
@@ -10739,7 +10791,7 @@ function playParseEventSentence(card, s) {
    partial, optional, sentence }]. Reminder text (parentheses) is
    stripped first — a real trigger never lives inside it. */
 function playParseEventTriggers(card) {
-  if (!card || !card.oracleText) return [];
+  if (!card || !card.oracleText || card.isSplit) return []; // v70: per face, never the joined whole
   const out = [];
   String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n').forEach(line => {
     const clean = line.replace(/\s+/g, ' ').trim();
@@ -10938,6 +10990,7 @@ function playEffectNeedsTarget(e) {
      targets only in its targeted shapes — the each-creature /
      each-opponent sweeps need no target. */
   if (e.kind === 'destroy' || e.kind === 'exile' || e.kind === 'bounce') return true;
+  if (e.kind === 'tap' || e.kind === 'untap') return true; /* v70 */
   if (e.kind === 'damage') return e.target === 'any' || e.target === 'creature' || e.target === 'player';
   return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump') && e.target === 'creature';
 }
@@ -10968,6 +11021,8 @@ function playDescribeEffect(e) {
   if (e.kind === 'destroy') return 'destroy ' + playSpecNoun(e.spec);
   if (e.kind === 'exile') return 'exile ' + playSpecNoun(e.spec);
   if (e.kind === 'bounce') return 'return ' + playSpecNoun(e.spec) + ' to its owner’s hand';
+  if (e.kind === 'tap') return 'tap ' + playSpecNoun(e.spec); /* v70 */
+  if (e.kind === 'untap') return 'untap ' + playSpecNoun(e.spec); /* v70 */
   if (e.kind === 'search') return 'search for ' + (e.upTo ? 'up to ' : '') + e.count + ' ' + playSearchFilterNoun(e.filter) + ' card' + (e.count > 1 ? 's' : '');
   if (e.kind === 'counter') return e.soft ? 'counter a spell unless its controller pays {' + e.soft.generic + '}' : 'counter a spell';
   return 'an effect';
@@ -11012,6 +11067,22 @@ function playAiTriggerTarget(G, who, effects, sourceCard) {
   }
   if (eff.kind === 'counters' || eff.kind === 'pump') {
     const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
+      playTargetLegal(G, who, sourceCard, who, pm).ok)
+      .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
+    return own ? { kind: 'perm', player: who, permId: own.id } : null;
+  }
+  /* v70: tap / untap targets — tap the opponent's biggest
+     untapped matching permanent; untap your own biggest tapped
+     one. (The AI's activated abilities supply their targets at
+     activation time; this is the stack-pause fallback.) */
+  if (eff.kind === 'tap') {
+    const victims = G.players[foeKey].battlefield.filter(pm => playSpecMatchesPm(eff.spec, pm) && !pm.tapped &&
+      playTargetLegal(G, who, sourceCard, foeKey, pm).ok)
+      .sort((a, b) => playEffPower(b) - playEffPower(a));
+    return victims.length ? { kind: 'perm', player: foeKey, permId: victims[0].id } : null;
+  }
+  if (eff.kind === 'untap') {
+    const own = G.players[who].battlefield.filter(pm => playSpecMatchesPm(eff.spec, pm) && pm.tapped &&
       playTargetLegal(G, who, sourceCard, who, pm).ok)
       .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
     return own ? { kind: 'perm', player: who, permId: own.id } : null;
@@ -11061,6 +11132,21 @@ function playResolveTriggerEffects(G, item) {
       /* v69: spec-targeted removal, through the same apply-effect
          path as spells (legality backstop included). */
       playApplyEffect(G, item.who, item.sourceCard, e, item.target);
+    } else if (e.kind === 'tap' || e.kind === 'untap') {
+      /* v70: tap / untap a target permanent (the activated-
+         ability batch's new verbs), with the same targeting
+         legality backstop as the other targeted effects. */
+      const tgt = (item.target && item.target.kind === 'perm') ? G.players[item.target.player].battlefield.find(x => x.id === item.target.permId) : null;
+      if (tgt && item.target) {
+        const legal = playTargetLegal(G, item.who, item.sourceCard, item.target.player, tgt);
+        if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
+      }
+      if (tgt) {
+        tgt.tapped = (e.kind === 'tap');
+        playLog(G, item.label + ': ' + tgt.card.name + (e.kind === 'tap' ? ' was tapped.' : ' was untapped.'));
+      } else {
+        playLog(G, item.label + ' fizzled — its target was already gone.');
+      }
     } else if (e.kind === 'search') {
       /* v69: a search effect inside a trigger or a chosen mode —
          the human picks from their library (the drain pauses);
@@ -11185,14 +11271,19 @@ function playResolveTriggerEffects(G, item) {
    playEnterPermanent and resolve next, on top of the stack —
    the correct order. */
 function playResolveStackItem(G, item) {
-  if (item.kind === 'trigger') { playResolveTriggerEffects(G, item); return; }
+  if (item.kind === 'trigger' || item.kind === 'ability') { playResolveTriggerEffects(G, item); return; } /* v70: activated abilities resolve through the same effect vocabulary */
   const who = item.who, card = item.card, P = G.players[who];
   if (item.commander) {
     const pm = playEnterPermanent(G, who, card, item.target);
     pm.isCommander = true;
     P.commanderPermId = pm.id;
   } else if (item.isPerm) {
-    playEnterPermanent(G, who, card, item.target);
+    const enteredPm = playEnterPermanent(G, who, card, item.target);
+    /* v70: a split permanent (a Duskmourn Room) enters as the
+       chosen FACE; the physical card is the whole split card,
+       which is what later leaves to the graveyard / exile /
+       hand (playRemovePerm honours pm.wholeCard). */
+    if (item.wholeCard) enteredPm.wholeCard = item.wholeCard;
     if (card.isPlaneswalker) playLog(G, 'Phase 1 note: planeswalkers just sit there for now — loyalty abilities are not in yet.');
     /* v69: a modal permanent spell applies its CHOSEN mode after
        entering (never an unchosen one). */
@@ -11203,7 +11294,7 @@ function playResolveStackItem(G, item) {
        (removal family, sweeps, search, counters, modes, the
        trigger vocabulary). A search pause defers the graveyard —
        playApplySearch pushes the spell when the pick is made. */
-    if (!playResolveSpellEffect(G, who, card, item)) P.graveyard.push(card);
+    if (!playResolveSpellEffect(G, who, card, item)) P.graveyard.push(item.wholeCard || card); /* v70: a cast split half buries the whole card */
   }
   playSweepDeaths(G);
   playCheckEnd(G);
@@ -11410,7 +11501,7 @@ function playResolveSpellEffect(G, who, card, item) {
     return false;
   }
   if (effect.kind === 'counter') { playResolveCounterItem(G, item); return false; }
-  if (effect.kind === 'search') return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : card);
+  if (effect.kind === 'search') return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : (item.wholeCard || card)); /* v70: wholeCard, as in playResolveStackItem */
   if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry'].indexOf(effect.kind) >= 0) {
     playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [effect], target: item.target || null, partial: false });
     return false;
@@ -11642,6 +11733,379 @@ function playParseEquipBonus(card) {
   return { p: parseInt(m[1], 10), t: parseInt(m[2], 10) };
 }
 
+/* ================= v70 (Play abilities batch 6): activated
+   abilities =================
+   "[cost]: [effect]" abilities on permanents, parsed by
+   playParseActivatedAbilities and used through
+   playActivateAbility — the ability goes on the v66 stack as
+   kind 'ability' and resolves through the same effect
+   vocabulary as triggers, so a dies trigger caused by paying a
+   sacrifice cost fires through the same pipeline.
+   COSTS claimed, only in these shapes: a mana cost (the v65
+   planner pays it — hybrid pips included), {T} (summoning
+   sickness honoured for creatures, haste overrides), sacrificing
+   the source itself / one creature / one permanent of a named
+   basic type, discarding exactly the stated number of cards,
+   paying N life, and removing N +1/+1 counters from the source.
+   Anything else in the cost list (an untap-symbol {Q} cost,
+   energy, "exile a card from your graveyard", tapping OTHER
+   permanents, sacrificing two or more at once, sacrificing a
+   Treasure…) leaves the whole ability unclaimed: an ability is
+   offered only when its FULL cost can be paid exactly, never
+   half-paid. EFFECTS are the shared trigger vocabulary
+   (playParseTriggerEffectText, consumed clause by clause) plus
+   v70's tap / untap a target permanent; an effect tail the
+   vocabulary cannot consume makes the ability PARTIAL — the
+   parsed part resolves and the rest is logged as manual, the
+   same honesty rule as triggers. A "you may" inside the effect
+   leaves the ability unclaimed, as with every other parser
+   here. Printed restrictions are honoured: "activate only as a
+   sorcery / only any time you could cast a sorcery" restricts
+   the ability to the controller's own main phases, and
+   "activate only once each turn" is stamped per turn.
+   Mana abilities ("{T}: Add …") are NOT here — v65 already
+   makes them payable as mana sources. Planeswalker loyalty
+   abilities are not this batch (their "+1:" cost shape parses
+   as no cost at all, so they are simply never claimed).
+   WHEN abilities can be used (also stated in "How it plays"):
+   the human uses them from the permanent's panel in their own
+   main phases, and instant-speed ones also while choosing
+   attackers or blockers — the windows this vs-AI game already
+   pauses at. There is no general priority system, and no
+   activation during the AI's play outside the blockers window.
+   The AI uses its own abilities conservatively
+   (playAiUseAbilities / playAiPreCombatPumps): a pinger that
+   can kill a worthwhile creature (or finish the human), and a
+   mana-only self-pump on a creature that is about to attack. */
+
+/* A stamp identifying the current player's turn (G.turn counts
+   the human's turns; the active player disambiguates). */
+function playTurnStamp(G) { return G.turn + ':' + G.active; }
+
+/* Does a permanent match a parsed sacrifice spec? `types` are
+   the playParseTargetSpec type keys ('creature', 'artifact', …);
+   null types = any permanent. */
+function playSacMatches(spec, pm) {
+  if (!spec || !pm) return false;
+  if (!spec.types) return true;
+  return spec.types.some(t => !!pm.card[PLAY_SPEC_TYPES[t]]);
+}
+
+const PLAY_SAC_NOUNS = { creature: 'isCreature', artifact: 'isArtifact', enchantment: 'isEnchantment', land: 'isLand', planeswalker: 'isPlaneswalker', permanent: 'isPermanent' };
+
+/* Parse the cost side of one activated ability (the text before
+   the colon). Returns the cost descriptor, or null when ANY
+   part of the cost is a shape this batch does not claim. */
+function playParseActivatedCost(costText) {
+  const raw = String(costText || '').replace(/\s+/g, ' ').trim();
+  if (!raw || /\{E\}/i.test(raw) || /\{Q\}/i.test(raw)) return null; // energy / untap-symbol costs stay manual
+  const out = { manaCost: null, manaText: '', tapCost: false, sacrifice: null, discard: 0, payLife: 0, removeCounters: null, parts: [] };
+  const chunks = raw.split(/,\s*/).map(s => s.trim()).filter(Boolean);
+  if (!chunks.length) return null;
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const c = chunks[ci];
+    let m;
+    if (/^(\{[^}]+\}\s*)+$/.test(c)) {
+      if (c.replace(/\s+/g, '') === '{T}') { out.tapCost = true; out.parts.push('Tap'); continue; }
+      if (/\{T\}/.test(c)) return null; // a tap symbol glued to mana symbols is not a printed cost shape
+      /* strictness the spell-cost parser does not need but an
+         ACTIVATED cost does: every symbol must be one the
+         planner can actually pay — a phyrexian {G/P} or snow
+         {S} symbol would otherwise be silently dropped and the
+         ability undercharged, so the whole ability stays
+         unclaimed instead */
+      const syms = c.match(/\{[^}]+\}/g) || [];
+      for (let si = 0; si < syms.length; si++) {
+        if (syms[si] === '{0}') continue;
+        const one = playParseManaCost(syms[si]);
+        if (!one.generic && !one.pips.length && !one.x) return null;
+      }
+      const mc = playParseManaCost(c);
+      if (out.manaCost) { out.manaCost.generic += mc.generic; out.manaCost.pips = out.manaCost.pips.concat(mc.pips); out.manaCost.x += mc.x; }
+      else { out.manaCost = mc; out.manaText = c.replace(/\s+/g, ''); }
+      out.parts.push('Pay ' + c.replace(/\s+/g, ''));
+      continue;
+    }
+    if ((m = c.match(/^sacrifice (this [a-z]+|another [a-z]+|an? [a-z]+|two [a-z]+s|three [a-z]+s)$/i))) {
+      const phrase = m[1].toLowerCase();
+      if (/^(two|three) /.test(phrase)) return null; // multi-sacrifice costs stay manual (the choice flow picks ONE victim)
+      const isSelf = phrase.indexOf('this ') === 0;
+      const isAnother = phrase.indexOf('another ') === 0;
+      const noun = phrase.replace(/^(this|a|an|another) /, '').replace(/s$/, '');
+      if (!(noun in PLAY_SAC_NOUNS)) return null; // "Sacrifice a Treasure", "Sacrifice a Food"… stay manual
+      out.sacrifice = { scope: isSelf ? 'self' : (isAnother ? 'another' : 'any'), types: noun === 'permanent' ? null : [noun] };
+      out.parts.push('Sacrifice ' + (isSelf ? 'this ' + noun : (isAnother ? 'another ' : 'a ') + noun));
+      continue;
+    }
+    if ((m = c.match(/^discard (a|an|one|two|three|\d+) cards?$/i))) {
+      const n = playNumWord(m[1]);
+      if (!n) return null;
+      out.discard = n;
+      out.parts.push('Discard ' + (n === 1 ? 'a card' : n + ' cards'));
+      continue;
+    }
+    if ((m = c.match(/^pay (\d+) life$/i))) {
+      out.payLife = parseInt(m[1], 10);
+      out.parts.push('Pay ' + out.payLife + ' life');
+      continue;
+    }
+    if ((m = c.match(/^remove (a|an|one|two|three|\d+) \+1\/\+1 counters? from (this [a-z]+|it)$/i))) {
+      const n = playNumWord(m[1]);
+      if (!n) return null;
+      out.removeCounters = { n: n };
+      out.parts.push('Remove ' + (n === 1 ? 'a' : n) + ' +1/+1 counter' + (n === 1 ? '' : 's'));
+      continue;
+    }
+    return null; // any other cost shape: the ability stays manual
+  }
+  return out;
+}
+
+/* Parse the effect side of one activated ability into the shared
+   vocabulary. The card's own name (and its short form before the
+   first comma) is first rewritten to "this creature" / "it" —
+   activated effects name their source constantly ("Put a +1/+1
+   counter on Carrion Feeder") and the vocabulary's self shapes
+   expect the pronoun. Returns { effects, partial } or null when
+   nothing parses, or when the effect is optional ("you may" —
+   never auto-run, the house rule of every parser here). */
+function playParseActivatedEffects(rawClause, card) {
+  let s = String(rawClause || '').replace(/\s+/g, ' ').trim();
+  if (!s || /you may/i.test(s)) return null;
+  const fullName = String(card.name || '').split(' // ')[0];
+  const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const selfTok = card.isCreature ? 'this creature' : 'it';
+  [fullName, fullName.split(',')[0]].forEach(nm => {
+    if (nm && nm !== selfTok) s = s.replace(new RegExp('\\b' + esc(nm) + '\\b', 'gi'), selfTok);
+  });
+  const effects = [];
+  let rest = s, guard = 0;
+  while (rest && guard++ < 6) {
+    const t = playParseTriggerEffectText(rest);
+    if (!t) break;
+    effects.push(t.effect);
+    rest = t.rest.replace(/\s+/g, ' ').trim();
+    if (!rest.replace(/[^a-z0-9]/gi, '')) { rest = ''; break; }
+  }
+  if (!effects.length) return null;
+  /* a leading subject remnant ("this creature …" whose verb the
+     matched span consumed) is not leftover rules text */
+  const filler = rest.replace(/^\s*(this creature|this permanent|this artifact|this enchantment|it)\b/i, ' ')
+    .replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
+  return { effects: effects, partial: filler.length > 3 };
+}
+
+/* Read every activated ability on a permanent's card. Returns
+   [{ idx, text, label, manaCost, manaText, tapCost, sacrifice,
+   discard, payLife, removeCounters, effects, partial,
+   sorceryOnly, oncePerTurn }]. Lines that are mana abilities
+   ("{T}: Add …" — v65's territory), equip lines, loyalty lines
+   and anything whose cost or effect this batch does not claim
+   are simply absent from the list. */
+function playParseActivatedAbilities(card) {
+  if (!card) return [];
+  const out = [];
+  String(card.oracleText || '').split('\n').forEach(rawLine => {
+    const clean = rawLine.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    if (/^equip\b/i.test(clean)) return;       // equip is its own flow (v61)
+    if (/^\{T\}:\s*add\b/i.test(clean)) return; // a mana ability — v65 pays with it; it is not "used" here
+    if (/^add\b/i.test(clean)) return;
+    const cm = clean.match(/^(.+?):\s*(.+)$/);
+    if (!cm) return;
+    const cost = playParseActivatedCost(cm[1]);
+    if (!cost) return;
+    let effectText = cm[2].trim();
+    const sorceryOnly = /activate (this ability )?only (any time you could cast a sorcery|as a sorcery)/i.test(clean);
+    const oncePerTurn = /activate (this ability )?only once each turn/i.test(clean);
+    effectText = effectText.replace(/\.?\s*activate (this ability )?only[^.]*\.?$/i, '').trim();
+    const parsed = playParseActivatedEffects(effectText, card);
+    if (!parsed) return;
+    const desc = Object.assign({}, cost, {
+      effects: parsed.effects, partial: parsed.partial,
+      sorceryOnly: sorceryOnly, oncePerTurn: oncePerTurn, text: clean
+    });
+    desc.label = (cost.parts.join(', ') || 'No cost') + ': ' + parsed.effects.map(playDescribeEffect).join(', then ');
+    out.push(desc);
+  });
+  out.forEach((d, i) => { d.idx = i; });
+  return out;
+}
+
+/* The abilities of one permanent its controller could use RIGHT
+   NOW in the given window ('main' = their own main phase;
+   'combat' = the attackers / blockers windows): the printed
+   timing restriction fits the window, a once-per-turn ability
+   has not been used this turn, and the FULL cost can be paid
+   exactly (the same planner that pays for spells decides the
+   mana part). Pure check — nothing is tapped or paid. */
+function playActivatedOptions(G, who, pm, ctx) {
+  const P = G.players[who];
+  if (!P || !pm) return [];
+  const inMain = G.active === who && (G.step === 'main1' || G.step === 'main2');
+  return playParseActivatedAbilities(pm.card)
+    .map((ab, idx) => ({ ab: ab, idx: idx }))
+    .filter(x => {
+      const ab = x.ab;
+      if (ab.sorceryOnly) { if (ctx !== 'main' || !inMain) return false; }
+      else if (ctx === 'main' && !inMain) return false;
+      if (ab.oncePerTurn && pm.abUsed && pm.abUsed[x.idx] === playTurnStamp(G)) return false;
+      if (ab.tapCost && (pm.tapped || (pm.card.isCreature && pm.sick && !playHasKw(pm, 'haste')))) return false;
+      if (ab.sacrifice && ab.sacrifice.scope !== 'self') {
+        const victims = P.battlefield.filter(v => playSacMatches(ab.sacrifice, v) && (ab.sacrifice.scope !== 'another' || v !== pm));
+        if (!victims.length) return false;
+      }
+      if (ab.discard && P.hand.length < ab.discard) return false;
+      if (ab.payLife && P.life < ab.payLife) return false;
+      if (ab.removeCounters && (pm.counters || 0) < ab.removeCounters.n) return false;
+      if (ab.manaCost) {
+        /* plan with the source pre-tapped when the ability also
+           has a {T} cost, so the source cannot pay for itself */
+        const wasTapped = pm.tapped;
+        if (ab.tapCost) pm.tapped = true;
+        const plan = playPlanPayment(P, ab.manaCost);
+        pm.tapped = wasTapped;
+        if (!plan) return false;
+      }
+      return true;
+    });
+}
+
+/* Use one parsed activated ability: validate and pay its full
+   cost exactly (tap, mana through the planner, sacrifice,
+   discard, life, counters — all validated up front, so a
+   refused activation pays nothing), stamp a once-per-turn
+   ability, and put the ability on the stack with its target
+   (chosen by the caller, like a spell's; with no target
+   supplied the stack drain pauses for the human's, exactly
+   like a trigger's). opts: { target, sacPermId, discardIdxs }.
+   Returns { ok } or { ok: false, reason }. */
+function playActivateAbility(G, who, permId, idx, opts) {
+  opts = opts || {};
+  const P = G.players[who];
+  const pm = P.battlefield.find(x => x.id === permId);
+  if (!pm) return { ok: false, reason: 'That permanent is no longer on the battlefield.' };
+  const ab = playParseActivatedAbilities(pm.card)[idx];
+  if (!ab) return { ok: false, reason: 'That ability is not one the game can run automatically — resolve it from the card text.' };
+  if (ab.sorceryOnly && !(G.active === who && (G.step === 'main1' || G.step === 'main2')))
+    return { ok: false, reason: 'That ability can only be used as a sorcery — during your own main phase.' };
+  if (ab.oncePerTurn && pm.abUsed && pm.abUsed[idx] === playTurnStamp(G))
+    return { ok: false, reason: 'That ability can only be used once each turn.' };
+  if (ab.tapCost && pm.tapped) return { ok: false, reason: pm.card.name + ' is already tapped.' };
+  if (ab.tapCost && pm.card.isCreature && pm.sick && !playHasKw(pm, 'haste'))
+    return { ok: false, reason: pm.card.name + ' is summoning sick — it cannot tap this turn.' };
+  let victim = null;
+  if (ab.sacrifice) {
+    if (ab.sacrifice.scope === 'self') victim = pm;
+    else {
+      victim = P.battlefield.find(x => x.id === opts.sacPermId) || null;
+      if (!victim || !playSacMatches(ab.sacrifice, victim) || (ab.sacrifice.scope === 'another' && victim === pm))
+        return { ok: false, reason: 'That ability needs a legal permanent to sacrifice.' };
+    }
+  }
+  let discardIdxs = null;
+  if (ab.discard) {
+    discardIdxs = (opts.discardIdxs || []).slice();
+    if (discardIdxs.length !== ab.discard || new Set(discardIdxs).size !== ab.discard ||
+        discardIdxs.some(i => !P.hand[i]))
+      return { ok: false, reason: 'That ability needs ' + ab.discard + ' card' + (ab.discard > 1 ? 's' : '') + ' discarded from your hand.' };
+  }
+  if (ab.payLife && P.life < ab.payLife) return { ok: false, reason: 'Not enough life to pay ' + ab.payLife + ' life.' };
+  if (ab.removeCounters && (pm.counters || 0) < ab.removeCounters.n)
+    return { ok: false, reason: pm.card.name + ' does not have ' + ab.removeCounters.n + ' +1/+1 counter' + (ab.removeCounters.n > 1 ? 's' : '') + ' to remove.' };
+  /* pay: the tap cost first (so the source cannot also be
+     tapped for this ability's mana), then the mana through the
+     planner; if the mana cannot be paid, the tap is rolled
+     back and nothing was paid. */
+  const wasTapped = pm.tapped;
+  if (ab.tapCost) pm.tapped = true;
+  let payDesc = '';
+  if (ab.manaCost) {
+    const pay = playPayCost(G, who, ab.manaCost);
+    if (!pay) { pm.tapped = wasTapped; return { ok: false, reason: 'Not enough mana to pay ' + (ab.manaText || 'its cost') + '.' }; }
+    payDesc = pay.desc;
+  }
+  if (ab.payLife) playLoseLife(G, who, ab.payLife);
+  if (ab.removeCounters) pm.counters -= ab.removeCounters.n;
+  if (discardIdxs) {
+    discardIdxs.sort((a, b) => b - a).forEach(i => {
+      const c = P.hand.splice(i, 1)[0];
+      if (c) { P.graveyard.push(c); playLog(G, P.name + ' discarded ' + c.name + ' to pay for ' + pm.card.name + '’s ability.'); }
+    });
+  }
+  if (victim) {
+    const vname = victim.card.name;
+    playRemovePerm(G, who, victim, 'graveyard');
+    playLog(G, P.name + ' sacrificed ' + vname + ' to pay for ' + pm.card.name + '’s ability.');
+  }
+  if (ab.oncePerTurn) { pm.abUsed = pm.abUsed || {}; pm.abUsed[idx] = playTurnStamp(G); }
+  if (!G.stack) G.stack = [];
+  const item = {
+    kind: 'ability', who: who, sourceName: pm.card.name, sourceCard: pm.card, sourcePermId: pm.id,
+    label: pm.card.name + '’s ability — ' + ab.label,
+    effects: ab.effects, target: opts.target || null, partial: ab.partial
+  };
+  item.needsTarget = !item.target && item.effects.some(playEffectNeedsTarget);
+  G.stack.push(item);
+  playLog(G, P.name + ' activated ' + pm.card.name + '’s ability — ' + ab.label + payDesc + '.');
+  playResolveStack(G);
+  return { ok: true };
+}
+
+/* The AI's conservative activated-ability use, run at the end of
+   each of its main phases: a damage ability (a "pinger") that
+   can kill an opposing creature worth killing (power 2 or more,
+   or a commander), or that finishes the human outright. It
+   never pays a sacrifice / discard / life cost speculatively,
+   and it never taps anything just because it can. */
+function playAiUseAbilities(G, who) {
+  const P = G.players[who];
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  const foe = G.players[foeKey];
+  let guard = 0;
+  while (guard++ < 8 && !G.winner) {
+    let acted = false;
+    for (let pi = 0; pi < P.battlefield.length && !acted; pi++) {
+      const pm = P.battlefield[pi];
+      const opts = playActivatedOptions(G, who, pm, 'main');
+      for (let oi = 0; oi < opts.length && !acted; oi++) {
+        const ab = opts[oi].ab;
+        if (ab.sacrifice || ab.discard || ab.payLife) continue;
+        const dmg = ab.effects.find(e => e.kind === 'damage' && (e.target === 'any' || e.target === 'creature'));
+        if (!dmg) continue;
+        const victims = foe.battlefield.filter(v => v.card.isCreature && playEffToughness(v) <= dmg.amount &&
+          !playHasKw(v, 'indestructible') && playTargetLegal(G, who, pm.card, foeKey, v).ok &&
+          (playEffPower(v) >= 2 || v.isCommander))
+          .sort((a, b) => playEffPower(b) - playEffPower(a));
+        if (victims.length) {
+          playActivateAbility(G, who, pm.id, opts[oi].idx, { target: { kind: 'perm', player: foeKey, permId: victims[0].id } });
+          acted = true;
+        } else if (dmg.target === 'any' && foe.life <= dmg.amount) {
+          playActivateAbility(G, who, pm.id, opts[oi].idx, { target: { kind: 'player', player: foeKey } });
+          acted = true;
+        }
+      }
+    }
+    if (!acted) break;
+  }
+}
+
+/* The AI's pre-combat pump: just before it declares attackers, a
+   creature that can attack and has a MANA-ONLY self-pump
+   activated ability gets pumped once (a tap cost would take the
+   creature out of the attack, and any other cost is never paid
+   speculatively). */
+function playAiPreCombatPumps(G) {
+  const who = 'ai';
+  const P = G.players[who];
+  P.battlefield.filter(pm => playCanAttack(pm)).forEach(pm => {
+    const opts = playActivatedOptions(G, who, pm, 'combat');
+    const pump = opts.find(o => !o.ab.tapCost && !o.ab.sacrifice && !o.ab.discard && !o.ab.payLife && !o.ab.removeCounters &&
+      o.ab.effects.length === 1 && o.ab.effects[0].kind === 'pump' && o.ab.effects[0].target === 'self');
+    if (pump) playActivateAbility(G, who, pm.id, pump.idx, {});
+  });
+}
+
 /* Expand deck entries into a library, capped by how many copies of
    each printing the member actually owns. entries: [{card: raw
    Scryfall object, qty}]; ownedById: {scryfallId: totalOwned}. */
@@ -11785,7 +12249,10 @@ function playNewPerm(G, card) {
        sweep, and +1/+1 and -1/-1 counters annihilate only in the
        loose sense that both subtract here — the engine tracks them
        in separate fields). */
-    minusCounters: 0
+    minusCounters: 0,
+    /* v70: once-per-turn activated-ability stamps, by ability
+       index -> turn stamp (see playParseActivatedAbilities). */
+    abUsed: null
   };
 }
 
@@ -11857,16 +12324,16 @@ function playRemovePerm(G, who, pm, dest) {
        it fires its dies/leaves triggers (collected above) and
        never reaches a graveyard or exile. */
   } else if (dest === 'exile') {
-    P.exile.push(pm.card);
+    P.exile.push(pm.wholeCard || pm.card); /* v70: a split face leaves as the whole card */
   } else if (dest === 'hand') {
     /* v69: bounce. Commanders and tokens never reach this branch —
        the commander rule above already sent a commander to the
        command zone (the v61 rule fires on ANY departure from the
        battlefield, death, exile and bounce alike, so no extension
        was needed), and tokens ceased to exist above. */
-    P.hand.push(pm.card);
+    P.hand.push(pm.wholeCard || pm.card); /* v70: whole split card, as above */
   } else {
-    P.graveyard.push(pm.card);
+    P.graveyard.push(pm.wholeCard || pm.card); /* v70: whole split card, as above */
   }
   playRefreshEquip(G);
 }
@@ -11917,6 +12384,7 @@ function playPlanPayment(P, cost) {
   const used = new Array(sources.length).fill(false);
   const taps = [];
   const pool = []; // mana units already produced by chosen taps ('*' = any colour, WUBRG only)
+  let flexGeneric = 0; // v70: generic owed by {2/X} pips settled the generic way (see payPip)
   function unitsOf(opt) { return opt.anyColor ? ['*'] : opt.mana.slice(); }
   function flexScore(opt, opts) {
     if (opt.anyColor) return 90 + (opt.damage ? 100 : 0);
@@ -11968,10 +12436,20 @@ function playPlanPayment(P, cost) {
       taps.pop();
       used[cand.si] = false;
     }
+    /* v70: a {2/X} pip can instead be settled with generic mana —
+       record the debt and let the generic phase below pay it
+       (backtracking restores the debt, like the pool above). */
+    const alt = opts.find(o => /^#\d+$/.test(o));
+    if (alt) {
+      const n = parseInt(alt.slice(1), 10);
+      flexGeneric += n;
+      if (payPip(i + 1)) return true;
+      flexGeneric -= n;
+    }
     return false;
   }
   if (!payPip(0)) return null;
-  let genericLeft = (cost.generic || 0) - pool.length;
+  let genericLeft = (cost.generic || 0) + flexGeneric - pool.length;
   if (genericLeft > 0) {
     function genericScore(opt) {
       const units = opt.anyColor ? ['*'] : opt.mana;
@@ -12133,11 +12611,29 @@ function playEnterPermanent(G, who, card, target) {
 
 /* target: null, or {kind:'player', player:'you'|'ai'}, or
    {kind:'perm', player:'you'|'ai', permId}. */
-function playCast(G, who, handIdx, target, modeEffect) {
+function playCast(G, who, handIdx, target, modeEffect, faceIdx) {
   const P = G.players[who];
   const card = P.hand[handIdx];
   if (!card) return { ok: false, reason: 'No card there.' };
   if (card.isLand) return { ok: false, reason: 'Lands are played, not cast.' };
+  /* v70: a SPLIT card is cast as ONE of its halves, at that
+     half's own cost — the other half simply does not happen.
+     faceIdx is the caster's choice (the human picks in the UI
+     half-chooser); with no choice supplied — the AI / headless
+     path — the first PAYABLE half is used, the same fallback
+     modal spells use for an unchosen mode. Fuse (casting both
+     halves together for their combined cost) is not modelled:
+     that is what the old combined-cost behaviour accidentally
+     charged, and it stays out. */
+  let castCard = card;
+  if (card.isSplit && card.faces && card.faces.length) {
+    let fi = (typeof faceIdx === 'number' && card.faces[faceIdx]) ? faceIdx : -1;
+    if (fi < 0) {
+      fi = card.faces.findIndex(f => !!playPlanPayment(P, f.cost));
+      if (fi < 0) fi = 0;
+    }
+    castCard = card.faces[fi];
+  }
   /* v69: a modal spell resolves the mode its caster CHOSE
      (modeEffect, from the UI chooser or the AI's first-resolvable
      rule). With no choice supplied — the headless/AI path — the
@@ -12145,7 +12641,7 @@ function playCast(G, who, handIdx, target, modeEffect) {
      always supplies the choice, so a human's mode is never picked
      for them. A mode with no parsed effect arrives as
      { kind: 'manual' } and resolves as a manual note. */
-  let effect = modeEffect || playParseEffect(card);
+  let effect = modeEffect || playParseEffect(castCard);
   let modeText = null;
   if (effect.kind === 'modal') {
     const pick = effect.modes.find(m2 => m2.effect);
@@ -12155,14 +12651,14 @@ function playCast(G, who, handIdx, target, modeEffect) {
   if (effect.kind === 'counter') {
     return { ok: false, reason: 'counter-window' };
   }
-  const isPerm = card.isCreature || card.isArtifact || card.isEnchantment || card.isPlaneswalker;
+  const isPerm = castCard.isCreature || castCard.isArtifact || castCard.isEnchantment || castCard.isPlaneswalker;
   const needsTarget = playSpellNeedsTarget(effect) ||
-    (isPerm && !!playEtbTargetEffect(card));
+    (isPerm && !!playEtbTargetEffect(castCard));
   if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
-  const pay = playPayCost(G, who, card.cost);
-  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + '.' };
+  const pay = playPayCost(G, who, castCard.cost);
+  if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (castCard.manaCost || 'its cost') + '.' };
   P.hand.splice(handIdx, 1);
-  playLog(G, P.name + ' cast ' + card.name + pay.desc + '.');
+  playLog(G, P.name + ' cast ' + castCard.name + (castCard !== card ? ' (one half of ' + card.name + ' — the other half does not happen)' : '') + pay.desc + '.');
   if (modeText) playLog(G, P.name + ' chose the mode: "' + modeText + '".');
   /* v66: the spell goes on the stack and resolves from there
      (immediately, when nothing else is pending). Its ETB trigger,
@@ -12170,8 +12666,8 @@ function playCast(G, who, handIdx, target, modeEffect) {
      resolves on top of the stack, after the spell itself. */
   if (!G.stack) G.stack = [];
   const spellItem = {
-    kind: 'spell', who: who, card: card, effect: effect, target: target || null,
-    isPerm: isPerm, commander: false, label: card.name, modeText: modeText
+    kind: 'spell', who: who, card: castCard, wholeCard: castCard !== card ? card : null, effect: effect, target: target || null,
+    isPerm: isPerm, commander: false, label: castCard.name, modeText: modeText
   };
   /* v69: an AI spell carries the counterspell window flag — when
      it reaches the top of the stack, the human may be offered a
@@ -12180,8 +12676,10 @@ function playCast(G, who, handIdx, target, modeEffect) {
   G.stack.push(spellItem);
   /* v68: "whenever you cast a spell" triggers go on the stack ON
      TOP of the spell, so they resolve before it — the real rule.
-     The drain below handles both. */
-  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: card }, playEventWatchers(G)));
+     The drain below handles both. v70: for a split cast, the
+     event carries the FACE that was cast (its types are the
+     spell's types). */
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: castCard }, playEventWatchers(G)));
   playResolveStack(G);
   return { ok: true, effect: effect };
 }
@@ -12754,12 +13252,24 @@ function playAiMain(G, who) {
       .sort((a, b) => b.c.cmc - a.c.cmc);
     if (creatures.length) { playCast(G, who, creatures[0].i, playAiEtbTarget(G, who, creatures[0].c)); continue; }
     const perms = P.hand.map((c, i) => ({ c: c, i: i }))
-      .filter(x => (x.c.isArtifact || x.c.isEnchantment || x.c.isPlaneswalker) && playTryPay(P, x.c.cost))
+      .filter(x => (x.c.isArtifact || x.c.isEnchantment || x.c.isPlaneswalker) &&
+        /* v70: a split permanent (a Room) is payable if either half is */
+        (x.c.isSplit ? x.c.faces.some(f => !!playTryPay(P, f.cost)) : !!playTryPay(P, x.c.cost)))
       .sort((a, b) => b.c.cmc - a.c.cmc);
     if (perms.length) { playCast(G, who, perms[0].i, playAiEtbTarget(G, who, perms[0].c)); continue; }
     let acted = false;
-    const spells = P.hand.map((c, i) => ({ c: c, i: i, eff: playParseEffect(c) }))
-      .filter(x => (x.c.isInstant || x.c.isSorcery) && playTryPay(P, x.c.cost));
+    const spells = P.hand.map((c, i) => {
+      /* v70: a split spell is planned by its first PAYABLE half —
+         that half's effect is what the branches below judge, and
+         playCast's own fallback casts that same half. */
+      let eff = playParseEffect(c), payable = !!playTryPay(P, c.cost);
+      if (c.isSplit && c.faces) {
+        const fi = c.faces.findIndex(f => !!playTryPay(P, f.cost));
+        payable = fi >= 0;
+        eff = payable ? playParseEffect(c.faces[fi]) : { kind: 'none' };
+      }
+      return { c: c, i: i, eff: eff, payable: payable };
+    }).filter(x => (x.c.isInstant || x.c.isSorcery) && x.payable);
     for (let s = 0; s < spells.length && !acted; s++) {
       const sp = spells[s];
       let eff = sp.eff;
@@ -12816,6 +13326,10 @@ function playAiMain(G, who) {
     }
     if (!acted) break;
   }
+  /* v70: the AI's own simple activated abilities — a pinger that
+     kills something worthwhile, or a lethal ping (conservative
+     by design; see playAiUseAbilities). */
+  if (!G.winner && !paused()) playAiUseAbilities(G, who);
 }
 
 /* The AI attacks with everything that is not clearly suicidal:
@@ -12874,6 +13388,9 @@ function playAiRunTurn(G) {
   }
   if (G.aiStage === 'attack') {
     G.aiStage = null;
+    /* v70: a mana-only self-pump on a creature about to attack
+       is the one clearly-good pre-combat activation. */
+    playAiPreCombatPumps(G);
     const atk = playAiChooseAttackers(G);
     if (atk.length) {
       playDeclareAttackers(G, 'ai', atk);
@@ -12957,6 +13474,11 @@ function playHandTileWidth(n, innerW, handH, labelH) {
 const playUI = {
   game: null, selHand: -1, attackers: new Set(), blocks: {},
   selBlocker: null, pendingCast: null, modeCast: null, deckSizeNote: '', busy: false,
+  /* v70: splitCast = the half-chooser for a split card in hand;
+     pendingAbility = a multi-part activated-ability cost being
+     collected ({ permId, idx, label, stage, sacPermId,
+     discardIdxs }). */
+  splitCast: null, pendingAbility: null,
   selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {},
   /* v66: what to do once a paused stack fully settles
      ('attackers' after begin-combat triggers, 'end-turn' after
@@ -13261,6 +13783,7 @@ async function playStartGame() {
       '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).' + modeNote;
     playUI.game.log.push(playUI.deckSizeNote);
     playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null; playUI.modeCast = null;
+    playUI.splitCast = null; playUI.pendingAbility = null;
     playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
     $('#play-game').hidden = false;
@@ -13311,6 +13834,7 @@ function playLockScroll(on) {
 function playQuitGame() {
   playUI.game = null;
   playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.modeCast = null;
+  playUI.splitCast = null; playUI.pendingAbility = null;
   playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
   const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
   const look = $('#play-look'); if (look) look.hidden = true;
@@ -13537,6 +14061,35 @@ function renderPlay() {
   log.scrollTop = log.scrollHeight;
 }
 
+/* v70: the activated-ability buttons for one of your permanents
+   — one per ability usable RIGHT NOW in the current window,
+   labelled with its cost and effect in plain words ("Tap: deal 1
+   damage"). An ability whose cost cannot be paid exactly, or
+   whose timing restriction does not fit, is simply not offered. */
+function playAbilityButtonsHtml(G, pm, ctx) {
+  const opts = playActivatedOptions(G, 'you', pm, ctx);
+  if (!opts.length) return '';
+  return opts.map(o => '<button type="button" class="btn btn-accent" data-pact="btn" data-act="activate" data-pid="' + pm.id + '" data-aidx="' + o.idx + '">' +
+    esc(o.ab.label) + (o.ab.partial ? ' <span class="muted">(partly manual)</span>' : '') + '</button>').join('');
+}
+
+/* v70: finish collecting an activated ability's choices and use
+   it. Shared by the 'activate' button (no choices needed) and
+   the last tap of a multi-part cost (sacrifice / discard /
+   target). */
+function playFinishPendingAbility() {
+  const G = playUI.game;
+  const pa = playUI.pendingAbility;
+  if (!G || !pa) return;
+  playUI.pendingAbility = null;
+  const res = playActivateAbility(G, 'you', pa.permId, pa.idx, {
+    target: pa.target || null, sacPermId: pa.sacPermId, discardIdxs: pa.discardIdxs || []
+  });
+  if (!res.ok) showNotice(res.reason, 4500);
+  if (G.pendingLook) playUI.lookBottom = new Set();
+  renderPlay();
+}
+
 function playSelectedCard() {
   const G = playUI.game;
   if (!G || playUI.selHand < 0) return null;
@@ -13591,6 +14144,16 @@ function renderPlayActions() {
        hand. This outranks every panel except a stack target. */
     html = '<p><strong>' + esc(G.pendingDiscard.label || 'A trigger') + '</strong> — tap ' + G.pendingDiscard.n +
       ' card' + (G.pendingDiscard.n > 1 ? 's' : '') + ' in your hand to discard.</p>';
+  } else if (playUI.pendingAbility) {
+    /* v70: collecting the choices of an activated ability whose
+       cost or effect needs taps (a sacrifice victim, discards, a
+       target). Nothing is paid until every choice is made. */
+    const pa = playUI.pendingAbility;
+    const stageText = pa.stage === 'sac' ? 'tap the permanent to sacrifice for it (on your side). Nothing is paid yet.' :
+      pa.stage === 'discard' ? 'tap ' + (pa.discardLeft || 1) + ' more card' + ((pa.discardLeft || 1) > 1 ? 's' : '') + ' in your hand to discard for it. Nothing is paid yet.' :
+      'tap its target' + (pa.targetSpec ? ' — ' + playSpecNoun(pa.targetSpec) + ' on either battlefield.' : pa.targetKind === 'any' ? ' — a creature or a player’s life total (tap a name bar).' : ' — a creature on either battlefield.');
+    html = '<p>Using <strong>' + esc(pa.label) + '</strong> — ' + stageText + '</p>' +
+      '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-ability">Cancel</button></div>';
   } else if (G.step === 'over') {
     html = '<p class="play-result">' + (G.winner === 'you' ? '🏆 You win!' : 'The Practice AI wins this one.') + '</p>' +
       '<button type="button" class="btn btn-accent" data-pact="btn" data-act="again">Back to deck choice</button>';
@@ -13602,6 +14165,10 @@ function renderPlayActions() {
     html = '<p>Tap your creatures to choose attackers (they tap to attack; a creature that just came in can’t attack yet).</p>' +
       '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="confirm-attack">Attack with ' + playUI.attackers.size + ' chosen</button>' +
       '<button type="button" class="btn" data-pact="btn" data-act="no-attack">No attacks</button></div>';
+    /* v70: instant-speed activated abilities can also be used
+       while choosing attackers (sorcery-speed ones cannot). */
+    const atkAbils = you.battlefield.map(pm => playAbilityButtonsHtml(G, pm, 'combat')).filter(Boolean).join('');
+    if (atkAbils) html += '<p class="muted small" style="margin-top:6px;">Abilities you can use right now:</p><div class="row wrap gap">' + atkAbils + '</div>';
   } else if (G.step === 'blockers') {
     const names = Object.keys(playUI.blocks).map(bid => {
       const b = you.battlefield.find(pm => pm.id === Number(bid));
@@ -13612,6 +14179,10 @@ function renderPlayActions() {
       (names.length ? '<br>' + esc(names.join(' · ')) : '') + '</p>' +
       '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="done-block">Done — resolve combat</button>' +
       '<button type="button" class="btn" data-pact="btn" data-act="clear-block">Clear blocks</button></div>';
+    /* v70: instant-speed activated abilities can also be used
+       while choosing blockers. */
+    const blkAbils = you.battlefield.map(pm => playAbilityButtonsHtml(G, pm, 'combat')).filter(Boolean).join('');
+    if (blkAbils) html += '<p class="muted small" style="margin-top:6px;">Abilities you can use right now:</p><div class="row wrap gap">' + blkAbils + '</div>';
   } else if (G.step === 'discard') {
     html = '<p>You have ' + you.hand.length + ' cards — tap ' + (you.hand.length - 7) + ' to discard down to 7.</p>';
   } else if (G.step === 'ai') {
@@ -13624,6 +14195,24 @@ function renderPlayActions() {
   } else { // main1 / main2
     if (G.pendingLook) {
       html = '<p>Finish the look at the top of your library first — use the panel above your hand.</p>';
+    } else if (playUI.splitCast) {
+      /* v70: the half-chooser for a SPLIT card — you cast ONE
+         half at that half's own cost; the other half does not
+         happen. An unpayable half is shown disabled; a half
+         whose effect the game cannot run is marked manual (it
+         still casts, at face value, like any manual spell). */
+      const sc = playUI.splitCast;
+      html = '<p><strong>' + esc(sc.card.name) + '</strong> is a split card — cast ONE half at its own cost:</p><div class="row wrap gap">' +
+        sc.card.faces.map((f, fi) => {
+          const fEff = playParseEffect(f);
+          const fAfford = !!playTryPay(you, f.cost);
+          const firstLine = String(f.oracleText || '').split('\n')[0];
+          return '<button type="button" class="btn ' + (fAfford ? 'btn-accent' : 'btn-ghost') + '" data-pact="btn" data-act="cast-face" data-midx="' + fi + '"' + (fAfford ? '' : ' disabled') + '>' +
+            esc(f.name) + (f.manaCost ? ' (' + esc(f.manaCost) + ')' : '') +
+            (fEff.kind === 'none' ? ' <span class="muted">(manual effect)</span>' : '') +
+            '<br><span class="small">' + esc(firstLine) + '</span></button>';
+        }).join('') +
+        '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.modeCast) {
       /* v69: the cast-time mode chooser for a "choose one —"
          spell. Resolvable modes are solid; manual modes are
@@ -13653,7 +14242,9 @@ function renderPlayActions() {
       if (sel) {
         const eff = playParseEffect(sel);
         const etbT = playEtbTargetEffect(sel);
-        const afford = !!playTryPay(you, sel.cost);
+        /* v70: a split card is affordable if ANY half is — the
+           Cast button opens the half-chooser. */
+        const afford = sel.isSplit ? sel.faces.some(f => !!playTryPay(you, f.cost)) : !!playTryPay(you, sel.cost);
         html = '<p><strong>' + esc(sel.name) + '</strong> — ' + esc(sel.typeLine) + (sel.manaCost ? ' · ' + esc(sel.manaCost) : '') + '</p><div class="row wrap gap">';
         if (sel.isLand) {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="play-land"' + (you.landsPlayed >= 1 ? ' disabled' : '') + '>Play land</button>';
@@ -13661,6 +14252,7 @@ function renderPlayActions() {
         } else {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford && eff.kind !== 'counter' ? '' : ' disabled') + '>Cast</button>';
           if (!afford) html += '<span class="muted small">Not enough mana yet.</span>';
+          if (sel.isSplit) html += '<span class="muted small">A split card — you cast ONE half at that half’s own cost; the other half does not happen.</span>';
           if (etbT) html += '<span class="muted small">Its enter effect needs a target — you’ll tap it after tapping Cast.</span>';
           if (eff.kind === 'modal') html += '<span class="muted small">Choose one — you’ll pick which mode happens when you cast it.</span>';
           if (eff.kind === 'counter') html += '<span class="muted small">A counterspell is cast in answer to a spell — when the Practice AI casts one you can stop, the game will offer this card.</span>';
@@ -13681,12 +14273,14 @@ function renderPlayActions() {
         } else {
           html += '<span class="muted small">This Equipment’s equip cost isn’t a plain mana cost — equip it by hand using the card text.</span>';
         }
-        html += '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
+        html += playAbilityButtonsHtml(G, selPm, 'main') +
+          '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
       } else if (selPm) {
         const hosts = you.battlefield.filter(pm => pm.attachedTo === selPm.id).map(pm => pm.card.name);
         html = '<p><strong>' + esc(selPm.card.name) + '</strong>' + (hosts.length ? ' — carrying ' + esc(hosts.join(', ')) : '') + '</p>' +
-          '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
+          '<div class="row wrap gap">' + playAbilityButtonsHtml(G, selPm, 'main') +
+          '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
       } else {
         html = '<p class="muted">Tap a card in your hand to play or cast it. Lands and mana rocks auto-tap to pay for spells. Tap your Equipment on the battlefield to equip it.</p>';
@@ -13736,6 +14330,7 @@ function playFinishHumanTurn() {
   if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
   playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null; playUI.modeCast = null;
+  playUI.splitCast = null; playUI.pendingAbility = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
@@ -13831,7 +14426,7 @@ function playResolvePendingCast(target) {
   playUI.pendingCast = null;
   let res;
   if (pc.commander) res = playCastCommander(G, 'you', target);
-  else res = playCast(G, 'you', pc.idx, target, pc.modeEffect || null); /* v69: a chosen modal mode rides along */
+  else res = playCast(G, 'you', pc.idx, target, pc.modeEffect || null, pc.faceIdx); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too */
   if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4000);
   playUI.selHand = -1;
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -13872,6 +14467,44 @@ function playHandlePermTap(side, pid) {
       playAfterStack();
     } else {
       showNotice('That trigger needs a creature target.', 3500);
+    }
+    return;
+  }
+  if (playUI.pendingAbility) {
+    /* v70: a tap is a choice for the ability being collected —
+       the sacrifice victim, or its target. */
+    const pa = playUI.pendingAbility;
+    if (pa.stage === 'sac') {
+      if (side !== 'you' || !pm) { showNotice('Tap one of your own permanents to sacrifice.', 3500); return; }
+      if (!playSacMatches(pa.sacSpec, pm) || (pa.sacSpec.scope === 'another' && pm.id === pa.permId)) {
+        showNotice('That ability needs ' + (pa.sacSpec.types ? 'a ' + pa.sacSpec.types[0] : 'a permanent') + ' to sacrifice.', 3500);
+        return;
+      }
+      pa.sacPermId = pid;
+      const ab = playParseActivatedAbilities((G.players.you.battlefield.find(x => x.id === pa.permId) || {}).card || {})[pa.idx];
+      if (ab && ab.discard) { pa.stage = 'discard'; pa.discardLeft = ab.discard; renderPlay(); return; }
+      const te = ab ? ab.effects.find(playEffectNeedsTarget) : null;
+      if (te) {
+        pa.stage = 'target';
+        pa.targetSpec = te.spec || null;
+        pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
+        renderPlay();
+        return;
+      }
+      playFinishPendingAbility();
+      return;
+    }
+    if (pa.stage === 'target') {
+      if (pa.targetSpec) {
+        if (!pm) { showNotice('That needs a target on the battlefield.'); return; }
+        if (!playSpecMatchesPm(pa.targetSpec, pm)) { showNotice('That ability needs ' + playSpecNoun(pa.targetSpec) + '.', 3500); return; }
+      } else if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.'); return; }
+      const srcPm = G.players.you.battlefield.find(x => x.id === pa.permId);
+      const legal = srcPm ? playTargetLegal(G, 'you', srcPm.card, side, pm) : { ok: false, reason: 'That permanent is gone.' };
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+      pa.target = { kind: 'perm', player: side, permId: pid };
+      playFinishPendingAbility();
+      return;
     }
     return;
   }
@@ -13948,6 +14581,17 @@ function playHandlePermTap(side, pid) {
 function playHandlePlayerTap(side) {
   const G = playUI.game;
   if (!G) return;
+  /* v70: a player tap can be the target of an activated ability
+     being collected (a pinger aimed at a life total). */
+  if (playUI.pendingAbility && playUI.pendingAbility.stage === 'target') {
+    if (playUI.pendingAbility.targetKind !== 'any' && playUI.pendingAbility.targetKind !== 'player') {
+      showNotice('That ability can’t target a player.', 3500);
+      return;
+    }
+    playUI.pendingAbility.target = { kind: 'player', player: side };
+    playFinishPendingAbility();
+    return;
+  }
   /* v66: a player tap can be the target of a paused stack trigger. */
   if (G.pendingStackTarget) {
     const eff = (G.pendingStackTarget.effects || []).find(playEffectNeedsTarget);
@@ -13977,6 +14621,28 @@ function playHandleHandTap(idx) {
   if (G.pendingDiscard) {
     playApplyDiscard(G, idx);
     if (!G.pendingDiscard) playAfterStack(); else renderPlay();
+    return;
+  }
+  /* v70: a hand tap can be a discard CHOICE for an activated
+     ability's cost — the cards are only actually discarded when
+     every choice is in and the cost is paid. */
+  if (playUI.pendingAbility && playUI.pendingAbility.stage === 'discard') {
+    const pa = playUI.pendingAbility;
+    if (pa.discardIdxs.indexOf(idx) >= 0) { showNotice('That card is already picked.', 3000); return; }
+    pa.discardIdxs.push(idx);
+    pa.discardLeft = (pa.discardLeft || 1) - 1;
+    if (pa.discardLeft > 0) { renderPlay(); return; }
+    const srcPm = you.battlefield.find(x => x.id === pa.permId);
+    const ab = srcPm ? playParseActivatedAbilities(srcPm.card)[pa.idx] : null;
+    const te = ab ? ab.effects.find(playEffectNeedsTarget) : null;
+    if (te) {
+      pa.stage = 'target';
+      pa.targetSpec = te.spec || null;
+      pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
+      renderPlay();
+      return;
+    }
+    playFinishPendingAbility();
     return;
   }
   if (G.step === 'discard') {
@@ -14019,7 +14685,7 @@ function playFinishYourCombat() {
   renderPlay();
 }
 
-function playHandleButton(act, midx) {
+function playHandleButton(act, midx, pid, aidx) {
   const G = playUI.game;
   if (!G) return;
   const you = G.players.you;
@@ -14038,22 +14704,79 @@ function playHandleButton(act, midx) {
     if (!mode) { renderPlay(); return; }
     if (!mode.effect) {
       /* a manual mode: cast it as-is — resolution logs the note */
-      const res = playCast(G, 'you', mc.idx, null, { kind: 'manual', text: mode.text });
+      const res = playCast(G, 'you', mc.idx, null, { kind: 'manual', text: mode.text }, mc.faceIdx);
       if (!res.ok) showNotice(res.reason, 4000);
       playUI.selHand = -1;
       renderPlay();
       return;
     }
     if (playSpellNeedsTarget(mode.effect)) {
-      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text };
+      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text, faceIdx: mc.faceIdx };
       renderPlay();
     } else {
-      const res = playCast(G, 'you', mc.idx, null, mode.effect);
+      const res = playCast(G, 'you', mc.idx, null, mode.effect, mc.faceIdx);
       if (!res.ok) showNotice(res.reason, 4000);
       playUI.selHand = -1;
       if (G.pendingLook) playUI.lookBottom = new Set();
       renderPlay();
     }
+    return;
+  }
+  if (act === 'cast-face') {
+    /* v70: a half was picked in the split chooser. A modal half
+       opens the mode chooser for that half; a targeted half goes
+       to the target tap; anything else casts straight away. */
+    const sc = playUI.splitCast;
+    if (!sc) return;
+    const fi = Number(midx);
+    const face = sc.card.faces[fi];
+    playUI.splitCast = null;
+    if (!face) { renderPlay(); return; }
+    const fEff = playParseEffect(face);
+    if (fEff.kind === 'modal') {
+      playUI.modeCast = { idx: sc.idx, card: face, modal: fEff, faceIdx: fi };
+      renderPlay();
+    } else if (playSpellNeedsTarget(fEff)) {
+      playUI.pendingCast = { idx: sc.idx, card: face, effect: fEff, faceIdx: fi };
+      renderPlay();
+    } else if (playEtbTargetEffect(face)) {
+      playUI.pendingCast = { idx: sc.idx, card: face, effect: playEtbTargetEffect(face), etb: true, faceIdx: fi };
+      renderPlay();
+    } else {
+      const res = playCast(G, 'you', sc.idx, null, null, fi);
+      if (!res.ok) showNotice(res.reason, 4000);
+      playUI.selHand = -1;
+      if (G.pendingLook) playUI.lookBottom = new Set();
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'activate') {
+    /* v70: an activated-ability button on one of your permanents.
+       Choices are collected in order — sacrifice victim, then
+       discards, then the target — and NOTHING is paid until every
+       choice is made and playActivateAbility validates the whole
+       cost at once. */
+    const pm = you.battlefield.find(x => x.id === Number(pid));
+    if (!pm) return;
+    const aidx = Number(aidx);
+    const ab = playParseActivatedAbilities(pm.card)[aidx];
+    if (!ab) return;
+    const pa = { permId: pm.id, idx: aidx, label: pm.card.name + ' — ' + ab.label, stage: null, sacPermId: null, discardIdxs: [], target: null };
+    if (ab.sacrifice && ab.sacrifice.scope !== 'self') pa.stage = 'sac';
+    else if (ab.discard) { pa.stage = 'discard'; pa.discardLeft = ab.discard; }
+    else {
+      const te = ab.effects.find(playEffectNeedsTarget);
+      if (te) {
+        pa.stage = 'target';
+        pa.targetSpec = te.spec || null;
+        pa.targetKind = te.kind === 'damage' ? te.target : (te.spec ? 'perm' : 'creature');
+      }
+    }
+    if (!pa.stage) { playUI.pendingAbility = pa; playFinishPendingAbility(); return; }
+    if (pa.stage === 'sac') pa.sacSpec = ab.sacrifice;
+    playUI.pendingAbility = pa;
+    renderPlay();
     return;
   }
   if (act === 'keep') { playKeepHand(G); renderPlay(); return; }
@@ -14069,6 +14792,14 @@ function playHandleButton(act, midx) {
     const idx = playUI.selHand;
     const card = you.hand[idx];
     if (!card) return;
+    if (card.isSplit) {
+      /* v70: a split card opens the half-chooser — you cast ONE
+         half at its own cost; the whole-card cost is never what
+         a half costs. */
+      playUI.splitCast = { idx: idx, card: card };
+      renderPlay();
+      return;
+    }
     const eff = playParseEffect(card);
     const etbT = playEtbTargetEffect(card);
     if (eff.kind === 'modal') {
@@ -14134,7 +14865,8 @@ function playHandleButton(act, midx) {
     playAfterStack();
     return;
   }
-  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; renderPlay(); return; }
+  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; renderPlay(); return; }
+  if (act === 'cancel-ability') { playUI.pendingAbility = null; renderPlay(); return; }
   if (act === 'deselect') { playUI.selHand = -1; renderPlay(); return; }
   if (act === 'view-sel') { const c = playSelectedCard(); if (c) playZoom(c); return; }
   if (act === 'go-combat') {
@@ -14177,7 +14909,7 @@ function playHandleButton(act, midx) {
   }
   if (act === 'clear-block') { playUI.blocks = {}; playUI.selBlocker = null; renderPlay(); return; }
   if (act === 'end-turn') {
-    playUI.selHand = -1; playUI.pendingCast = null;
+    playUI.selHand = -1; playUI.pendingCast = null; playUI.splitCast = null; playUI.pendingAbility = null;
     /* v66: the end step comes first — its triggers fire (and
        settle) before the cleanup step's discard. */
     if (playEndStep(G)) { playUI.afterStack = 'end-turn'; renderPlay(); return; }
@@ -14207,7 +14939,7 @@ function initPlay() {
       if (playUI.game) playSearchToggle(playUI.game, Number(el.getAttribute('data-idx')));
       renderPlay();
     }
-    else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'), el.getAttribute('data-midx'));
+    else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'), el.getAttribute('data-midx'), el.getAttribute('data-pid'), el.getAttribute('data-aidx'));
   });
   /* v63: if the phone rotates or the viewport changes mid-game,
      re-render so the hand grid re-fits (renderPlay is idempotent —
