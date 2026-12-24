@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v68'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v69'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9968,22 +9968,334 @@ function playNormalizeCard(raw) {
   return norm;
 }
 
+/* ================= v69 (Play abilities batch 5): spell parser
+   round 2 + modal "choose one" =================
+   The instant/sorcery vocabulary grows: destroy / exile / bounce
+   for ANY permanent type (through a strict target spec), damage
+   sweeps, library-search ramp, hard and soft counterspells, and
+   modal "choose one —" spells AND modal enters-the-battlefield
+   triggers — the choice always belongs to the player (the v66
+   build auto-ran one mode of a modal ETB with no choice offered;
+   v67 corrected the claim, this batch builds the real chooser).
+   Everything resolves through the v66 stack and the existing
+   target-tap flow, with v67's hexproof / shroud / protection
+   legality enforced. Divided damage is deliberately NOT here:
+   the target flow is single-target, and an allocation UI is a
+   subsystem of its own — those spells stay manual, as printed
+   below in "How it plays". Regeneration is not modelled. */
+
+/* The target phrase after "destroy target …" / "exile target …" /
+   "return target … to its owner's hand", as a spec:
+   { types: ['creature', …] } for one or more of the five
+   permanent types joined by "or", { any: true } for "permanent",
+   { any: true, nonland: true } for "nonland permanent". Anything
+   carrying a qualifier ("nonblack creature", "tapped creature",
+   "creature you don't control", "creature card from a
+   graveyard") returns null — the effect stays manual. */
+const PLAY_SPEC_TYPES = { creature: 'isCreature', artifact: 'isArtifact', enchantment: 'isEnchantment', land: 'isLand', planeswalker: 'isPlaneswalker' };
+function playParseTargetSpec(rawPhrase) {
+  const phrase = String(rawPhrase || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '');
+  if (phrase === 'permanent') return { any: true };
+  if (phrase === 'nonland permanent') return { any: true, nonland: true };
+  const parts = phrase.split(/\s+or\s+/).map(s => s.trim());
+  if (!parts.length || parts.some(p => !PLAY_SPEC_TYPES[p])) return null;
+  return { types: parts };
+}
+function playSpecMatchesPm(spec, pm) {
+  if (!spec || !pm) return false;
+  if (spec.any) return spec.nonland ? !pm.card.isLand : true;
+  return (spec.types || []).some(t => !!pm.card[PLAY_SPEC_TYPES[t]]);
+}
+function playSpecNoun(spec) {
+  if (!spec) return 'a permanent';
+  if (spec.any) return spec.nonland ? 'a nonland permanent' : 'a permanent';
+  return 'a ' + spec.types.join(' or ');
+}
+
+/* "Search your library for …" — the common ramp shapes, parsed
+   from ONE sentence: a basic land card / a land card / a card
+   with one of the listed basic land types, going onto the
+   battlefield (tapped where printed) and/or into the hand, then
+   shuffle. Returns { filter, count, upTo, dests } or null.
+   dests is the ordered destination list: one entry for the
+   single-destination shapes, two for the Cultivate split (the
+   first card found goes onto the battlefield, the second into
+   the hand). Extra riders on the spell are NOT parsed here —
+   playParseEffect flags them partial and the search still
+   resolves, with the rider logged as manual. */
+function playParseSearchSentence(sentence) {
+  const s = String(sentence || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  if (!/^search your library for /i.test(s) || !/\bshuffle\b/i.test(s)) return null;
+  const m = s.match(/^search your library for (.+), put (.+)$/i);
+  if (!m) return null;
+  let obj = m[1].trim().toLowerCase().split(/,\s*reveal\b/i)[0].trim();
+  const rest = m[2].trim();
+  const cm = obj.match(/^(up to )?(a|an|one|two|three|four|\d+)\s+(.+)$/i);
+  if (!cm) return null;
+  const count = playNumWord(cm[2]);
+  if (!count) return null;
+  const upTo = !!cm[1];
+  obj = cm[3].trim();
+  let filter = null;
+  if (obj === 'basic land card' || obj === 'basic land cards') filter = { basic: true };
+  else if (obj === 'land card' || obj === 'land cards') filter = { basic: false };
+  else {
+    const tm = obj.match(/^(.+?) cards?$/);
+    if (!tm) return null;
+    const types = tm[1].split(/\s*,\s*|\s+or\s+/).map(x => x.trim().replace(/^or\s+/, '')).filter(Boolean);
+    const BASIC_TYPES = ['plains', 'island', 'swamp', 'mountain', 'forest'];
+    if (!types.length || !types.every(t => BASIC_TYPES.indexOf(t) >= 0)) return null;
+    filter = { basic: false, types: types.map(t => t.charAt(0).toUpperCase() + t.slice(1)) };
+  }
+  let dests = null;
+  if (/^one onto the battlefield tapped and the other into your hand/i.test(rest)) dests = [{ to: 'battlefield', tapped: true }, { to: 'hand' }];
+  else if (/^one onto the battlefield and the other into your hand/i.test(rest)) dests = [{ to: 'battlefield', tapped: false }, { to: 'hand' }];
+  else if (/^(?:that card|it|those cards|them) onto the battlefield tapped/i.test(rest)) dests = [{ to: 'battlefield', tapped: true }];
+  else if (/^(?:that card|it|those cards|them) onto the battlefield/i.test(rest)) dests = [{ to: 'battlefield', tapped: false }];
+  else if (/^(?:that card|it|those cards|them) into your hand/i.test(rest)) dests = [{ to: 'hand' }];
+  if (!dests) return null;
+  if (dests.length === 2 && count !== 2) return null;
+  return { filter: filter, count: count, upTo: upTo, dests: dests };
+}
+function playSearchFilterMatches(card, filter) {
+  if (!card || !card.isLand || !filter) return false;
+  if (filter.basic) return /\bBasic\b/.test(card.typeLine || '');
+  if (filter.types) return filter.types.some(t => (card.typeLine || '').indexOf(t) >= 0);
+  return true;
+}
+function playSearchFilterNoun(filter) {
+  if (!filter) return 'land';
+  if (filter.basic) return 'basic land';
+  if (filter.types) return filter.types.join(' or ') + ' card';
+  return 'land';
+}
+
+/* Parse ONE effect clause — a modal mode, or one clause of a
+   spell-shaped trigger — into the shared effect vocabulary.
+   Returns the effect only when the clause is FULLY consumed by
+   the parse (a qualifier or a second effect makes it null, so
+   nothing is ever half-run silently). Removal effects carry a
+   target spec (playParseTargetSpec). cardName, when given, is
+   stripped from the leftover before judging it (a mode like
+   "Kolaghan's Command deals 2 damage…" names its own card). */
+function playParseClauseEffect(rawClause, cardName) {
+  let s = String(rawClause || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim().replace(/\.$/, '').trim();
+  if (!s) return null;
+  /* A trailing entwine line glued onto the last mode is an
+     additional-cost OPTION (choose both modes), not part of the
+     mode itself — a single-mode cast is unaffected by it, so the
+     mode still parses. playParseModal flags the card partial:
+     the choose-both option itself is not offered. */
+  s = s.replace(/\.?\s*entwine \{[^}]*\}(\s*\{[^}]*\})?\s*$/i, '').trim();
+  if (!s) return null;
+  let m = s.match(/^(destroy|exile) target (.+)$/i);
+  if (m) {
+    const spec = playParseTargetSpec(m[2]);
+    if (!spec) return null;
+    const eff = { kind: m[1].toLowerCase(), spec: spec };
+    eff.target = (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm';
+    return eff;
+  }
+  m = s.match(/^return target (.+?) to its owner[’']s hand$/i);
+  if (m) {
+    const spec = playParseTargetSpec(m[1]);
+    if (!spec) return null;
+    const eff = { kind: 'bounce', spec: spec };
+    eff.target = (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm';
+    return eff;
+  }
+  if (/^counter target spell$/i.test(s)) return { kind: 'counter', soft: null };
+  m = s.match(/^counter target spell unless its controller pays \{(\d+)\}$/i);
+  if (m) return { kind: 'counter', soft: { generic: parseInt(m[1], 10), pips: [], x: 0 } };
+  const search = playParseSearchSentence(s);
+  if (search) return Object.assign({ kind: 'search' }, search);
+  /* Damage modes get the spell parser's own shapes, including the
+     narrowing the whole engine already applies: "…to target
+     player or planeswalker" resolves against players (nothing in
+     this engine can damage a planeswalker — they just sit there),
+     and "…to each creature and each planeswalker" resolves
+     against creatures. Anything else left over — a restriction
+     ("with flying"), a second effect ("and you gain 1 life") —
+     keeps the mode manual: claiming it would over-run the mode. */
+  const dm = s.match(/deals (\d+) damage to (any target|target creature|target player|each creature|each opponent)/i);
+  if (dm) {
+    let leftover = (s.slice(0, dm.index) + ' ' + s.slice(dm.index + dm[0].length)).replace(/\s+/g, ' ').trim();
+    if (cardName) {
+      const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      [cardName, String(cardName).split(',')[0]].forEach(nm => { if (nm) leftover = leftover.replace(new RegExp(esc(nm), 'gi'), ' '); });
+    }
+    const restWords = leftover.replace(/[^a-z ]/gi, ' ').split(/\s+/).filter(w => w && ['or', 'and', 'each', 'planeswalker', 'planeswalkers'].indexOf(w) < 0);
+    if (!restWords.length) {
+      const t = dm[2].toLowerCase();
+      return { kind: 'damage', amount: parseInt(dm[1], 10), target: t === 'any target' ? 'any' : t === 'target player' ? 'player' : t === 'target creature' ? 'creature' : t === 'each creature' ? 'eachCreature' : 'eachOpponent' };
+    }
+  }
+  const t = playParseTriggerEffectText(s);
+  if (t) {
+    if (t.effect.kind === 'token') {
+      /* a token mode with a printed keyword ("…token with
+         flying") still resolves — the token is created vanilla
+         and the dropped keyword is logged at resolution. */
+      const kwRest = t.rest.replace(/\b(and|then)\b/gi, ' ').trim();
+      if (/^with [a-z, ]+$/i.test(kwRest)) { t.effect.droppedKw = true; return t.effect; }
+    }
+    let leftover = t.rest;
+    if (cardName) {
+      const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      [cardName, String(cardName).split(',')[0]].forEach(nm => { if (nm) leftover = leftover.replace(new RegExp(esc(nm), 'gi'), ' '); });
+    }
+    const filler = leftover.replace(/\b(and|then|the|a|an|of|your|you|it|its|that|to|on|in|with|from|this|card|cards)\b/gi, ' ').replace(/[^a-z0-9 ]/gi, ' ').trim();
+    if (filler.length <= 3) return t.effect;
+  }
+  return null;
+}
+
+/* Split the bullet modes out of a "choose one —" block. `tail` is
+   the text from just after the dash to the end of the card.
+   Returns { modes: [{ text, effect }], partial } or null when
+   there are fewer than two bullet modes. A non-bullet line glued
+   after the modes (an entwine line, a second ability) marks the
+   card partial and is cut from the last mode rather than
+   corrupting it. */
+function playModalModesFromTail(tail, cardName) {
+  const chunks = String(tail || '').split('•');
+  if (chunks.length < 3) return null;
+  let partial = false;
+  if (chunks[0].replace(/[\s.]/g, '')) partial = true; // stray text before the first mode
+  const modes = [];
+  for (let i = 1; i < chunks.length; i++) {
+    const lines = chunks[i].split('\n');
+    const modeLines = [];
+    for (let li = 0; li < lines.length; li++) {
+      const clean = lines[li].replace(/\s+/g, ' ').trim();
+      if (!clean) continue;
+      if (modeLines.length) {
+        const parts = clean.replace(/\.$/, '').split(/[,;]/).map(x => x.trim()).filter(Boolean);
+        if (parts.length && parts.every(p => playKeywordTerm(p))) { partial = true; break; }
+      }
+      modeLines.push(clean);
+    }
+    const t = modeLines.join(' ').replace(/\s+/g, ' ').trim();
+    if (!t) continue;
+    modes.push({ text: t.replace(/\.$/, ''), effect: playParseClauseEffect(t, cardName) });
+  }
+  if (modes.length < 2) return null;
+  return { modes: modes, partial: partial };
+}
+
+/* "Choose one —" on a SPELL (the cast-time choice). Only the
+   plain "choose one" header is claimed — "choose one or both",
+   "choose one or more" and escalate stay manual. Lines before
+   the header must be keyword lines only. A mode whose clause the
+   vocabulary cannot fully consume gets effect null: it is still
+   OFFERED at cast time (choosing it logs a manual note), never
+   silently auto-picked. */
+function playParseModal(card) {
+  if (!card || card.isLand) return null;
+  const lines = String(card.oracleText || '').split('\n');
+  let headIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const clean = lines[i].replace(/\s+/g, ' ').trim();
+    if (/^choose one\s*—/i.test(clean)) { headIdx = i; break; }
+    if (!clean) continue;
+    const parts = clean.replace(/\.$/, '').split(/[,;]/).map(s => s.trim()).filter(Boolean);
+    if (!parts.length || parts.some(p => !playKeywordTerm(p))) return null;
+  }
+  if (headIdx < 0) return null;
+  const headLine = lines[headIdx].replace(/\s+/g, ' ').trim();
+  let tail = headLine.replace(/^choose one\s*—\s*/i, '');
+  for (let i = headIdx + 1; i < lines.length; i++) tail += '\n' + lines[i];
+  const got = playModalModesFromTail(tail, card.name);
+  /* an entwine line after the modes: the modes parse, but the
+     choose-both option is not offered — the card is partial. */
+  if (got && /\bentwine \{/i.test(tail)) got.partial = true;
+  return got;
+}
+
+/* "Choose one —" on a card's own enters-the-battlefield trigger
+   (Charming Prince, Dawnbringer Cleric, Knight of Autumn — three
+   of the 23 cards v67 un-claimed). Returns { modes } or null. */
+function playParseModalEtb(card) {
+  if (!card || card.isLand) return null;
+  const lines = String(card.oracleText || '').split('\n');
+  const nameEsc = String(card.name || '').split(' // ')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + ') enters', 'i');
+  for (let li = 0; li < lines.length; li++) {
+    const clean = lines[li].replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const sentences = clean.match(/[^.]+\./g) || [clean];
+    for (let si = 0; si < sentences.length; si++) {
+      const s = sentences[si].trim();
+      if (!subjRe.test(s) || !/choose one\s*—/i.test(s)) continue;
+      let tail = s.replace(/^[\s\S]*?choose one\s*—\s*/i, '');
+      for (let j = li + 1; j < lines.length; j++) {
+        const l2 = lines[j].replace(/\s+/g, ' ').trim();
+        if (!l2) continue;
+        if (l2.indexOf('•') === 0) { tail += '\n' + l2; continue; }
+        break;
+      }
+      const got = playModalModesFromTail(tail, card.name);
+      return got ? { modes: got.modes } : null;
+    }
+  }
+  return null;
+}
+
+/* The rules text of a spell BEYOND the given span (its parsed
+   first sentence), reminder text excluded — used to flag the new
+   v69 effect kinds partial when a rider rides along (Swords to
+   Plowshares' life gain, Beast Within's token). "It can't be
+   regenerated." is not a rider: regeneration is not modelled at
+   all, so nothing is lost when it is dropped. */
+function playAttachRest(card, effect, spanText) {
+  const text = String(card.oracleText || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  let rest = text;
+  if (spanText) {
+    const f = String(spanText).replace(/\s+/g, ' ').trim();
+    const ix = rest.indexOf(f);
+    if (ix >= 0) rest = (rest.slice(0, ix) + ' ' + rest.slice(ix + f.length)).replace(/\s+/g, ' ').trim();
+  }
+  if (!rest || /^it can'?t be regenerated\.?$/i.test(rest)) return effect;
+  effect.partial = true;
+  effect.restText = rest.slice(0, 110);
+  return effect;
+}
+
 /* Conservative spell-effect reader: only effects that are the
    spell's plain first-order job are auto-resolved. Anything else
    returns kind 'none' and the spell is cast for face value with a
-   manual-resolution note. */
+   manual-resolution note. v69: modal is checked FIRST (a modal
+   spell must never be read as its first damage mode), then
+   counterspells, the v60 damage/destroy/pump/draw shapes, the
+   new removal family, damage sweeps, and library search. */
 function playParseEffect(card) {
   if (!card || card.isLand || card.isCreature) return { kind: 'none' };
   const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
   if (!text) return { kind: 'none' };
+  const modal = playParseModal(card);
+  if (modal) return { kind: 'modal', modes: modal.modes, partial: modal.partial };
   const dot = text.indexOf('. ');
   const first = dot >= 0 ? text.slice(0, dot + 1) : text;
-  let m = text.match(/deals (\d+) damage to (any target|target creature|target player)/i);
+  let m = first.match(/^counter target spell\.?$/i);
+  if (m) return playAttachRest(card, { kind: 'counter', soft: null }, first);
+  m = first.match(/^counter target spell unless its controller pays \{(\d+)\}\.?$/i);
+  if (m) return playAttachRest(card, { kind: 'counter', soft: { generic: parseInt(m[1], 10), pips: [], x: 0 } }, first);
+  m = text.match(/deals (\d+) damage to (any target|target creature|target player)/i);
   if (m) {
     const tgt = m[2].toLowerCase();
     return { kind: 'damage', amount: parseInt(m[1], 10), target: tgt === 'any target' ? 'any' : (tgt === 'target player' ? 'player' : 'creature') };
   }
-  if (/^destroy target creature\.?$/i.test(first)) return { kind: 'destroy', target: 'creature' };
+  m = text.match(/deals (\d+) damage to each creature\b/i);
+  if (m) return playAttachRest(card, { kind: 'damage', amount: parseInt(m[1], 10), target: 'eachCreature' }, text.slice(Math.max(0, m.index - 40), m.index + m[0].length));
+  m = text.match(/deals (\d+) damage to each opponent\b/i);
+  if (m) return playAttachRest(card, { kind: 'damage', amount: parseInt(m[1], 10), target: 'eachOpponent' }, text.slice(Math.max(0, m.index - 40), m.index + m[0].length));
+  const clauseEff = playParseClauseEffect(first, card.name);
+  if (clauseEff && (clauseEff.kind === 'destroy' || clauseEff.kind === 'exile' || clauseEff.kind === 'bounce')) {
+    if (!(clauseEff.kind === 'destroy' && clauseEff.target === 'creature')) playAttachRest(card, clauseEff, first);
+    return clauseEff;
+  }
+  const search = playParseSearchSentence(first);
+  if (search) return playAttachRest(card, Object.assign({ kind: 'search' }, search), first);
   m = first.match(/^target creature gets \+(\d+)\/\+(\d+) until end of turn\.?$/i);
   if (m) return { kind: 'pump', p: parseInt(m[1], 10), t: parseInt(m[2], 10), target: 'creature' };
   m = first.match(/^(you )?gain (\d+) life\.?$/i);
@@ -10059,6 +10371,20 @@ function playParseEtb(card) {
   }
   m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
   if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
+  /* v69: clean-shape ETB removal joins the vocabulary ("When
+     this creature enters, destroy target artifact."). The strict
+     spec parser keeps qualified shapes ("…an opponent controls",
+     "…you control") manual, exactly as the audit requires. */
+  m = s.match(/\b(destroy|exile) target (.+?)\.?$/i);
+  if (m) {
+    const spec = playParseTargetSpec(m[2]);
+    if (spec) effects.push({ kind: m[1].toLowerCase(), spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm' });
+  }
+  m = s.match(/\breturn target (.+?) to its owner[’']s hand\.?$/i);
+  if (m) {
+    const spec = playParseTargetSpec(m[1]);
+    if (spec) effects.push({ kind: 'bounce', spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm' });
+  }
   return effects;
 }
 
@@ -10075,6 +10401,7 @@ function playEtbTargetEffect(card) {
   const etb = playParseEtb(card);
   for (let i = 0; i < etb.length; i++) {
     if (etb[i].kind === 'damage') return etb[i];
+    if (etb[i].kind === 'destroy' || etb[i].kind === 'exile' || etb[i].kind === 'bounce') return etb[i];
     if (etb[i].kind === 'counters' && etb[i].target === 'creature') return etb[i];
   }
   return null;
@@ -10158,6 +10485,20 @@ function playParseTriggerEffectText(clause) {
   if (m) { const n = playNumWord(m[1]); if (n) take(m, { kind: 'discard', n: n, who: 'controller', random: !!m[2] }); }
   m = s.match(/^sacrifice (this creature|it|this permanent)$/i);
   if (m) take(m, { kind: 'sacrifice-self' });
+  /* v69 additions (batch 5) — the removal family joins the shared
+     vocabulary, so spell-shaped ETBs and event/step triggers use
+     the same target specs as spells. The spec parser is strict:
+     any qualifier in the phrase leaves the clause unparsed. */
+  m = s.match(/^(destroy|exile) target (.+)$/i);
+  if (m) {
+    const spec = playParseTargetSpec(m[2]);
+    if (spec) take(m, { kind: m[1].toLowerCase(), spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm' });
+  }
+  m = s.match(/^return target (.+?) to its owner[’']s hand/i);
+  if (m) {
+    const spec = playParseTargetSpec(m[1]);
+    if (spec) take(m, { kind: 'bounce', spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm' });
+  }
   return best ? { effect: best.effect, rest: best.rest } : null;
 }
 
@@ -10592,13 +10933,25 @@ function playApplyDiscard(G, handIdx) {
 }
 
 function playEffectNeedsTarget(e) {
-  return !!e && (e.kind === 'damage' || ((e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump') && e.target === 'creature'));
+  if (!e) return false;
+  /* v69: the removal family always targets (by spec). Damage
+     targets only in its targeted shapes — the each-creature /
+     each-opponent sweeps need no target. */
+  if (e.kind === 'destroy' || e.kind === 'exile' || e.kind === 'bounce') return true;
+  if (e.kind === 'damage') return e.target === 'any' || e.target === 'creature' || e.target === 'player';
+  return (e.kind === 'counters' || e.kind === 'counters-minus' || e.kind === 'pump') && e.target === 'creature';
+}
+/* Does this effect (a spell's, or a chosen modal mode's) need a
+   target chosen at cast time? */
+function playSpellNeedsTarget(e) {
+  return playEffectNeedsTarget(e);
 }
 
 function playDescribeEffect(e) {
   if (!e) return 'a trigger';
   if (e.kind === 'draw') return 'draw ' + e.n + ' card' + (e.n > 1 ? 's' : '');
   if (e.kind === 'gainlife') return 'gain ' + e.amount + ' life';
+  if (e.kind === 'damage' && e.target === 'eachCreature') return 'deal ' + e.amount + ' damage to each creature';
   if (e.kind === 'damage') return 'deal ' + e.amount + ' damage';
   if (e.kind === 'token') return 'create ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '');
   if (e.kind === 'counters') return 'put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '');
@@ -10611,6 +10964,12 @@ function playDescribeEffect(e) {
   if (e.kind === 'counters-minus') return 'put ' + e.n + ' -1/-1 counter' + (e.n > 1 ? 's' : '') + (e.target === 'creature' ? ' on a creature' : '');
   if (e.kind === 'sacrifice-self') return 'sacrifice this permanent';
   if (e.kind === 'discard') return (e.who === 'opponent' ? 'an opponent discards ' : e.who === 'each' ? 'each player discards ' : 'discard ') + e.n + ' card' + (e.n > 1 ? 's' : '') + (e.random ? ' at random' : '');
+  /* v69 effect kinds */
+  if (e.kind === 'destroy') return 'destroy ' + playSpecNoun(e.spec);
+  if (e.kind === 'exile') return 'exile ' + playSpecNoun(e.spec);
+  if (e.kind === 'bounce') return 'return ' + playSpecNoun(e.spec) + ' to its owner’s hand';
+  if (e.kind === 'search') return 'search for ' + (e.upTo ? 'up to ' : '') + e.count + ' ' + playSearchFilterNoun(e.filter) + ' card' + (e.count > 1 ? 's' : '');
+  if (e.kind === 'counter') return e.soft ? 'counter a spell unless its controller pays {' + e.soft.generic + '}' : 'counter a spell';
   return 'an effect';
 }
 
@@ -10622,6 +10981,12 @@ function playTriggerHasLegalTarget(G, item) {
   const eff = (item.effects || []).find(playEffectNeedsTarget);
   if (!eff) return true;
   if (eff.kind === 'damage' && eff.target !== 'creature') return true; // a player is always there
+  /* v69: spec-targeted removal — any permanent matching the spec
+     that is also a legal target for this source. */
+  if (eff.spec) {
+    return ['you', 'ai'].some(w => G.players[w].battlefield.some(pm =>
+      playSpecMatchesPm(eff.spec, pm) && playTargetLegal(G, item.who, item.sourceCard, w, pm).ok));
+  }
   /* v67: "a creature exists" is not enough — it must be a LEGAL
      target for this source (protection / hexproof / shroud). */
   return ['you', 'ai'].some(w => G.players[w].battlefield.some(pm =>
@@ -10636,6 +11001,15 @@ function playAiTriggerTarget(G, who, effects, sourceCard) {
   const eff = (effects || []).find(playEffectNeedsTarget);
   if (!eff) return null;
   const foeKey = who === 'you' ? 'ai' : 'you';
+  /* v69: spec-targeted removal — the AI hits the opponent's most
+     expensive matching permanent (destroy skips indestructible). */
+  if (eff.spec) {
+    const victims = G.players[foeKey].battlefield.filter(pm => playSpecMatchesPm(eff.spec, pm) &&
+      !(eff.kind === 'destroy' && playHasKw(pm, 'indestructible')) &&
+      playTargetLegal(G, who, sourceCard, foeKey, pm).ok)
+      .sort((a, b) => (b.card.cmc - a.card.cmc) || (playEffPower(b) - playEffPower(a)));
+    return victims.length ? { kind: 'perm', player: foeKey, permId: victims[0].id } : null;
+  }
   if (eff.kind === 'counters' || eff.kind === 'pump') {
     const own = G.players[who].battlefield.filter(pm => pm.card.isCreature &&
       playTargetLegal(G, who, sourceCard, who, pm).ok)
@@ -10683,6 +11057,15 @@ function playResolveTriggerEffects(G, item) {
       } else {
         playApplyEffect(G, item.who, item.sourceCard, e, item.target);
       }
+    } else if (e.kind === 'destroy' || e.kind === 'exile' || e.kind === 'bounce') {
+      /* v69: spec-targeted removal, through the same apply-effect
+         path as spells (legality backstop included). */
+      playApplyEffect(G, item.who, item.sourceCard, e, item.target);
+    } else if (e.kind === 'search') {
+      /* v69: a search effect inside a trigger or a chosen mode —
+         the human picks from their library (the drain pauses);
+         the AI takes its heuristic picks at once. */
+      playBeginSearch(G, item.who, e, item.sourceName, null);
     } else if (e.kind === 'token') {
       const watchers = playEventWatchers(G);
       for (let i = 0; i < e.n; i++) {
@@ -10694,6 +11077,7 @@ function playResolveTriggerEffects(G, item) {
         playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: item.who, pm: tpm, card: tpm.card }, watchers));
       }
       playLog(G, item.label + ' created ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '') + '.');
+      if (e.droppedKw) playLog(G, 'The token’s printed keyword is not applied — the token is vanilla.');
     } else if (e.kind === 'counters') {
       const tgt = e.target === 'self'
         ? P.battlefield.find(x => x.id === item.sourcePermId)
@@ -10810,14 +11194,16 @@ function playResolveStackItem(G, item) {
   } else if (item.isPerm) {
     playEnterPermanent(G, who, card, item.target);
     if (card.isPlaneswalker) playLog(G, 'Phase 1 note: planeswalkers just sit there for now — loyalty abilities are not in yet.');
-    if (item.effect.kind !== 'none' && !card.isCreature) playLog(G, 'Phase 1 note: ' + card.name + '’s ability is not auto-run yet — its text is on the card.');
+    /* v69: a modal permanent spell applies its CHOSEN mode after
+       entering (never an unchosen one). */
+    if (item.modeText) playResolveSpellEffect(G, who, card, item);
+    else if (item.effect.kind !== 'none' && !card.isCreature) playLog(G, 'Phase 1 note: ' + card.name + '’s ability is not auto-run yet — its text is on the card.');
   } else {
-    if (item.effect.kind === 'none') {
-      playLog(G, card.name + ' has a complex effect — the game does not auto-resolve it, so it was cast for face value. Its text: ' + card.oracleText);
-    } else {
-      playApplyEffect(G, who, card, item.effect, item.target);
-    }
-    P.graveyard.push(card);
+    /* v69: spell effects resolve through the shared resolver
+       (removal family, sweeps, search, counters, modes, the
+       trigger vocabulary). A search pause defers the graveyard —
+       playApplySearch pushes the spell when the pick is made. */
+    if (!playResolveSpellEffect(G, who, card, item)) P.graveyard.push(card);
   }
   playSweepDeaths(G);
   playCheckEnd(G);
@@ -10828,10 +11214,253 @@ function playResolveStackItem(G, item) {
    stack), 'look' when it paused on G.pendingLook. AI-controlled
    items get their targets chosen by the AI heuristic; an item
    with no legal target is removed with a note. */
+/* ================= v69: library search resolution =================
+   playBeginSearch runs a parsed search effect. For the HUMAN with
+   at least one legal card in the library it pauses the drain
+   (G.pendingSearch) and the look panel presents every legal card;
+   the human taps up to `count` of them — order matters for the
+   Cultivate split (first pick to the battlefield, second to the
+   hand). Finding fewer than the full count — even none — is
+   always legal in real Magic ("fail to find"), so Done is never
+   blocked. The AI never pauses: it takes the first `count` legal
+   cards in library order. Either way the library is shuffled and
+   any rider the parser flagged partial is logged as manual. */
+function playBeginSearch(G, who, effect, sourceName, spellCard) {
+  const P = G.players[who];
+  const choices = P.library.filter(c => playSearchFilterMatches(c, effect.filter));
+  if (who === 'you' && choices.length) {
+    G.pendingSearch = { player: who, effect: effect, sourceName: sourceName, choices: choices, picks: [], spellCard: spellCard || null };
+    playLog(G, sourceName + ': search your library for ' + (effect.upTo ? 'up to ' : '') + effect.count + ' ' + playSearchFilterNoun(effect.filter) + ' card' + (effect.count > 1 ? 's' : '') + ' — pick from the list.');
+    return true;
+  }
+  const picks = who === 'ai' ? choices.slice(0, effect.count) : [];
+  playFinishSearch(G, who, effect, picks, spellCard, sourceName);
+  return false;
+}
+function playFinishSearch(G, who, effect, picks, spellCard, sourceName) {
+  const P = G.players[who];
+  const watchers = playEventWatchers(G);
+  const foundNames = [];
+  picks.forEach((c, i) => {
+    const ix = P.library.indexOf(c);
+    if (ix < 0) return;
+    P.library.splice(ix, 1);
+    foundNames.push(c.name);
+    const dest = effect.dests[Math.min(i, effect.dests.length - 1)];
+    if (dest.to === 'hand') {
+      P.hand.push(c);
+    } else {
+      const pm = playNewPerm(G, c);
+      if (dest.tapped) pm.tapped = true;
+      P.battlefield.push(pm);
+      /* landfall and other enters watchers see the found land
+         enter (queued; they process at the closing sweep). The
+         land's OWN enters-the-battlefield trigger is not read —
+         lands' ETBs are not parsed in this engine at all (the
+         same limit as playing a land from hand). */
+      playQueueEventItems(G, playCollectEventItems(G, { type: 'enters', who: who, pm: pm, card: c }, watchers));
+    }
+  });
+  playShuffleArr(P.library);
+  playLog(G, (sourceName || 'Search') + ' — ' + P.name + ' found ' + (foundNames.length ? foundNames.join(', ') : 'nothing') + '; the library is shuffled.');
+  if (effect.partial && effect.restText) {
+    playLog(G, 'Part of ' + (sourceName || 'the spell') + ' is not auto-run — resolve it manually from the card text: ' + effect.restText);
+  }
+  if (spellCard) P.graveyard.push(spellCard);
+  playProcessEvents(G);
+}
+function playApplySearch(G) {
+  const pend = G.pendingSearch;
+  if (!pend) return false;
+  G.pendingSearch = null;
+  playFinishSearch(G, pend.player, pend.effect, pend.picks.slice(), pend.spellCard, pend.sourceName);
+  playResolveStack(G);
+  return true;
+}
+function playSearchToggle(G, choiceIdx) {
+  const pend = G.pendingSearch;
+  if (!pend) return false;
+  const c = pend.choices[choiceIdx];
+  if (!c) return false;
+  const ix = pend.picks.indexOf(c);
+  if (ix >= 0) pend.picks.splice(ix, 1);
+  else {
+    if (pend.picks.length >= pend.effect.count) return false;
+    pend.picks.push(c);
+  }
+  return true;
+}
+
+/* ================= v69: counterspells =================
+   The one response window in the game. When the Practice AI casts
+   a spell and the HUMAN is holding a counterspell they can pay
+   for (the v65 payment planner decides "can pay"), the drain
+   pauses with the AI's spell still on the stack and the human is
+   offered the counter. The AI NEVER counters the human's spells
+   (stated in "How it plays"). A soft counter ("unless its
+   controller pays {N}") gives the AI the pay choice at
+   resolution; the heuristic is deliberately simple and stated:
+   the AI pays whenever it can. */
+function playCounterOptions(G) {
+  const P = G.players.you;
+  const out = [];
+  P.hand.forEach((c, i) => {
+    let eff = playParseEffect(c);
+    if (eff.kind === 'modal') {
+      const cm = eff.modes.find(m2 => m2.effect && m2.effect.kind === 'counter');
+      if (cm) eff = cm.effect; else return;
+    }
+    if (eff.kind !== 'counter') return;
+    if (playTryPay(P, c.cost)) out.push({ idx: i, card: c, effect: eff });
+  });
+  return out;
+}
+function playApplyCounter(G, handIdx) {
+  const pend = G.pendingCounter;
+  if (!pend) return false;
+  G.pendingCounter = null;
+  if (handIdx == null || handIdx < 0) { playResolveStack(G); return true; }
+  const P = G.players.you;
+  const opt = playCounterOptions(G).find(o => o.idx === handIdx);
+  if (!opt) {
+    playLog(G, 'That counterspell can no longer be paid for — ' + pend.spellItem.card.name + ' resolves.');
+    playResolveStack(G);
+    return true;
+  }
+  if (!playPayCost(G, 'you', opt.card.cost)) {
+    playLog(G, 'The counterspell could not be paid for — ' + pend.spellItem.card.name + ' resolves.');
+    playResolveStack(G);
+    return true;
+  }
+  P.hand.splice(handIdx, 1);
+  playLog(G, 'You cast ' + opt.card.name + ' in response to ' + pend.spellItem.card.name + '.');
+  if (!G.stack) G.stack = [];
+  G.stack.push({ kind: 'spell', who: 'you', card: opt.card, effect: opt.effect, target: null, isPerm: false, commander: false, label: opt.card.name, counterTargetItem: pend.spellItem });
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: 'you', card: opt.card }, playEventWatchers(G)));
+  playResolveStack(G);
+  return true;
+}
+function playResolveCounterItem(G, item) {
+  const tgt = item.counterTargetItem;
+  const ix = tgt ? G.stack.indexOf(tgt) : -1;
+  if (!tgt || ix < 0) {
+    playLog(G, item.card.name + ' fizzled — the spell it was answering is already gone.');
+    return;
+  }
+  if (item.effect.soft) {
+    const cp = G.players[tgt.who];
+    if (playTryPay(cp, item.effect.soft)) {
+      /* the stated heuristic: the AI pays whenever it can. */
+      playPayCost(G, tgt.who, item.effect.soft);
+      playLog(G, cp.name + ' paid {' + item.effect.soft.generic + '} — ' + tgt.card.name + ' is NOT countered.');
+      if (item.effect.partial && item.effect.restText) playLog(G, 'Part of ' + item.card.name + ' is not auto-run — resolve it manually from the card text: ' + item.effect.restText);
+      return;
+    }
+    playLog(G, cp.name + ' could not pay {' + item.effect.soft.generic + '} to save ' + tgt.card.name + '.');
+  }
+  G.stack.splice(ix, 1);
+  G.players[tgt.who].graveyard.push(tgt.card);
+  playLog(G, tgt.card.name + ' was countered by ' + item.card.name + ' and went to the graveyard.');
+  if (item.effect.partial && item.effect.restText) playLog(G, 'Part of ' + item.card.name + ' is not auto-run — resolve it manually from the card text: ' + item.effect.restText);
+}
+
+/* ================= v69: modal choice on the stack =================
+   A trigger item carrying modalModes waits for its controller's
+   pick. The AI's pick (first resolvable mode) happens inside
+   playResolveStack; the human's arrives here. A mode with no
+   parsed effect is a legal pick — it resolves as a manual note,
+   never as a silently substituted mode. */
+function playApplyModeChoice(G, modeIdx) {
+  const item = G.pendingModeChoice;
+  if (!item) return false;
+  const mode = item.modalModes[modeIdx];
+  G.pendingModeChoice = null;
+  if (!mode) { playResolveStack(G); return true; }
+  item.modeChosen = true;
+  if (!mode.effect) {
+    const ix = G.stack.indexOf(item);
+    if (ix >= 0) G.stack.splice(ix, 1);
+    playLog(G, 'You chose "' + mode.text + '" — that mode is not auto-run; resolve it manually from the card text.');
+    playResolveStack(G);
+    return true;
+  }
+  item.effects = [mode.effect];
+  item.needsTarget = playEffectNeedsTarget(mode.effect);
+  playLog(G, 'On the stack: ' + item.label + ' (' + playDescribeEffect(mode.effect) + ') — chose: "' + mode.text + '".');
+  playResolveStack(G);
+  return true;
+}
+
+/* Resolve a spell item's (or a chosen modal mode's) effect.
+   Returns true only when it paused on a library search — the
+   caller must then NOT push the spell to the graveyard yet
+   (playApplySearch does it when the pick is made). Kinds the
+   apply-effect path doesn't know (the trigger vocabulary:
+   tokens, counters, discard, mill, look…) go through the trigger
+   resolver with a synthetic item, so one vocabulary serves
+   spells, modes and triggers alike. */
+function playResolveSpellEffect(G, who, card, item) {
+  const effect = item.effect;
+  if (effect.kind === 'none') {
+    playLog(G, card.name + ' has a complex effect — resolve it manually from the card text. Its text: ' + card.oracleText);
+    return false;
+  }
+  if (effect.kind === 'manual') {
+    playLog(G, 'The chosen mode of ' + card.name + ' — "' + (item.modeText || '') + '" — is not auto-run; resolve it manually from the card text.');
+    return false;
+  }
+  if (effect.kind === 'counter') { playResolveCounterItem(G, item); return false; }
+  if (effect.kind === 'search') return playBeginSearch(G, who, effect, card.name, item.isPerm ? null : card);
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry'].indexOf(effect.kind) >= 0) {
+    playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null, label: card.name, effects: [effect], target: item.target || null, partial: false });
+    return false;
+  }
+  playApplyEffect(G, who, card, effect, item.target);
+  if (effect.partial && effect.restText) {
+    playLog(G, 'Part of ' + card.name + ' is not auto-run — resolve it manually from the card text: ' + effect.restText);
+  }
+  return false;
+}
+
 function playResolveStack(G) {
   if (!G.stack) G.stack = [];
   while (G.stack.length && !G.winner) {
     const item = G.stack[G.stack.length - 1];
+    /* v69: the counterspell window. An AI spell carrying the
+       counterWindow flag pauses the drain when it reaches the
+       top, IF the human holds a counterspell they can pay for.
+       The flag is consumed when the spell is reached, so a
+       counterspell drawn by a trigger higher on the stack still
+       gets its window. */
+    if (item.kind === 'spell' && item.counterWindow && item.who === 'ai' && !G.pendingCounter) {
+      item.counterWindow = false;
+      if (playCounterOptions(G).length) {
+        G.pendingCounter = { spellItem: item };
+        return 'counter';
+      }
+    }
+    /* v69: a modal enters-the-battlefield trigger waits for its
+       controller's mode pick. The AI picks its first resolvable
+       mode here; the human's pick pauses the drain. A modal item
+       with NO resolvable mode resolves as a manual note for the
+       AI, and as a chooser of manual modes for the human. */
+    if (item.kind === 'trigger' && item.modalModes && !item.modeChosen) {
+      const pick = item.modalModes.find(m2 => m2.effect);
+      if (item.who === 'ai') {
+        if (!pick) {
+          G.stack.pop();
+          playLog(G, item.label + ' — none of its modes are auto-run; resolve it manually from the card text: ' + item.modalModes.map(m2 => '"' + m2.text + '"').join(' · '));
+          continue;
+        }
+        item.modeChosen = true;
+        item.effects = [pick.effect];
+        item.needsTarget = playEffectNeedsTarget(pick.effect);
+        playLog(G, item.label + ' — the Practice AI chose: "' + pick.text + '".');
+      } else {
+        G.pendingModeChoice = item;
+        return 'mode';
+      }
+    }
     if (item.needsTarget && !item.target) {
       if (!playTriggerHasLegalTarget(G, item)) {
         G.stack.pop();
@@ -10852,6 +11481,9 @@ function playResolveStack(G) {
     if (G.pendingStackTarget) return 'target';
     if (G.pendingLook) return 'look';
     if (G.pendingDiscard) return 'discard'; /* v68 */
+    if (G.pendingSearch) return 'search'; /* v69 */
+    if (G.pendingModeChoice) return 'mode'; /* v69 */
+    if (G.pendingCounter) return 'counter'; /* v69 */
   }
   if (G.winner) { G.stack.length = 0; G.pendingStackTarget = null; }
   return 'done';
@@ -10922,7 +11554,7 @@ function playBeginCombat(G) {
   G.step = 'begin-combat';
   playLog(G, 'Beginning of combat step.');
   playFireStepTriggers(G, 'combat');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice);
 }
 
 /* The end step: its triggers fire here, before cleanup. Returns
@@ -10931,7 +11563,7 @@ function playEndStep(G) {
   G.step = 'end-step';
   playLog(G, 'End step.');
   playFireStepTriggers(G, 'endstep');
-  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard);
+  return !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice);
 }
 
 /* The cleanup step's removals (the discard to 7 happens just
@@ -10961,7 +11593,7 @@ function playDrawStep(G, who) {
        itself) and drain with them. */
     playProcessEvents(G);
     playFireStepTriggers(G, 'draw');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { G.beginPaused = 'main1'; return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { G.beginPaused = 'main1'; return; }
   }
   G.beginPaused = null;
   if (!G.winner) { G.step = 'main1'; playLog(G, 'First main phase.'); }
@@ -11074,7 +11706,11 @@ function playNewGame(youCards, aiCards, opts) {
     /* v66: the stack and the turn-structure pause/resume flags. */
     stack: [], pendingStackTarget: null, beginPaused: null, aiStage: null, aiEndPaused: false,
     /* v68: queued event-trigger records + the pending-discard pause. */
-    evQueue: [], pendingDiscard: null
+    evQueue: [], pendingDiscard: null,
+    /* v69 pauses: a library search awaiting the human's pick, a
+       counterspell window on an AI spell, a modal ETB awaiting
+       its mode choice. */
+    pendingSearch: null, pendingCounter: null, pendingModeChoice: null
   };
   if (commander) {
     if (opts.youCommander) G.players.you.commandZone = opts.youCommander;
@@ -11130,7 +11766,7 @@ function playStartTurn(G, who) {
   G.step = 'upkeep';
   playLog(G, 'Upkeep step.');
   playFireStepTriggers(G, 'upkeep');
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { G.beginPaused = 'draw'; return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { G.beginPaused = 'draw'; return; }
   playDrawStep(G, who);
 }
 
@@ -11222,6 +11858,13 @@ function playRemovePerm(G, who, pm, dest) {
        never reaches a graveyard or exile. */
   } else if (dest === 'exile') {
     P.exile.push(pm.card);
+  } else if (dest === 'hand') {
+    /* v69: bounce. Commanders and tokens never reach this branch —
+       the commander rule above already sent a commander to the
+       command zone (the v61 rule fires on ANY departure from the
+       battlefield, death, exile and bounce alike, so no extension
+       was needed), and tokens ceased to exist above. */
+    P.hand.push(pm.card);
   } else {
     P.graveyard.push(pm.card);
   }
@@ -11466,7 +12109,22 @@ function playEnterPermanent(G, who, card, target) {
     G.stack.push(item);
     playLog(G, 'On the stack: ' + item.label + ' (' + triggerEffects.map(playDescribeEffect).join(', ') + ').');
   }
-  if (!etb.length && playHasEtbText(card)) {
+  /* v69: a modal enters-the-battlefield trigger goes on the stack
+     as its own item carrying the modes — the controller picks the
+     mode when it resolves (playResolveStack / playApplyModeChoice).
+     This is the proper build of what v66 faked and v67 un-claimed. */
+  const modalEtb = !triggerEffects.length ? playParseModalEtb(card) : null;
+  if (modalEtb) {
+    const item = {
+      kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: pm.id,
+      label: card.name + '’s enter-the-battlefield trigger (choose one)',
+      effects: [], modalModes: modalEtb.modes, target: null, partial: false, needsTarget: false
+    };
+    if (!G.stack) G.stack = [];
+    G.stack.push(item);
+    playLog(G, 'On the stack: ' + item.label + ' — modes: ' + modalEtb.modes.map(m2 => '"' + m2.text + '"').join(' · ') + '.');
+  }
+  if (!etb.length && !modalEtb && playHasEtbText(card)) {
     playLog(G, card.name + ' has an enter-the-battlefield trigger the game does not auto-run — resolve it manually from the card text.');
   }
   playRefreshEquip(G);
@@ -11475,29 +12133,51 @@ function playEnterPermanent(G, who, card, target) {
 
 /* target: null, or {kind:'player', player:'you'|'ai'}, or
    {kind:'perm', player:'you'|'ai', permId}. */
-function playCast(G, who, handIdx, target) {
+function playCast(G, who, handIdx, target, modeEffect) {
   const P = G.players[who];
   const card = P.hand[handIdx];
   if (!card) return { ok: false, reason: 'No card there.' };
   if (card.isLand) return { ok: false, reason: 'Lands are played, not cast.' };
-  const effect = playParseEffect(card);
+  /* v69: a modal spell resolves the mode its caster CHOSE
+     (modeEffect, from the UI chooser or the AI's first-resolvable
+     rule). With no choice supplied — the headless/AI path — the
+     engine falls back to the first resolvable mode; the human UI
+     always supplies the choice, so a human's mode is never picked
+     for them. A mode with no parsed effect arrives as
+     { kind: 'manual' } and resolves as a manual note. */
+  let effect = modeEffect || playParseEffect(card);
+  let modeText = null;
+  if (effect.kind === 'modal') {
+    const pick = effect.modes.find(m2 => m2.effect);
+    modeText = pick ? pick.text : effect.modes[0].text;
+    effect = pick ? pick.effect : { kind: 'manual', text: modeText };
+  }
+  if (effect.kind === 'counter') {
+    return { ok: false, reason: 'counter-window' };
+  }
   const isPerm = card.isCreature || card.isArtifact || card.isEnchantment || card.isPlaneswalker;
-  const needsTarget = effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump' ||
+  const needsTarget = playSpellNeedsTarget(effect) ||
     (isPerm && !!playEtbTargetEffect(card));
   if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
   const pay = playPayCost(G, who, card.cost);
   if (!pay) return { ok: false, reason: 'Not enough mana to pay ' + (card.manaCost || 'its cost') + '.' };
   P.hand.splice(handIdx, 1);
   playLog(G, P.name + ' cast ' + card.name + pay.desc + '.');
+  if (modeText) playLog(G, P.name + ' chose the mode: "' + modeText + '".');
   /* v66: the spell goes on the stack and resolves from there
      (immediately, when nothing else is pending). Its ETB trigger,
      if any, is pushed by playEnterPermanent during resolution and
      resolves on top of the stack, after the spell itself. */
   if (!G.stack) G.stack = [];
-  G.stack.push({
+  const spellItem = {
     kind: 'spell', who: who, card: card, effect: effect, target: target || null,
-    isPerm: isPerm, commander: false, label: card.name
-  });
+    isPerm: isPerm, commander: false, label: card.name, modeText: modeText
+  };
+  /* v69: an AI spell carries the counterspell window flag — when
+     it reaches the top of the stack, the human may be offered a
+     chance to counter it (playResolveStack). */
+  if (who === 'ai') spellItem.counterWindow = true;
+  G.stack.push(spellItem);
   /* v68: "whenever you cast a spell" triggers go on the stack ON
      TOP of the spell, so they resolve before it — the real rule.
      The drain below handles both. */
@@ -11516,6 +12196,39 @@ function playApplyEffect(G, who, card, effect, target) {
   if (effect.kind === 'draw') {
     playLog(G, P.name + ' drew ' + effect.n + ' card' + (effect.n > 1 ? 's' : '') + '.');
     playDraw(G, who, effect.n);
+    return;
+  }
+  /* v69: damage sweeps have no target — every creature / every
+     opponent takes the damage. Protection still prevents (checked
+     per creature); deaths are swept by the caller. */
+  if (effect.kind === 'damage' && effect.target === 'eachOpponent') {
+    const foe = G.players[who === 'you' ? 'ai' : 'you'];
+    foe.life -= effect.amount;
+    playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + foe.name + ' (' + foe.life + ' life left).');
+    if (playCardHasKw(card, 'lifelink')) {
+      playGainLife(G, who, effect.amount);
+      playLog(G, card.name + ' has lifelink — ' + P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
+    }
+    return;
+  }
+  if (effect.kind === 'damage' && effect.target === 'eachCreature') {
+    let dealtTotal = 0;
+    ['you', 'ai'].forEach(w => {
+      G.players[w].battlefield.filter(pm => pm.card.isCreature).forEach(pm => {
+        if (playHasProtFrom(pm, card)) {
+          playLog(G, pm.card.name + ' has protection — the damage from ' + card.name + ' is prevented.');
+          return;
+        }
+        pm.damage = (pm.damage || 0) + effect.amount;
+        if (playCardHasKw(card, 'deathtouch')) pm.dtDamage = (pm.dtDamage || 0) + effect.amount;
+        dealtTotal += effect.amount;
+        playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + '.');
+      });
+    });
+    if (dealtTotal > 0 && playCardHasKw(card, 'lifelink')) {
+      playGainLife(G, who, dealtTotal);
+      playLog(G, card.name + ' has lifelink — ' + P.name + ' gained ' + dealtTotal + ' life (now ' + P.life + ').');
+    }
     return;
   }
   if (!target) return;
@@ -11541,7 +12254,7 @@ function playApplyEffect(G, who, card, effect, target) {
      this is the guarantee at resolution time. Damage from a
      source the target has protection from is PREVENTED, not
      fizzled — the spell resolved, the damage just doesn't land. */
-  if (effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump') {
+  if (effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump' || effect.kind === 'exile' || effect.kind === 'bounce') {
     playRefreshEquip(G);
     const legal = playTargetLegal(G, who, card, target.player, pm);
     if (!legal.ok) {
@@ -11570,6 +12283,19 @@ function playApplyEffect(G, who, card, effect, target) {
     }
     playRemovePerm(G, target.player, pm, 'graveyard');
     playLog(G, pm.card.name + ' was destroyed.');
+  } else if (effect.kind === 'exile') {
+    /* v69: exile is a real zone — the card leaves to exile, dies
+       triggers do NOT fire, leaves-the-battlefield triggers DO
+       (both handled inside playRemovePerm). Indestructible does
+       not stop exile. */
+    playRemovePerm(G, target.player, pm, 'exile');
+    playLog(G, pm.card.name + ' was exiled by ' + card.name + '.');
+  } else if (effect.kind === 'bounce') {
+    /* v69: back to its owner's hand; tokens cease to exist and
+       commanders go to the command zone (playRemovePerm). */
+    const nm = pm.card.name;
+    playRemovePerm(G, target.player, pm, 'hand');
+    playLog(G, nm + ' was returned to its owner’s hand by ' + card.name + '.');
   } else if (effect.kind === 'pump') {
     pm.pumpP += effect.p; pm.pumpT += effect.t;
     playLog(G, pm.card.name + ' gets +' + effect.p + '/+' + effect.t + ' until end of turn.');
@@ -11634,10 +12360,12 @@ function playCastCommander(G, who, target) {
   /* v66: through the stack, like any other spell (the commander
      flag rides on the item; resolution marks the permanent). */
   if (!G.stack) G.stack = [];
-  G.stack.push({
+  const cmdItem = {
     kind: 'spell', who: who, card: card, effect: { kind: 'none' }, target: target || null,
     isPerm: true, commander: true, label: card.name
-  });
+  };
+  if (who === 'ai') cmdItem.counterWindow = true; /* v69: a commander cast can be countered too */
+  G.stack.push(cmdItem);
   /* v68: casting a commander is casting a spell — cast triggers
      fire on top of it, as for any cast. */
   playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: card }, playEventWatchers(G)));
@@ -12011,7 +12739,8 @@ function playAiMain(G, who) {
      target, a look, a discard choice). The AI stops there and the
      staged turn flow resumes it when the stack settles — it never
      plays on through a pending human decision. */
-  const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard);
+  const paused = () => !!(G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice ||
+    G.pendingSearch || G.pendingCounter || G.pendingModeChoice); /* v69 pauses join the list */
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) { playPlayLand(G, who, li); if (paused()) return; }
   if (P.commandZone) {
@@ -12033,15 +12762,53 @@ function playAiMain(G, who) {
       .filter(x => (x.c.isInstant || x.c.isSorcery) && playTryPay(P, x.c.cost));
     for (let s = 0; s < spells.length && !acted; s++) {
       const sp = spells[s];
-      if (sp.eff.kind === 'gainlife' || sp.eff.kind === 'draw') { playCast(G, who, sp.i, null); acted = true; break; }
-      if (sp.eff.kind === 'damage' || sp.eff.kind === 'destroy') {
+      let eff = sp.eff;
+      /* v69: the AI never casts a counterspell (it never responds —
+         stated), and plans a modal spell by its first resolvable
+         mode, the same pick playCast falls back to. */
+      if (eff.kind === 'counter') continue;
+      if (eff.kind === 'modal') {
+        const pick = eff.modes.find(mm => mm.effect);
+        if (!pick) continue;
+        eff = pick.effect;
+      }
+      if (eff.kind === 'gainlife' || eff.kind === 'draw' || eff.kind === 'search' || eff.kind === 'token') { playCast(G, who, sp.i, null); acted = true; break; }
+      if (eff.kind === 'damage' && eff.target === 'eachOpponent') { playCast(G, who, sp.i, null); acted = true; break; }
+      if (eff.kind === 'damage' && eff.target === 'eachCreature') {
+        /* cast a sweeper only when it costs the opponent more
+           power than it costs the AI */
+        const loss = k => G.players[k].battlefield.filter(pm => pm.card.isCreature && !playHasKw(pm, 'indestructible') &&
+          !playHasProtFrom(pm, sp.c) && playEffToughness(pm) <= eff.amount)
+          .reduce((sum, pm) => sum + playEffPower(pm), 0);
+        if (loss(foeKey) > 0 && loss(foeKey) > loss(who)) { playCast(G, who, sp.i, null); acted = true; }
+        if (acted) break;
+        continue;
+      }
+      if (eff.kind === 'damage' || eff.kind === 'destroy') {
         /* v67: legal targets only (protection / hexproof / shroud),
            and never spend removal on an indestructible creature. */
         const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature &&
           !playHasKw(pm, 'indestructible') && playTargetLegal(G, who, sp.c, foeKey, pm).ok)
           .sort((a, b) => playEffPower(b) - playEffPower(a));
         const v = victims[0];
-        if (v && (sp.eff.kind === 'destroy' || playEffToughness(v) <= sp.eff.amount)) {
+        if (v && (eff.kind === 'destroy' || playEffToughness(v) <= eff.amount)) {
+          playCast(G, who, sp.i, { kind: 'perm', player: foeKey, permId: v.id });
+          acted = true;
+        }
+      }
+      /* v69: generalized removal — destroy any type, exile,
+         bounce, aimed by the effect's spec at the opponent's
+         most expensive matching permanent. */
+      if (!acted && (eff.kind === 'destroy' || eff.kind === 'exile' || eff.kind === 'bounce') && eff.spec) {
+        const victims = G.players[foeKey].battlefield.filter(pm => playSpecMatchesPm(eff.spec, pm) &&
+          !(eff.kind === 'destroy' && playHasKw(pm, 'indestructible')) &&
+          playTargetLegal(G, who, sp.c, foeKey, pm).ok)
+          .sort((a, b) => (b.card.cmc - a.card.cmc) || (playEffPower(b) - playEffPower(a)));
+        const v = victims[0];
+        const worth = v && (eff.kind === 'destroy' ||
+          (eff.kind === 'exile' && (v.card.cmc >= 2 || (v.card.isCreature && playEffPower(v) >= 2))) ||
+          (eff.kind === 'bounce' && ((v.card.isCreature && playEffPower(v) >= 2) || v.card.cmc >= 4)));
+        if (worth) {
           playCast(G, who, sp.i, { kind: 'perm', player: foeKey, permId: v.id });
           acted = true;
         }
@@ -12093,7 +12860,7 @@ function playAiRunTurn(G) {
   if (G.winner) { G.aiStage = null; return 'done'; }
   if (G.aiStage === 'start') {
     playStartTurn(G, 'ai');
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.beginPaused) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || G.beginPaused) return 'paused';
     if (G.winner) { G.aiStage = null; return 'done'; }
     G.aiStage = 'main1';
   }
@@ -12101,7 +12868,7 @@ function playAiRunTurn(G) {
     playAiMain(G, 'ai');
     if (G.winner) { G.aiStage = null; return 'done'; }
     /* v68: the AI's main can pause on a human event trigger now. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) return 'paused';
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) return 'paused';
     if (playBeginCombat(G)) return 'paused';
     G.aiStage = 'attack';
   }
@@ -12131,7 +12898,7 @@ function playAiFinishTurn(G) {
     playAiMain(G, 'ai');
     /* v68: the second main can pause on a human event trigger;
        resuming re-enters here and goes straight to the end step. */
-    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard)) { G.aiMain2Paused = true; return 'paused'; }
+    if (!G.winner && (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice)) { G.aiMain2Paused = true; return 'paused'; }
     if (!G.winner && playEndStep(G)) { G.aiEndPaused = true; return 'paused'; }
   } else if (!G.winner && G.aiMain2Paused) {
     G.aiMain2Paused = false;
@@ -12189,7 +12956,7 @@ function playHandTileWidth(n, innerW, handH, labelH) {
    card data fetched the same way the rest of the app fetches it. */
 const playUI = {
   game: null, selHand: -1, attackers: new Set(), blocks: {},
-  selBlocker: null, pendingCast: null, deckSizeNote: '', busy: false,
+  selBlocker: null, pendingCast: null, modeCast: null, deckSizeNote: '', busy: false,
   selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {},
   /* v66: what to do once a paused stack fully settles
      ('attackers' after begin-combat triggers, 'end-turn' after
@@ -12493,7 +13260,7 @@ async function playStartGame() {
       (built.wantedTotal > built.cards.length + (youCommander ? 1 : 0) ? ' (' + (built.wantedTotal - built.cards.length - (youCommander ? 1 : 0)) + ' listed copies left out — you don’t own them)' : '') +
       '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).' + modeNote;
     playUI.game.log.push(playUI.deckSizeNote);
-    playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null;
+    playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null; playUI.modeCast = null;
     playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
     $('#play-game').hidden = false;
@@ -12543,7 +13310,7 @@ function playLockScroll(on) {
 
 function playQuitGame() {
   playUI.game = null;
-  playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null;
+  playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.modeCast = null;
   playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
   const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
   const look = $('#play-look'); if (look) look.hidden = true;
@@ -12686,6 +13453,7 @@ function renderPlayLook() {
   const G = playUI.game;
   const box = $('#play-look');
   if (!box) return;
+  if (G && G.pendingSearch) { renderPlaySearch(box); return; }
   if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
   const cards = playPeekTop(G, 'you', G.pendingLook.n);
   box.innerHTML = '<p><strong>' + esc(G.pendingLook.cardName) + '</strong> — the top ' + cards.length + ' cards of your library. ' +
@@ -12696,6 +13464,32 @@ function renderPlayLook() {
       '<span class="play-tile-label">' + esc(c.name) + (playUI.lookBottom.has(i) ? ' · → bottom' : ' · stays on top') + '</span></button>'
     ).join('') + '</div>' +
     '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="look-done">Done</button></div>';
+  box.hidden = false;
+}
+
+/* v69: the library-search picker, in the look panel's place. Every
+   legal card in the library is a tile; tapping toggles the pick
+   (the engine caps the count). Pick order is shown on the tile —
+   it decides the Cultivate split: first pick to the battlefield,
+   second to the hand. Done is always available: finding fewer
+   cards than the spell asks for — even none — is legal. */
+function renderPlaySearch(box) {
+  const G = playUI.game;
+  const pend = G.pendingSearch;
+  const eff = pend.effect;
+  const destLabel = d => d.to === 'hand' ? '→ your hand' : '→ battlefield' + (d.tapped ? ' (tapped)' : '');
+  box.innerHTML = '<p><strong>' + esc(pend.sourceName) + '</strong> — search your library for ' +
+    (eff.upTo ? 'up to ' : '') + eff.count + ' ' + esc(playSearchFilterNoun(eff.filter)) + ' card' + (eff.count > 1 ? 's' : '') + '. ' +
+    'Tap to pick (' + pend.picks.length + ' of ' + eff.count + ' picked)' +
+    (eff.dests.length > 1 ? ' — pick order matters: 1st ' + destLabel(eff.dests[0]) + ', 2nd ' + destLabel(eff.dests[1]) + '.' :
+      ' — picked cards go ' + destLabel(eff.dests[0]) + '.') + '</p>' +
+    '<div class="play-row">' + pend.choices.map((c, i) => {
+      const pickIx = pend.picks.indexOf(c);
+      return '<button type="button" class="play-tile play-hand-tile' + (pickIx >= 0 ? ' sel' : '') + '" data-pact="search" data-idx="' + i + '">' +
+        playTileArt(c) +
+        '<span class="play-tile-label">' + esc(c.name) + (pickIx >= 0 ? ' · pick #' + (pickIx + 1) : '') + '</span></button>';
+    }).join('') + '</div>' +
+    '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="search-done">Done — shuffle</button></div>';
   box.hidden = false;
 }
 
@@ -12761,13 +13555,36 @@ function renderPlayActions() {
     ? '<p class="muted small">⧉ <strong>Stack</strong> (resolves top first): ' +
       G.stack.slice().reverse().map(it => esc(it.label)).join(' · ') + '</p>'
     : '';
-  if (G.pendingStackTarget) {
+  if (G.pendingCounter) {
+    /* v69: the counterspell window — the Practice AI's spell is on
+       the stack and you hold a counterspell you can pay for. This
+       outranks every other panel: the game is waiting on YOU. */
+    const opts = playCounterOptions(G);
+    html = '<p>⚡ The Practice AI is casting <strong>' + esc(G.pendingCounter.spellItem.card.name) + '</strong> — counter it?</p>' +
+      '<div class="row wrap gap">' +
+      opts.map(o => '<button type="button" class="btn btn-accent" data-pact="btn" data-act="counter-cast" data-midx="' + o.idx + '">Counter with ' + esc(o.card.name) + (o.card.manaCost ? ' (' + esc(o.card.manaCost) + ')' : '') + '</button>').join('') +
+      '<button type="button" class="btn" data-pact="btn" data-act="counter-pass">Let it resolve</button></div>';
+  } else if (G.pendingModeChoice) {
+    /* v69: your modal enters-the-battlefield trigger is on the
+       stack waiting for its mode. Resolvable modes are solid;
+       manual modes are ghosted and marked — picking one logs it
+       as a manual resolution, it is never swapped for another. */
+    const it = G.pendingModeChoice;
+    html = '<p><strong>' + esc(it.label) + '</strong> — choose one:</p><div class="row wrap gap">' +
+      it.modalModes.map((mm, mi) => mm.effect
+        ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="stack-mode" data-midx="' + mi + '">' + esc(mm.text) + '</button>'
+        : '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="stack-mode" data-midx="' + mi + '">' + esc(mm.text) + ' <span class="muted">(manual)</span></button>').join('') +
+      '</div>';
+  } else if (G.pendingSearch) {
+    html = '<p><strong>' + esc(G.pendingSearch.sourceName) + '</strong> — finish picking from your library in the panel above your hand first.</p>';
+  } else if (G.pendingStackTarget) {
     /* v66: a trigger of YOURS is on the stack waiting for its
        target — this outranks every other action panel. */
     const it = G.pendingStackTarget;
     const eff = (it.effects || []).find(playEffectNeedsTarget);
     html = '<p><strong>' + esc(it.label) + '</strong> is on the stack and needs a target — tap ' +
-      (eff && (eff.kind === 'counters' || eff.kind === 'counters-minus') ? 'a creature to put the counter' + (eff.n > 1 ? 's' : '') + ' on.' :
+      (eff && eff.spec ? playSpecNoun(eff.spec) + ' on either battlefield.' :
+        eff && (eff.kind === 'counters' || eff.kind === 'counters-minus') ? 'a creature to put the counter' + (eff.n > 1 ? 's' : '') + ' on.' :
         eff && eff.target === 'creature' ? 'a creature.' : 'a creature or a player’s life total (tap a name bar).') + '</p>';
   } else if (G.pendingDiscard) {
     /* v68: a trigger is making you discard — tap cards in your
@@ -12807,12 +13624,24 @@ function renderPlayActions() {
   } else { // main1 / main2
     if (G.pendingLook) {
       html = '<p>Finish the look at the top of your library first — use the panel above your hand.</p>';
+    } else if (playUI.modeCast) {
+      /* v69: the cast-time mode chooser for a "choose one —"
+         spell. Resolvable modes are solid; manual modes are
+         ghosted and marked, and casting one logs the manual note
+         — a mode is never picked for you in secret. */
+      const mc = playUI.modeCast;
+      html = '<p>Casting <strong>' + esc(mc.card.name) + '</strong> — choose one:</p><div class="row wrap gap">' +
+        mc.modal.modes.map((mm, mi) => mm.effect
+          ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-mode" data-midx="' + mi + '">' + esc(mm.text) + '</button>'
+          : '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="cast-mode" data-midx="' + mi + '">' + esc(mm.text) + ' <span class="muted">(manual)</span></button>').join('') +
+        '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.pendingCast) {
       const c = playUI.pendingCast.card;
       html = '<p>' + (playUI.pendingCast.etb ? '<strong>' + esc(c.name) + '</strong> enters and its trigger needs a target — tap it: ' :
         playUI.pendingCast.commander ? 'Casting your commander <strong>' + esc(c.name) + '</strong> — its enter trigger needs a target, tap it: ' :
         'Casting <strong>' + esc(c.name) + '</strong> — tap its target: ') +
-        (playUI.pendingCast.effect.target === 'creature' ? 'a creature on either battlefield.' : 'a creature or a player’s life total (tap a name bar).') + '</p>' +
+        (playUI.pendingCast.effect.spec ? playSpecNoun(playUI.pendingCast.effect.spec) + ' on either battlefield.' :
+          playUI.pendingCast.effect.target === 'creature' ? 'a creature on either battlefield.' : 'a creature or a player’s life total (tap a name bar).') + '</p>' +
         '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.pendingEquip != null) {
       const eq = you.battlefield.find(pm => pm.id === playUI.pendingEquip);
@@ -12830,9 +13659,12 @@ function renderPlayActions() {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="play-land"' + (you.landsPlayed >= 1 ? ' disabled' : '') + '>Play land</button>';
           if (you.landsPlayed >= 1) html += '<span class="muted small">Already played a land this turn.</span>';
         } else {
-          html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford ? '' : ' disabled') + '>Cast</button>';
+          html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford && eff.kind !== 'counter' ? '' : ' disabled') + '>Cast</button>';
           if (!afford) html += '<span class="muted small">Not enough mana yet.</span>';
           if (etbT) html += '<span class="muted small">Its enter effect needs a target — you’ll tap it after tapping Cast.</span>';
+          if (eff.kind === 'modal') html += '<span class="muted small">Choose one — you’ll pick which mode happens when you cast it.</span>';
+          if (eff.kind === 'counter') html += '<span class="muted small">A counterspell is cast in answer to a spell — when the Practice AI casts one you can stop, the game will offer this card.</span>';
+          if (eff.kind === 'search') html += '<span class="muted small">You’ll pick the card from your library yourself when it resolves.</span>';
           if (!sel.isCreature && eff.kind === 'none') html += '<span class="muted small">Complex effect — Phase 1 casts it for face value and notes it in the log.</span>';
         }
         html += '<button type="button" class="btn" data-pact="btn" data-act="view-sel">View card</button>' +
@@ -12903,7 +13735,7 @@ function playFinishHumanTurn() {
   playCleanupStep(G);
   if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
-  playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null;
+  playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null; playUI.modeCast = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
@@ -12941,10 +13773,10 @@ function playProceedEndTurn() {
 function playAfterStack() {
   const G = playUI.game;
   if (!G) return;
-  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || (G.stack && G.stack.length)) { renderPlay(); return; }
+  if (G.pendingLook || G.pendingStackTarget || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice || (G.stack && G.stack.length)) { renderPlay(); return; }
   if (G.beginPaused) {
     playContinueBeginTurn(G);
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { renderPlay(); return; }
     if (G.active === 'you') { renderPlay(); return; }
     /* the AI's beginning phase just finished — move its stage
        past 'start' so playRunAiTurn does not run the phase twice. */
@@ -12999,7 +13831,7 @@ function playResolvePendingCast(target) {
   playUI.pendingCast = null;
   let res;
   if (pc.commander) res = playCastCommander(G, 'you', target);
-  else res = playCast(G, 'you', pc.idx, target);
+  else res = playCast(G, 'you', pc.idx, target, pc.modeEffect || null); /* v69: a chosen modal mode rides along */
   if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4000);
   playUI.selHand = -1;
   if (G.pendingLook) playUI.lookBottom = new Set();
@@ -13022,6 +13854,15 @@ function playHandlePermTap(side, pid) {
      a creature tap is its target. */
   if (G.pendingStackTarget) {
     const eff = (G.pendingStackTarget.effects || []).find(playEffectNeedsTarget);
+    /* v69: spec-targeted removal can target any permanent type. */
+    if (pm && eff && eff.spec) {
+      if (!playSpecMatchesPm(eff.spec, pm)) { showNotice('That needs ' + playSpecNoun(eff.spec) + '.', 3500); return; }
+      const legal = playTargetLegal(G, G.pendingStackTarget.who, G.pendingStackTarget.sourceCard, side, pm);
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+      playResolveStackTarget(G, { kind: 'perm', player: side, permId: pid });
+      playAfterStack();
+      return;
+    }
     if (pm && pm.card.isCreature && eff && (eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any')) {
       /* v67: protection / hexproof / shroud can make a creature an
          illegal target — say so instead of letting it fizzle. */
@@ -13036,6 +13877,16 @@ function playHandlePermTap(side, pid) {
   }
   if (playUI.pendingCast) {
     const eff = playUI.pendingCast.effect;
+    /* v69: spec-targeted removal (destroy / exile / bounce any
+       permanent type) — the tap must match the spec. */
+    if (eff.spec) {
+      if (!pm) { showNotice('That needs a target on the battlefield.'); return; }
+      if (!playSpecMatchesPm(eff.spec, pm)) { showNotice('That spell needs ' + playSpecNoun(eff.spec) + '.', 3500); return; }
+      const legal = playTargetLegal(G, 'you', playUI.pendingCast.card, side, pm);
+      if (!legal.ok) { showNotice(legal.reason, 4000); return; }
+      playResolvePendingCast({ kind: 'perm', player: side, permId: pid });
+      return;
+    }
     if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.'); return; }
     if (eff.kind === 'pump' || eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any') {
       const legal = playTargetLegal(G, 'you', playUI.pendingCast.card, side, pm);
@@ -13162,17 +14013,49 @@ function playFinishYourCombat() {
   playUI.attackers = new Set();
   if (G.winner) { renderPlay(); return; }
   /* an end-of-combat trigger of yours may be waiting on a target */
-  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
+  if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { playUI.afterStack = 'to-main2'; renderPlay(); return; }
   G.step = 'main2';
   playLog(G, 'Second main phase.');
   renderPlay();
 }
 
-function playHandleButton(act) {
+function playHandleButton(act, midx) {
   const G = playUI.game;
   if (!G) return;
   const you = G.players.you;
   if (act === 'again' || act === 'quit') { playQuitGame(); return; }
+  /* v69 actions: the counterspell window, the stack mode choice,
+     and the library-search finish. */
+  if (act === 'counter-cast') { playApplyCounter(G, Number(midx)); playAfterStack(); return; }
+  if (act === 'counter-pass') { playApplyCounter(G, null); playAfterStack(); return; }
+  if (act === 'stack-mode') { playApplyModeChoice(G, Number(midx)); playAfterStack(); return; }
+  if (act === 'search-done') { playApplySearch(G); playAfterStack(); return; }
+  if (act === 'cast-mode') {
+    const mc = playUI.modeCast;
+    if (!mc) return;
+    const mode = mc.modal.modes[Number(midx)];
+    playUI.modeCast = null;
+    if (!mode) { renderPlay(); return; }
+    if (!mode.effect) {
+      /* a manual mode: cast it as-is — resolution logs the note */
+      const res = playCast(G, 'you', mc.idx, null, { kind: 'manual', text: mode.text });
+      if (!res.ok) showNotice(res.reason, 4000);
+      playUI.selHand = -1;
+      renderPlay();
+      return;
+    }
+    if (playSpellNeedsTarget(mode.effect)) {
+      playUI.pendingCast = { idx: mc.idx, card: mc.card, effect: mode.effect, modeEffect: mode.effect, modeText: mode.text };
+      renderPlay();
+    } else {
+      const res = playCast(G, 'you', mc.idx, null, mode.effect);
+      if (!res.ok) showNotice(res.reason, 4000);
+      playUI.selHand = -1;
+      if (G.pendingLook) playUI.lookBottom = new Set();
+      renderPlay();
+    }
+    return;
+  }
   if (act === 'keep') { playKeepHand(G); renderPlay(); return; }
   if (act === 'mulligan') { playMulligan(G); renderPlay(); return; }
   if (act === 'play-land') {
@@ -13188,7 +14071,14 @@ function playHandleButton(act) {
     if (!card) return;
     const eff = playParseEffect(card);
     const etbT = playEtbTargetEffect(card);
-    if (eff.kind === 'damage' || eff.kind === 'destroy' || eff.kind === 'pump') {
+    if (eff.kind === 'modal') {
+      /* v69: the mode chooser comes first — the mode is picked
+         before any target, and never for the player. */
+      playUI.modeCast = { idx: idx, card: card, modal: eff };
+      renderPlay();
+    } else if (eff.kind === 'counter') {
+      showNotice('A counterspell is cast in answer to a spell — when the Practice AI casts one you can stop, the game pauses and offers this card.', 5000);
+    } else if (playSpellNeedsTarget(eff)) {
       playUI.pendingCast = { idx: idx, card: card, effect: eff };
       renderPlay();
     } else if (etbT) {
@@ -13196,7 +14086,7 @@ function playHandleButton(act) {
       renderPlay();
     } else {
       const res = playCast(G, 'you', idx, null);
-      if (!res.ok) showNotice(res.reason, 4000);
+      if (!res.ok) showNotice(res.reason === 'counter-window' ? 'A counterspell is cast in answer to a spell — the game will offer it when the Practice AI casts one you can stop.' : res.reason, 4000);
       playUI.selHand = -1;
       if (G.pendingLook) playUI.lookBottom = new Set();
       renderPlay();
@@ -13244,7 +14134,7 @@ function playHandleButton(act) {
     playAfterStack();
     return;
   }
-  if (act === 'cancel-cast') { playUI.pendingCast = null; renderPlay(); return; }
+  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; renderPlay(); return; }
   if (act === 'deselect') { playUI.selHand = -1; renderPlay(); return; }
   if (act === 'view-sel') { const c = playSelectedCard(); if (c) playZoom(c); return; }
   if (act === 'go-combat') {
@@ -13259,7 +14149,7 @@ function playHandleButton(act) {
     if (!res.ok) { showNotice(res.reason, 4000); return; }
     /* v68: your attack triggers may be waiting on you — the
        combat itself resumes through playAfterStack. */
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { playUI.afterStack = 'your-combat'; renderPlay(); return; }
     playFinishYourCombat();
     return;
   }
@@ -13281,7 +14171,7 @@ function playHandleButton(act) {
     playResolveCombat(G, playUI.blocks);
     playUI.blocks = {}; playUI.selBlocker = null;
     if (G.winner) { renderPlay(); return; }
-    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
+    if (G.pendingStackTarget || G.pendingLook || G.pendingDiscard || G.pendingSearch || G.pendingCounter || G.pendingModeChoice) { playUI.afterStack = 'after-blocks'; renderPlay(); return; }
     playAfterBlocks();
     return;
   }
@@ -13312,7 +14202,12 @@ function initPlay() {
       if (playUI.lookBottom.has(i)) playUI.lookBottom.delete(i); else playUI.lookBottom.add(i);
       renderPlay();
     }
-    else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'));
+    else if (kind === 'search') {
+      /* v69: a library-search pick tile */
+      if (playUI.game) playSearchToggle(playUI.game, Number(el.getAttribute('data-idx')));
+      renderPlay();
+    }
+    else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'), el.getAttribute('data-midx'));
   });
   /* v63: if the phone rotates or the viewport changes mid-game,
      re-render so the hand grid re-fits (renderPlay is idempotent —
