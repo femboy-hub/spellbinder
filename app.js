@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v60'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v61'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9412,17 +9412,23 @@ async function onPhotoFile(file) {
 }
 
 
-/* ================= Play — Phase 1 (Package v60) =================
+/* ================= Play — Phase 1.5 (Package v61) =================
    A solo practice duel against a simple built-in AI, played with
    decks built from the signed-in member's own collection. The game
    is entirely in-memory: it READS decks / binder_cards and never
-   writes to Supabase. Phase 1 simplifications (also stated in the
-   Play tab itself): no responses during the opponent's turn, no
-   keyword abilities (flying / haste / trample / lifelink …),
-   planeswalkers enter but do nothing, lands auto-tap to pay costs,
-   X is paid as 0, and spells whose text is not mechanically simple
-   are cast for face value with a "resolve manually" log note — the
-   full oracle text is always one tap away on the zoom view. */
+   writes to Supabase. Phase 1.5 (v61, from Jakson's live playtest
+   of v60) adds: a Commander / Regular mode pick at setup (Commander
+   = 40 life, command zone, commander tax, 21 commander damage),
+   Equipment with a working Equip action, and the simple common
+   enter-the-battlefield triggers (look at the top N / scry, draw,
+   gain life, damage, simple tokens, +1/+1 counters). Remaining
+   simplifications (also stated in the Play tab itself): no
+   responses during the opponent's turn, no keyword abilities
+   (flying / haste / trample / lifelink …), planeswalkers enter but
+   do nothing, lands auto-tap to pay costs, X is paid as 0, and
+   anything whose text is not mechanically simple is cast for face
+   value with a "resolve manually" log note — the full oracle text
+   is always one tap away on the zoom view. */
 
 /* PLAY-ENGINE-BEGIN — pure game logic: no DOM, no network, no
    Supabase. The build harness extracts this block verbatim from
@@ -9492,6 +9498,8 @@ function playNormalizeCard(raw) {
     colors: face.colors || [],
     isLand: isLand,
     isCreature: isCreature,
+    isLegendary: /\bLegendary\b/.test(typeLine),
+    isEquipment: /\bEquipment\b/.test(typeLine),
     isArtifact: /\bArtifact\b/.test(typeLine),
     isEnchantment: /\bEnchantment\b/.test(typeLine),
     isInstant: /\bInstant\b/.test(typeLine),
@@ -9530,6 +9538,112 @@ function playParseEffect(card) {
   return { kind: 'none' };
 }
 
+const PLAY_NUMWORDS = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7 };
+function playNumWord(s) {
+  if (/^\d+$/.test(String(s))) return parseInt(s, 10);
+  const v = PLAY_NUMWORDS[String(s).toLowerCase()];
+  return v != null ? v : null;
+}
+
+/* Conservative enter-the-battlefield trigger reader (Phase 1.5).
+   Only the simple, common shapes are auto-run: look at the top N
+   cards / scry N, draw N, gain N life, deals N damage to a target,
+   create simple P/T tokens, and +1/+1 counters (on itself via
+   "enters with", or put on itself / a target creature). A "you may"
+   trigger is never auto-run, and only the FIRST "When this … enters"
+   / "When <Name> enters" sentence is read. Anything else returns []
+   and the caller logs a manual-resolution note. */
+function playParseEtb(card) {
+  if (!card || card.isLand) return [];
+  const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
+  if (!text) return [];
+  const effects = [];
+  let m = text.match(/enters(?: the battlefield)? with (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters?/i);
+  if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'counters-self', n: n }); }
+  const sentences = text.match(/[^.]+\./g) || [text];
+  const nameEsc = String(card.name || '').split(' // ')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const subjRe = new RegExp('^when (this [a-z]+|' + nameEsc + ') enters', 'i');
+  let s = null;
+  for (let i = 0; i < sentences.length; i++) { if (subjRe.test(sentences[i].trim())) { s = sentences[i]; break; } }
+  if (!s) return effects;
+  if (/you may/i.test(s)) return effects; // optional triggers stay manual
+  m = s.match(/look at the top (\d+|a|an|one|two|three|four|five) cards? of your library/i);
+  if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'look', n: n }); }
+  m = s.match(/\bscry (\d+|one|two|three|four|five)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'scry', n: n }); }
+  m = s.match(/draw (\d+|a|an|one|two|three|four|five) cards?\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'draw', n: n }); }
+  m = s.match(/gain (\d+) life/i);
+  if (m) effects.push({ kind: 'gainlife', amount: parseInt(m[1], 10) });
+  m = s.match(/deals (\d+) damage to (any target|target creature|target player|target opponent)/i);
+  if (m) {
+    const t = m[2].toLowerCase();
+    effects.push({ kind: 'damage', amount: parseInt(m[1], 10), target: t === 'any target' ? 'any' : (t === 'target creature' ? 'creature' : 'player') });
+  }
+  m = s.match(/create (\d+|a|an|one|two|three|four|five) (\d+)\/(\d+) ([a-z ]*?)creature tokens?/i);
+  if (m && !/for each/i.test(m[4])) {
+    const n = playNumWord(m[1]);
+    if (n) {
+      const words = m[4].trim().split(/\s+/).filter(Boolean);
+      const type = words.length ? words[words.length - 1] : '';
+      effects.push({ kind: 'token', n: n, p: parseInt(m[2], 10), t: parseInt(m[3], 10), tokenName: type ? type.charAt(0).toUpperCase() + type.slice(1) : 'Token' });
+    }
+  }
+  m = s.match(/put (\d+|a|an|one|two|three|four|five) \+1\/\+1 counters? on (target creature|this creature|it)\b/i);
+  if (m) { const n = playNumWord(m[1]); if (n) effects.push({ kind: 'counters', n: n, target: m[2].toLowerCase() === 'target creature' ? 'creature' : 'self' }); }
+  return effects;
+}
+
+/* Does the card's text carry an enters-trigger we did NOT auto-run?
+   Used only to decide whether to log a manual-resolution note. */
+function playHasEtbText(card) {
+  const text = String((card && card.oracleText) || '');
+  return /when(ever)? [^.]{0,60} enters/i.test(text) || /enters( the battlefield)? with/i.test(text);
+}
+
+/* The one targeted ETB effect a cast must collect a target for, if
+   any (damage, or counters aimed at a target creature). */
+function playEtbTargetEffect(card) {
+  const etb = playParseEtb(card);
+  for (let i = 0; i < etb.length; i++) {
+    if (etb[i].kind === 'damage') return etb[i];
+    if (etb[i].kind === 'counters' && etb[i].target === 'creature') return etb[i];
+  }
+  return null;
+}
+
+/* A simple token creature card, in the same shape playNormalizeCard
+   produces. Tokens are game pieces, never collection cards. */
+function playMakeTokenCard(p, t, typeName) {
+  return {
+    name: typeName + ' token', manaCost: '', cost: { generic: 0, pips: [], x: 0 }, cmc: 0,
+    typeLine: 'Token Creature — ' + typeName, oracleText: '(A token created during the game.)',
+    power: p, toughness: t, image: '', imageLarge: '', colors: [],
+    isLand: false, isCreature: true, isLegendary: false, isEquipment: false,
+    isArtifact: false, isEnchantment: false, isInstant: false, isSorcery: false,
+    isPlaneswalker: false, producedMana: null, isToken: true
+  };
+}
+
+/* Equipment: the equip cost is the first "Equip {…}" symbol run in
+   the text; anything fancier (Equip—pay life, equip to a subtype
+   with a different cost…) returns null and stays manual. */
+function playParseEquipCost(card) {
+  if (!card || !card.isEquipment) return null;
+  const m = String(card.oracleText || '').match(/equip ((?:\{[^}]+\}\s*)+)/i);
+  if (!m) return null;
+  return playParseManaCost(m[1]);
+}
+
+/* The simple static bonus "Equipped creature gets +N/+M". Keyword
+   grants alongside it are shown as card text but not simulated. */
+function playParseEquipBonus(card) {
+  if (!card || !card.isEquipment) return null;
+  const m = String(card.oracleText || '').match(/equipped creature gets \+(\d+)\/([+-]?\d+)/i);
+  if (!m) return null;
+  return { p: parseInt(m[1], 10), t: parseInt(m[2], 10) };
+}
+
 /* Expand deck entries into a library, capped by how many copies of
    each printing the member actually owns. entries: [{card: raw
    Scryfall object, qty}]; ownedById: {scryfallId: totalOwned}. */
@@ -9555,8 +9669,12 @@ function playShuffleArr(a) {
   return a;
 }
 
-function playNewPlayer(name, cards) {
-  return { name: name, life: 20, library: cards.slice(), hand: [], battlefield: [], graveyard: [], landsPlayed: 0, lost: false };
+function playNewPlayer(name, cards, life) {
+  return {
+    name: name, life: life || 20, library: cards.slice(), hand: [], battlefield: [], graveyard: [], exile: [],
+    landsPlayed: 0, lost: false,
+    commandZone: null, commanderCasts: 0, commanderPermId: null, cmdrDmgFrom: {}
+  };
 }
 
 /* The library's TOP is its LAST element (draw = pop). */
@@ -9575,15 +9693,27 @@ function playDraw(G, who, n) {
 
 function playNewGame(youCards, aiCards, opts) {
   opts = opts || {};
+  const commander = opts.mode === 'commander';
+  const life = commander ? 40 : 20;
   const G = {
-    turn: 1, active: 'you', step: 'mulligan', winner: null,
-    players: { you: playNewPlayer('You', youCards), ai: playNewPlayer('Practice AI', aiCards) },
-    log: [], seq: 1, mulliganUsed: false, pendingCombat: null
+    turn: 1, active: 'you', step: 'mulligan', winner: null, mode: commander ? 'commander' : 'regular',
+    players: { you: playNewPlayer('You', youCards, life), ai: playNewPlayer('Practice AI', aiCards, life) },
+    log: [], seq: 1, mulliganUsed: false, pendingCombat: null, pendingLook: null
   };
+  if (commander) {
+    if (opts.youCommander) G.players.you.commandZone = opts.youCommander;
+    if (opts.aiCommander) G.players.ai.commandZone = opts.aiCommander;
+  }
   if (opts.shuffle !== false) { playShuffleArr(G.players.you.library); playShuffleArr(G.players.ai.library); }
   playDraw(G, 'you', 7);
   playDraw(G, 'ai', 7);
-  playLog(G, 'Game started — 20 life each. You go first, so no draw on your first turn (like a real game). Keep your hand or take the one free mulligan to 6.');
+  if (commander) {
+    playLog(G, 'Commander game started — 40 life each. ' +
+      (G.players.you.commandZone ? 'Your commander ' + G.players.you.commandZone.name + ' waits in your command zone; cast it from there any time you could cast it, and it returns there when it dies (costing {2} more each time). ' : '') +
+      '21 combat damage from one commander loses the game. You go first, so no draw on your first turn. Keep your hand or take the one free mulligan to 6.');
+  } else {
+    playLog(G, 'Game started — 20 life each. You go first, so no draw on your first turn (like a real game). Keep your hand or take the one free mulligan to 6.');
+  }
   return G;
 }
 
@@ -9618,11 +9748,57 @@ function playStartTurn(G, who) {
 }
 
 function playNewPerm(G, card) {
-  return { id: G.seq++, card: card, tapped: false, sick: true, damage: 0, pumpP: 0, pumpT: 0, attacking: false };
+  return {
+    id: G.seq++, card: card, tapped: false, sick: true, damage: 0, pumpP: 0, pumpT: 0, attacking: false,
+    counters: 0, equipP: 0, equipT: 0, attachedTo: null, isCommander: false
+  };
 }
 
-function playEffPower(pm) { return (pm.card.power || 0) + (pm.pumpP || 0); }
-function playEffToughness(pm) { return (pm.card.toughness || 0) + (pm.pumpT || 0); }
+function playEffPower(pm) { return (pm.card.power || 0) + (pm.pumpP || 0) + (pm.equipP || 0) + (pm.counters || 0); }
+function playEffToughness(pm) { return (pm.card.toughness || 0) + (pm.pumpT || 0) + (pm.equipT || 0) + (pm.counters || 0); }
+
+/* Recompute every creature's equipment bonus from the current
+   attachments. Called whenever an attachment changes or a permanent
+   leaves, so playEffPower/playEffToughness stay simple lookups. */
+function playRefreshEquip(G) {
+  ['you', 'ai'].forEach(who => {
+    const P = G.players[who];
+    P.battlefield.forEach(pm => {
+      if (!pm.card.isCreature) return;
+      let p = 0, t = 0;
+      P.battlefield.forEach(eq => {
+        if (eq.attachedTo === pm.id) {
+          const b = playParseEquipBonus(eq.card);
+          if (b) { p += b.p; t += b.t; }
+        }
+      });
+      pm.equipP = p; pm.equipT = t;
+    });
+  });
+}
+
+/* The one way a permanent leaves the battlefield. Attachments fall
+   off (equipment stays behind, unattached); a commander goes back
+   to the command zone instead of the graveyard/exile — the simple
+   Phase 1.5 rule: it always returns on death, and bounce/exile
+   effects are not auto-run anyway, so nothing else reaches here
+   for a commander. */
+function playRemovePerm(G, who, pm, dest) {
+  const P = G.players[who];
+  P.battlefield.forEach(x => { if (x.attachedTo === pm.id) x.attachedTo = null; });
+  pm.attachedTo = null;
+  P.battlefield = P.battlefield.filter(x => x !== pm);
+  if (pm.isCommander) {
+    P.commandZone = pm.card;
+    P.commanderPermId = null;
+    playLog(G, pm.card.name + ' returned to the command zone instead (commander tax is now +{' + (2 * P.commanderCasts) + '} generic).');
+  } else if (dest === 'exile') {
+    P.exile.push(pm.card);
+  } else {
+    P.graveyard.push(pm.card);
+  }
+  playRefreshEquip(G);
+}
 
 /* Auto-tap payment: each untapped land yields ONE mana of one colour
    from its producedMana list. Returns the perms to tap, or null. */
@@ -9672,6 +9848,56 @@ function playPlayLand(G, who, handIdx) {
   return { ok: true };
 }
 
+/* Put a permanent onto the battlefield and run its simple ETB
+   effects. `target` is only used by a targeted ETB effect (damage /
+   counters on a target creature); the caller has already collected
+   it. A look/scry effect for the human pauses the game in
+   G.pendingLook until he orders the cards; the AI just keeps the
+   order. Returns the new permanent. */
+function playEnterPermanent(G, who, card, target) {
+  const P = G.players[who];
+  const pm = playNewPerm(G, card);
+  P.battlefield.push(pm);
+  const etb = playParseEtb(card);
+  let lookSet = false;
+  etb.forEach(e => {
+    if (e.kind === 'counters-self') {
+      pm.counters += e.n;
+      playLog(G, card.name + ' entered with ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on it.');
+    } else if (e.kind === 'counters') {
+      const tgt = e.target === 'self' ? pm : (target && target.kind === 'perm' ? G.players[target.player].battlefield.find(x => x.id === target.permId) : null);
+      if (tgt) {
+        tgt.counters += e.n;
+        playLog(G, card.name + ' put ' + e.n + ' +1/+1 counter' + (e.n > 1 ? 's' : '') + ' on ' + tgt.card.name + '.');
+      }
+    } else if (e.kind === 'draw') {
+      playLog(G, card.name + '’s enter effect: ' + P.name + ' drew ' + e.n + ' card' + (e.n > 1 ? 's' : '') + '.');
+      playDraw(G, who, e.n);
+    } else if (e.kind === 'gainlife') {
+      P.life += e.amount;
+      playLog(G, card.name + '’s enter effect: ' + P.name + ' gained ' + e.amount + ' life (now ' + P.life + ').');
+    } else if (e.kind === 'damage') {
+      playApplyEffect(G, who, card, { kind: 'damage', amount: e.amount, target: e.target }, target);
+    } else if (e.kind === 'token') {
+      for (let i = 0; i < e.n; i++) P.battlefield.push(playNewPerm(G, playMakeTokenCard(e.p, e.t, e.tokenName)));
+      playLog(G, card.name + '’s enter effect created ' + e.n + ' ' + e.p + '/' + e.t + ' ' + e.tokenName + ' token' + (e.n > 1 ? 's' : '') + '.');
+    } else if ((e.kind === 'look' || e.kind === 'scry') && !lookSet) {
+      lookSet = true;
+      if (who === 'you') {
+        G.pendingLook = { player: 'you', n: e.n, kind: e.kind, cardName: card.name };
+        playLog(G, card.name + '’s enter effect: look at the top ' + e.n + ' cards of your library — send any of them to the bottom, the rest stay on top. (Any further instructions on the card, like revealing one to your hand, are manual — tap the card to read it.)');
+      } else {
+        playLog(G, card.name + '’s enter effect: ' + P.name + ' looked at the top ' + e.n + ' cards of its library and kept the order.');
+      }
+    }
+  });
+  if (!etb.length && playHasEtbText(card)) {
+    playLog(G, card.name + ' has an enter-the-battlefield trigger Phase 1.5 does not auto-run — resolve it manually from the card text.');
+  }
+  playRefreshEquip(G);
+  return pm;
+}
+
 /* target: null, or {kind:'player', player:'you'|'ai'}, or
    {kind:'perm', player:'you'|'ai', permId}. */
 function playCast(G, who, handIdx, target) {
@@ -9680,15 +9906,17 @@ function playCast(G, who, handIdx, target) {
   if (!card) return { ok: false, reason: 'No card there.' };
   if (card.isLand) return { ok: false, reason: 'Lands are played, not cast.' };
   const effect = playParseEffect(card);
-  const needsTarget = effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump';
+  const isPerm = card.isCreature || card.isArtifact || card.isEnchantment || card.isPlaneswalker;
+  const needsTarget = effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump' ||
+    (isPerm && !!playEtbTargetEffect(card));
   if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
   const taps = playTryPay(P, card.cost);
   if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay ' + (card.manaCost || 'its cost') + '.' };
   taps.forEach(pm => { pm.tapped = true; });
   P.hand.splice(handIdx, 1);
   playLog(G, P.name + ' cast ' + card.name + (taps.length ? ' (tapped ' + taps.length + ' land' + (taps.length > 1 ? 's' : '') + ')' : '') + '.');
-  if (card.isCreature || card.isArtifact || card.isEnchantment || card.isPlaneswalker) {
-    P.battlefield.push(playNewPerm(G, card));
+  if (isPerm) {
+    playEnterPermanent(G, who, card, target);
     if (card.isPlaneswalker) playLog(G, 'Phase 1 note: planeswalkers just sit there for now — loyalty abilities are not in yet.');
     if (effect.kind !== 'none' && !card.isCreature) playLog(G, 'Phase 1 note: ' + card.name + '’s ability is not auto-run yet — its text is on the card.');
   } else {
@@ -9732,8 +9960,7 @@ function playApplyEffect(G, who, card, effect, target) {
     pm.damage += effect.amount;
     playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + '.');
   } else if (effect.kind === 'destroy') {
-    owner.battlefield = owner.battlefield.filter(x => x !== pm);
-    owner.graveyard.push(pm.card);
+    playRemovePerm(G, target.player, pm, 'graveyard');
     playLog(G, pm.card.name + ' was destroyed.');
   } else if (effect.kind === 'pump') {
     pm.pumpP += effect.p; pm.pumpT += effect.t;
@@ -9746,11 +9973,101 @@ function playSweepDeaths(G) {
     const P = G.players[who];
     P.battlefield.filter(pm => pm.card.isCreature && pm.damage >= playEffToughness(pm))
       .forEach(pm => {
-        P.battlefield = P.battlefield.filter(x => x !== pm);
-        P.graveyard.push(pm.card);
         playLog(G, pm.card.name + ' died (' + pm.damage + ' damage marked).');
+        playRemovePerm(G, who, pm, 'graveyard');
       });
   });
+}
+
+/* ---- Commander (Phase 1.5) ---- */
+function playCommanderCost(G, who) {
+  const P = G.players[who];
+  if (!P.commandZone) return null;
+  const base = P.commandZone.cost;
+  return { generic: base.generic + 2 * P.commanderCasts, pips: base.pips.slice(), x: base.x };
+}
+
+function playCastCommander(G, who, target) {
+  const P = G.players[who];
+  if (!P.commandZone) return { ok: false, reason: 'Your commander is not in the command zone.' };
+  const card = P.commandZone;
+  if (playEtbTargetEffect(card) && !target) return { ok: false, reason: 'needs-target' };
+  const taps = playTryPay(P, playCommanderCost(G, who));
+  if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay ' + (card.manaCost || 'its cost') + (P.commanderCasts ? ' plus the commander tax of {' + (2 * P.commanderCasts) + '}' : '') + '.' };
+  taps.forEach(pm => { pm.tapped = true; });
+  P.commandZone = null;
+  P.commanderCasts++;
+  playLog(G, P.name + ' cast their commander ' + card.name + ' from the command zone' + (P.commanderCasts > 1 ? ' (commander tax +{' + (2 * (P.commanderCasts - 1)) + '} paid)' : '') + '.');
+  const pm = playEnterPermanent(G, who, card, target);
+  pm.isCommander = true;
+  P.commanderPermId = pm.id;
+  playSweepDeaths(G);
+  playCheckEnd(G);
+  return { ok: true };
+}
+
+/* ---- Equipment (Phase 1.5) ---- */
+/* Attach (or move) an Equipment you control to one of your
+   creatures, paying its equip cost by auto-tapping lands. */
+function playEquip(G, who, equipPermId, creaturePermId) {
+  const P = G.players[who];
+  const eq = P.battlefield.find(x => x.id === equipPermId);
+  if (!eq || !eq.card.isEquipment) return { ok: false, reason: 'That is not an Equipment on your battlefield.' };
+  const cr = P.battlefield.find(x => x.id === creaturePermId);
+  if (!cr || !cr.card.isCreature) return { ok: false, reason: 'Equipment can only go on a creature you control.' };
+  const cost = playParseEquipCost(eq.card);
+  if (!cost) return { ok: false, reason: 'no-equip-cost' };
+  if (eq.attachedTo === cr.id) return { ok: false, reason: 'It is already equipped to that creature.' };
+  const taps = playTryPay(P, cost);
+  if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay the equip cost.' };
+  taps.forEach(pm => { pm.tapped = true; });
+  eq.attachedTo = cr.id;
+  playRefreshEquip(G);
+  const b = playParseEquipBonus(eq.card);
+  playLog(G, P.name + ' equipped ' + eq.card.name + ' to ' + cr.card.name + (b ? ' (now ' + playEffPower(cr) + '/' + playEffToughness(cr) + ')' : ' (its bonus, if any, is on the card text)') + '.');
+  return { ok: true };
+}
+
+function playUnequip(G, who, equipPermId) {
+  const P = G.players[who];
+  const eq = P.battlefield.find(x => x.id === equipPermId);
+  if (!eq || !eq.card.isEquipment) return { ok: false, reason: 'That is not an Equipment on your battlefield.' };
+  if (eq.attachedTo == null) return { ok: false, reason: 'It is not attached to anything.' };
+  const cost = playParseEquipCost(eq.card);
+  if (!cost) return { ok: false, reason: 'no-equip-cost' };
+  const taps = playTryPay(P, cost);
+  if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay the equip cost.' };
+  taps.forEach(pm => { pm.tapped = true; });
+  eq.attachedTo = null;
+  playRefreshEquip(G);
+  playLog(G, P.name + ' unequipped ' + eq.card.name + ' (it stays on the battlefield, unattached).');
+  return { ok: true };
+}
+
+/* ---- Look at the top N / scry (Phase 1.5) ---- */
+/* The top N cards of who's library, TOP card first. */
+function playPeekTop(G, who, n) {
+  const P = G.players[who];
+  return P.library.slice(Math.max(0, P.library.length - n)).reverse();
+}
+
+/* Finish a pending look/scry: bottomPositions are indices into the
+   playPeekTop display order (0 = the top card). Bottomed cards go
+   under the whole library; the rest stay on top in the same order. */
+function playApplyLook(G, bottomPositions) {
+  const pend = G.pendingLook;
+  if (!pend) return false;
+  const P = G.players[pend.player];
+  const shown = playPeekTop(G, pend.player, pend.n);
+  const bottomSet = new Set(bottomPositions || []);
+  const bottomed = [], kept = [];
+  shown.forEach((c, i) => { if (bottomSet.has(i)) bottomed.push(c); else kept.push(c); });
+  P.library.splice(Math.max(0, P.library.length - shown.length), shown.length);
+  P.library = bottomed.concat(P.library, kept.slice().reverse());
+  G.pendingLook = null;
+  playLog(G, P.name + ' looked at the top ' + shown.length + ' card' + (shown.length > 1 ? 's' : '') +
+    (bottomed.length ? ' and put ' + bottomed.length + ' on the bottom of the library.' : ' and kept them all on top.'));
+  return true;
 }
 
 function playCanAttack(pm) { return pm.card.isCreature && !pm.tapped && !pm.sick; }
@@ -9789,6 +10106,10 @@ function playResolveCombat(G, blocks) {
     if (!b) {
       D.life -= playEffPower(a);
       playLog(G, a.card.name + ' hit ' + D.name + ' for ' + playEffPower(a) + ' (' + D.life + ' life left).');
+      if (a.isCommander && G.mode === 'commander') {
+        D.cmdrDmgFrom[pc.attacker] = (D.cmdrDmgFrom[pc.attacker] || 0) + playEffPower(a);
+        playLog(G, 'Commander damage: ' + D.name + ' has taken ' + D.cmdrDmgFrom[pc.attacker] + ' from ' + a.card.name + ' (21 loses the game).');
+      }
     } else {
       b.damage += playEffPower(a);
       a.damage += playEffPower(b);
@@ -9842,12 +10163,33 @@ function playDiscard(G, who, handIdx) {
 function playCheckEnd(G) {
   if (G.winner) return;
   const y = G.players.you, a = G.players.ai;
-  if (y.life <= 0 || y.lost) { G.winner = 'ai'; playLog(G, 'You lose this one — the Practice AI wins. Rematch any time.'); }
+  if ((y.cmdrDmgFrom.ai || 0) >= 21) { G.winner = 'ai'; playLog(G, 'You have taken 21 commander damage from the Practice AI’s commander — in Commander, that loses the game.'); }
+  else if ((a.cmdrDmgFrom.you || 0) >= 21) { G.winner = 'you'; playLog(G, 'Your commander has dealt 21 damage to the Practice AI — that wins a Commander game on its own!'); }
+  else if (y.life <= 0 || y.lost) { G.winner = 'ai'; playLog(G, 'You lose this one — the Practice AI wins. Rematch any time.'); }
   else if (a.life <= 0 || a.lost) { G.winner = 'you'; playLog(G, 'You win! The Practice AI is beaten.'); }
   if (G.winner) G.step = 'over';
 }
 
-/* The AI's main phase: a land if it has one, then the most expensive
+/* A sensible target for one of the AI's own targeted ETB effects:
+   damage goes at the biggest enemy creature it can kill, else at
+   the enemy player; counters go on its own biggest creature. */
+function playAiEtbTarget(G, who, card) {
+  const eff = playEtbTargetEffect(card);
+  if (!eff) return null;
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  if (eff.kind === 'counters') {
+    const own = G.players[who].battlefield.filter(pm => pm.card.isCreature)
+      .sort((a, b) => playEffPower(b) - playEffPower(a))[0];
+    return own ? { kind: 'perm', player: who, permId: own.id } : { kind: 'perm', player: who, permId: -1 };
+  }
+  const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature && playEffToughness(pm) <= eff.amount)
+    .sort((a, b) => playEffPower(b) - playEffPower(a));
+  if (victims.length) return { kind: 'perm', player: foeKey, permId: victims[0].id };
+  return { kind: 'player', player: foeKey };
+}
+
+/* The AI's main phase: a land if it has one, its commander from the
+   command zone when it can afford it, then the most expensive
    castable creatures, then a simple spell only with a good target
    (or a targetless draw / life spell). */
 function playAiMain(G, who) {
@@ -9855,16 +10197,20 @@ function playAiMain(G, who) {
   const foeKey = who === 'you' ? 'ai' : 'you';
   const li = P.hand.findIndex(c => c.isLand);
   if (li >= 0 && P.landsPlayed < 1) playPlayLand(G, who, li);
+  if (P.commandZone) {
+    const cc = playCommanderCost(G, who);
+    if (cc && playTryPay(P, cc)) playCastCommander(G, who, playAiEtbTarget(G, who, P.commandZone));
+  }
   let guard = 0;
   while (guard++ < 24 && !G.winner) {
     const creatures = P.hand.map((c, i) => ({ c: c, i: i }))
       .filter(x => x.c.isCreature && playTryPay(P, x.c.cost))
       .sort((a, b) => b.c.cmc - a.c.cmc);
-    if (creatures.length) { playCast(G, who, creatures[0].i, null); continue; }
+    if (creatures.length) { playCast(G, who, creatures[0].i, playAiEtbTarget(G, who, creatures[0].c)); continue; }
     const perms = P.hand.map((c, i) => ({ c: c, i: i }))
       .filter(x => (x.c.isArtifact || x.c.isEnchantment || x.c.isPlaneswalker) && playTryPay(P, x.c.cost))
       .sort((a, b) => b.c.cmc - a.c.cmc);
-    if (perms.length) { playCast(G, who, perms[0].i, null); continue; }
+    if (perms.length) { playCast(G, who, perms[0].i, playAiEtbTarget(G, who, perms[0].c)); continue; }
     let acted = false;
     const spells = P.hand.map((c, i) => ({ c: c, i: i, eff: playParseEffect(c) }))
       .filter(x => (x.c.isInstant || x.c.isSorcery) && playTryPay(P, x.c.cost));
@@ -9943,8 +10289,13 @@ function playAiFinishTurn(G) {
    card data fetched the same way the rest of the app fetches it. */
 const playUI = {
   game: null, selHand: -1, attackers: new Set(), blocks: {},
-  selBlocker: null, pendingCast: null, deckSizeNote: '', busy: false
+  selBlocker: null, pendingCast: null, deckSizeNote: '', busy: false,
+  selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}
 };
+
+/* The practice opponent's commander in Commander mode: one simple
+   legendary creature, fetched by name like the rest of its deck. */
+const PLAY_AI_COMMANDER = 'Isamaru, Hound of Konda';
 
 /* The practice opponent: real, simple cards fetched from Scryfall by
    name. Basic lands + vanilla-ish creatures; it is NOT built from
@@ -10002,22 +10353,28 @@ async function playOwnedById() {
   return map;
 }
 
-/* One of his saved decks: main + commander boards, quantities capped
-   by the copies he actually owns (per printing). */
+/* One of his saved decks, quantities capped by the copies he
+   actually owns (per printing). Phase 1.5: the commander board is
+   returned separately (commanderCards) so Commander mode can start
+   the commander in the command zone; in Regular mode the caller
+   shuffles them into the library like v60 did. */
 async function playBuildSavedDeck(deckId) {
   const { data: rows, error } = await sb.from('deck_cards')
     .select('scryfall_id, quantity, board').eq('deck_id', deckId);
   if (error) throw error;
-  const wanted = {};
-  (rows || []).filter(r => r.board === 'main' || r.board === 'commander')
-    .forEach(r => { if (r.scryfall_id) wanted[r.scryfall_id] = (wanted[r.scryfall_id] || 0) + (r.quantity || 1); });
-  const ids = Object.keys(wanted);
+  const wantedMain = {}, wantedCmd = {};
+  (rows || []).forEach(r => {
+    if (!r.scryfall_id) return;
+    if (r.board === 'main') wantedMain[r.scryfall_id] = (wantedMain[r.scryfall_id] || 0) + (r.quantity || 1);
+    else if (r.board === 'commander') wantedCmd[r.scryfall_id] = (wantedCmd[r.scryfall_id] || 0) + (r.quantity || 1);
+  });
+  const ids = Object.keys(wantedMain).concat(Object.keys(wantedCmd));
   const byId = await playFetchByIds(ids);
   const owned = await playOwnedById();
-  const entries = ids.filter(id => byId[id]).map(id => ({ card: byId[id], qty: wanted[id] }));
-  const cards = playBuildLibrary(entries, owned);
-  const wantedTotal = ids.reduce((s, id) => s + wanted[id], 0);
-  return { cards: cards, wantedTotal: wantedTotal };
+  const cards = playBuildLibrary(ids.filter(id => wantedMain[id] && byId[id]).map(id => ({ card: byId[id], qty: wantedMain[id] })), owned);
+  const commanderCards = playBuildLibrary(ids.filter(id => wantedCmd[id] && byId[id]).map(id => ({ card: byId[id], qty: wantedCmd[id] })), owned);
+  const wantedTotal = ids.reduce((s, id) => s + (wantedMain[id] || 0) + (wantedCmd[id] || 0), 0);
+  return { cards: cards, commanderCards: commanderCards, wantedTotal: wantedTotal };
 }
 
 /* Auto-built test deck from the Main Collection: basics and other
@@ -10079,8 +10436,12 @@ async function playBuildAutoDeck() {
   return { cards: cards, wantedTotal: cards.length };
 }
 
-async function playBuildAiDeck() {
+/* Returns {cards, commander}: in Commander mode the AI also gets a
+   simple legendary as its commander (59 library cards + commander);
+   in Regular mode it is the plain 60-card practice deck. */
+async function playBuildAiDeck(commanderMode) {
   const names = PLAY_AI_CREATURES.concat(PLAY_AI_LANDS).map(x => x[0]);
+  if (commanderMode) names.push(PLAY_AI_COMMANDER);
   const byName = await playFetchByNames(names);
   const out = [];
   PLAY_AI_CREATURES.concat(PLAY_AI_LANDS).forEach(([name, qty]) => {
@@ -10088,7 +10449,12 @@ async function playBuildAiDeck() {
     if (!raw) return;
     for (let i = 0; i < qty; i++) out.push(playNormalizeCard(raw));
   });
-  return out;
+  let commander = null;
+  if (commanderMode && byName[PLAY_AI_COMMANDER]) {
+    commander = playNormalizeCard(byName[PLAY_AI_COMMANDER]);
+    if (out.length) out.pop(); // keep the practice deck at 60 cards total
+  }
+  return { cards: out, commander: commander };
 }
 
 async function loadPlaySetup() {
@@ -10102,11 +10468,13 @@ async function loadPlaySetup() {
       .select('*').eq('owner_id', state.user.id).order('created_at', { ascending: true });
     if (error) throw error;
     const counts = {};
+    playUI.deckCommanders = {};
     if ((decks || []).length) {
       const { data: dc } = await sb.from('deck_cards')
         .select('deck_id, quantity, board').eq('owner_id', state.user.id);
       (dc || []).forEach(c => {
         if (c.board === 'main' || c.board === 'commander') counts[c.deck_id] = (counts[c.deck_id] || 0) + (c.quantity || 1);
+        if (c.board === 'commander') playUI.deckCommanders[c.deck_id] = (playUI.deckCommanders[c.deck_id] || 0) + (c.quantity || 1);
       });
     }
     let html = '';
@@ -10115,6 +10483,7 @@ async function loadPlaySetup() {
       html += '<label class="play-deck-row">' +
         '<input type="radio" name="play-deck-choice" value="' + esc(d.id) + '"' + (i === 0 ? ' checked' : '') + '>' +
         '<span><strong>' + esc(d.name) + '</strong> — ' + n + ' cards' +
+        (playUI.deckCommanders[d.id] ? ' <span class="muted">(has a commander)</span>' : '') +
         (n < 20 ? ' <span class="muted">(too small to play — a game needs at least 20)</span>' : '') +
         (n > 0 && n < 60 ? ' <span class="muted">(plays as a ' + n + '-card deck)</span>' : '') +
         '</span></label>';
@@ -10135,34 +10504,56 @@ async function playStartGame() {
   const status = $('#play-setup-status');
   const choice = document.querySelector('input[name="play-deck-choice"]:checked');
   if (!choice) { if (status) status.textContent = 'Pick a deck first.'; return; }
+  const modeChoice = document.querySelector('input[name="play-mode-choice"]:checked');
+  let mode = modeChoice ? modeChoice.value : 'regular';
   playUI.busy = true;
   if (status) status.textContent = 'Building the decks — fetching card data from Scryfall…';
   try {
     let built, label;
     if (choice.value === 'auto') {
       built = await playBuildAutoDeck();
+      built.commanderCards = [];
       label = 'Auto-built test deck from your Main Collection';
     } else {
       built = await playBuildSavedDeck(choice.value);
       const deck = (state.decks || []).find(d => String(d.id) === String(choice.value));
       label = deck ? deck.name : 'Your deck';
     }
+    let youCommander = null;
+    let modeNote = '';
+    if (mode === 'commander') {
+      if (built.commanderCards && built.commanderCards.length) {
+        youCommander = built.commanderCards[0];
+        if (built.commanderCards.length > 1) {
+          built.cards = built.cards.concat(built.commanderCards.slice(1));
+          modeNote = ' Extra commander-board cards were shuffled into the library.';
+        }
+      } else {
+        mode = 'regular';
+        modeNote = ' That deck has no commander on its commander board, so this game runs as Regular (20 life, no command zone).';
+      }
+    } else {
+      built.cards = built.cards.concat(built.commanderCards || []);
+    }
     if (built.cards.length < 20) {
       if (status) status.textContent = 'That deck only gives ' + built.cards.length + ' playable cards from your collection (a game needs at least 20). Cards the deck lists but you don’t own copies of are left out.';
       return;
     }
-    const aiCards = await playBuildAiDeck();
-    if (aiCards.length < 20) {
+    const aiBuilt = await playBuildAiDeck(mode === 'commander');
+    if (aiBuilt.cards.length < 20) {
       if (status) status.textContent = 'Could not build the practice opponent’s deck — Scryfall did not answer. Check your connection and try again.';
       return;
     }
-    playUI.game = playNewGame(built.cards, aiCards, {});
-    playUI.deckSizeNote = label + ' — ' + built.cards.length + ' cards' +
-      (built.wantedTotal > built.cards.length ? ' (' + (built.wantedTotal - built.cards.length) + ' listed copies left out — you don’t own them)' : '') +
-      '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).';
+    playUI.game = playNewGame(built.cards, aiBuilt.cards, { mode: mode, youCommander: youCommander, aiCommander: aiBuilt.commander });
+    playUI.deckSizeNote = (mode === 'commander' ? 'Commander game — 40 life, commander in the command zone. ' : 'Regular game — 20 life, no commander. ') +
+      label + ' — ' + built.cards.length + ' cards in the library' +
+      (built.wantedTotal > built.cards.length + (youCommander ? 1 : 0) ? ' (' + (built.wantedTotal - built.cards.length - (youCommander ? 1 : 0)) + ' listed copies left out — you don’t own them)' : '') +
+      '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).' + modeNote;
     playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null;
+    playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
     $('#play-game').hidden = false;
+    playLockScroll(true);
     renderPlay();
   } catch (err) {
     if (status) status.textContent = 'Could not start the game: ' + friendlyError(err);
@@ -10171,32 +10562,52 @@ async function playStartGame() {
   }
 }
 
+/* Phase 1.5, per Jakson: NO scrolling while playing. While a game
+   is up, the page becomes one fixed board sized to the viewport
+   (see the play-locked / play-active rules in styles.css); the
+   setup screen scrolls normally. */
+function playLockScroll(on) {
+  document.body.classList.toggle('play-locked', !!on);
+  const page = $('#page-play');
+  if (page) page.classList.toggle('play-active', !!on);
+}
+
 function playQuitGame() {
   playUI.game = null;
   playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null;
+  playUI.selPerm = null; playUI.pendingEquip = null; playUI.lookBottom = new Set();
   const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
+  const look = $('#play-look'); if (look) look.hidden = true;
+  playLockScroll(false);
   $('#play-game').hidden = true;
   $('#play-setup').hidden = false;
   loadPlaySetup();
 }
 
 /* ---------- rendering ---------- */
-function playTileLabel(pm) {
+function playTileLabel(pm, P) {
   const c = pm.card;
   let s = c.name;
+  if (pm.isCommander) s += ' ★';
   if (c.isCreature) s += ' · ' + playEffPower(pm) + '/' + playEffToughness(pm);
+  if (pm.counters) s += ' · +' + pm.counters + ' counter' + (pm.counters > 1 ? 's' : '');
+  if (P && pm.attachedTo != null) {
+    const host = P.battlefield.find(x => x.id === pm.attachedTo);
+    if (host) s += ' · on ' + host.card.name;
+  }
+  if (P && c.isCreature && P.battlefield.some(x => x.attachedTo === pm.id)) s += ' · equipped';
   if (pm.tapped) s += ' · tapped';
   if (pm.damage) s += ' · ' + pm.damage + ' dmg';
   if (pm.sick && c.isCreature) s += ' · sick';
   return s;
 }
 
-function playPermTile(pm, side, extraClass) {
+function playPermTile(pm, side, extraClass, P) {
   const c = pm.card;
   return '<button type="button" class="play-tile' + (pm.tapped ? ' tapped' : '') + (extraClass ? ' ' + extraClass : '') +
     '" data-pact="perm" data-side="' + side + '" data-pid="' + pm.id + '">' +
     (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
-    '<span class="play-tile-label">' + esc(playTileLabel(pm)) + '</span></button>';
+    '<span class="play-tile-label">' + esc(playTileLabel(pm, P)) + '</span></button>';
 }
 
 function playFieldHtml(P, side) {
@@ -10210,10 +10621,31 @@ function playFieldHtml(P, side) {
     if (G && G.step === 'blockers' && side === 'you' && playUI.selBlocker === pm.id) cls = 'sel';
     if (G && G.step === 'blockers' && side === 'you' && playUI.blocks[pm.id]) cls = 'blocking';
     if (G && G.step === 'blockers' && side === 'ai' && Object.keys(playUI.blocks).some(bid => playUI.blocks[bid] === pm.id)) cls = 'blocked';
-    return playPermTile(pm, side, cls);
+    if (G && (G.step === 'main1' || G.step === 'main2') && side === 'you' && playUI.selPerm === pm.id) cls = 'sel';
+    return playPermTile(pm, side, cls, P);
   }).join('') + '</div>';
-  if (lands.length) html += '<div class="play-row play-lands">' + lands.map(pm => playPermTile(pm, side, '')).join('') + '</div>';
+  if (lands.length) html += '<div class="play-row play-lands">' + lands.map(pm => playPermTile(pm, side, '', P)).join('') + '</div>';
   return html || '<p class="muted small play-none">Nothing on the battlefield yet.</p>';
+}
+
+/* The command zone strip for one player (Commander mode only):
+   shows the commander waiting there, or notes it is on the field. */
+function playZoneHtml(P, side) {
+  const G = playUI.game;
+  if (!G || G.mode !== 'commander') return '';
+  const foe = side === 'you' ? 'ai' : 'you';
+  const cd = P.cmdrDmgFrom[foe] || 0;
+  let html = '<span class="play-zone-label">Command zone:</span>';
+  if (P.commandZone) {
+    const c = P.commandZone;
+    html += '<button type="button" class="play-tile play-zone-tile" data-pact="zone" data-side="' + side + '">' +
+      (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
+      '<span class="play-tile-label">' + esc(c.name) + ' ★' + (P.commanderCasts ? ' · tax +{' + (2 * P.commanderCasts) + '}' : '') + '</span></button>';
+  } else {
+    html += '<span class="muted small">commander is on the battlefield</span>';
+  }
+  if (cd > 0) html += '<span class="play-cmdr-dmg">Commander damage taken: ' + cd + ' / 21</span>';
+  return html;
 }
 
 function playBarHtml(P, side) {
@@ -10223,14 +10655,38 @@ function playBarHtml(P, side) {
     '<span class="muted small">Library ' + P.library.length + ' · Hand ' + P.hand.length + ' · Graveyard ' + P.graveyard.length + '</span></button>';
 }
 
+/* The look-at-the-top-N panel: shown while G.pendingLook is set.
+   Tap cards to mark them for the bottom; Done puts the marked ones
+   under the library and leaves the rest on top in the same order. */
+function renderPlayLook() {
+  const G = playUI.game;
+  const box = $('#play-look');
+  if (!box) return;
+  if (!G || !G.pendingLook) { box.hidden = true; box.innerHTML = ''; return; }
+  const cards = playPeekTop(G, 'you', G.pendingLook.n);
+  box.innerHTML = '<p><strong>' + esc(G.pendingLook.cardName) + '</strong> — the top ' + cards.length + ' cards of your library. ' +
+    'Tap any you want on the <strong>bottom</strong>; the rest stay on top in this order.</p>' +
+    '<div class="play-row">' + cards.map((c, i) =>
+      '<button type="button" class="play-tile play-hand-tile' + (playUI.lookBottom.has(i) ? ' sel' : '') + '" data-pact="look" data-idx="' + i + '">' +
+      (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
+      '<span class="play-tile-label">' + esc(c.name) + (playUI.lookBottom.has(i) ? ' · → bottom' : ' · stays on top') + '</span></button>'
+    ).join('') + '</div>' +
+    '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="look-done">Done</button></div>';
+  box.hidden = false;
+}
+
 function renderPlay() {
   const G = playUI.game;
   if (!G) return;
   const you = G.players.you, ai = G.players.ai;
   $('#play-ai-bar').innerHTML = playBarHtml(ai, 'ai');
   $('#play-you-bar').innerHTML = playBarHtml(you, 'you');
+  const aiZone = $('#play-ai-zone'), youZone = $('#play-you-zone');
+  if (aiZone) { aiZone.innerHTML = playZoneHtml(ai, 'ai'); aiZone.hidden = G.mode !== 'commander'; }
+  if (youZone) { youZone.innerHTML = playZoneHtml(you, 'you'); youZone.hidden = G.mode !== 'commander'; }
   $('#play-ai-field').innerHTML = playFieldHtml(ai, 'ai');
   $('#play-you-field').innerHTML = playFieldHtml(you, 'you');
+  renderPlayLook();
   $('#play-mid').innerHTML = '<span>' + esc(playUI.deckSizeNote) + '</span>' +
     '<span class="play-turn">Turn ' + G.turn + ' — ' + (G.step === 'over' ? 'game over' : (G.active === 'you' ? 'your turn' : 'Practice AI’s turn')) + '</span>';
   const hand = $('#play-hand');
@@ -10284,15 +10740,25 @@ function renderPlayActions() {
   } else if (G.step === 'ai') {
     html = '<p>The Practice AI is playing…</p>';
   } else { // main1 / main2
-    if (playUI.pendingCast) {
+    if (G.pendingLook) {
+      html = '<p>Finish the look at the top of your library first — use the panel above your hand.</p>';
+    } else if (playUI.pendingCast) {
       const c = playUI.pendingCast.card;
-      html = '<p>Casting <strong>' + esc(c.name) + '</strong> — tap its target: ' +
+      html = '<p>' + (playUI.pendingCast.etb ? '<strong>' + esc(c.name) + '</strong> enters and its trigger needs a target — tap it: ' :
+        playUI.pendingCast.commander ? 'Casting your commander <strong>' + esc(c.name) + '</strong> — its enter trigger needs a target, tap it: ' :
+        'Casting <strong>' + esc(c.name) + '</strong> — tap its target: ') +
         (playUI.pendingCast.effect.target === 'creature' ? 'a creature on either battlefield.' : 'a creature or a player’s life total (tap a name bar).') + '</p>' +
         '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
+    } else if (playUI.pendingEquip != null) {
+      const eq = you.battlefield.find(pm => pm.id === playUI.pendingEquip);
+      html = '<p>Equipping <strong>' + esc(eq ? eq.card.name : 'that Equipment') + '</strong> — tap one of your creatures to attach it to.</p>' +
+        '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-equip">Cancel</button></div>';
     } else {
       const sel = playSelectedCard();
+      const selPm = playUI.selPerm != null ? you.battlefield.find(pm => pm.id === playUI.selPerm) : null;
       if (sel) {
         const eff = playParseEffect(sel);
+        const etbT = playEtbTargetEffect(sel);
         const afford = !!playTryPay(you, sel.cost);
         html = '<p><strong>' + esc(sel.name) + '</strong> — ' + esc(sel.typeLine) + (sel.manaCost ? ' · ' + esc(sel.manaCost) : '') + '</p><div class="row wrap gap">';
         if (sel.isLand) {
@@ -10301,12 +10767,40 @@ function renderPlayActions() {
         } else {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford ? '' : ' disabled') + '>Cast</button>';
           if (!afford) html += '<span class="muted small">Not enough untapped lands yet.</span>';
+          if (etbT) html += '<span class="muted small">Its enter effect needs a target — you’ll tap it after tapping Cast.</span>';
           if (!sel.isCreature && eff.kind === 'none') html += '<span class="muted small">Complex effect — Phase 1 casts it for face value and notes it in the log.</span>';
         }
         html += '<button type="button" class="btn" data-pact="btn" data-act="view-sel">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect">Put back</button></div>';
+      } else if (selPm && selPm.card.isEquipment) {
+        const cost = playParseEquipCost(selPm.card);
+        const affordEq = cost ? !!playTryPay(you, cost) : false;
+        html = '<p><strong>' + esc(selPm.card.name) + '</strong> — Equipment' +
+          (selPm.attachedTo != null ? ' (attached)' : ' (unattached)') + '</p><div class="row wrap gap">';
+        if (cost) {
+          html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="equip-start"' + (affordEq ? '' : ' disabled') + '>Equip…</button>';
+          if (selPm.attachedTo != null) html += '<button type="button" class="btn" data-pact="btn" data-act="unequip"' + (affordEq ? '' : ' disabled') + '>Unequip</button>';
+          if (!affordEq) html += '<span class="muted small">Not enough untapped lands for the equip cost.</span>';
+        } else {
+          html += '<span class="muted small">This Equipment’s equip cost isn’t a plain mana cost — equip it by hand using the card text.</span>';
+        }
+        html += '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
+          '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
+      } else if (selPm) {
+        const hosts = you.battlefield.filter(pm => pm.attachedTo === selPm.id).map(pm => pm.card.name);
+        html = '<p><strong>' + esc(selPm.card.name) + '</strong>' + (hosts.length ? ' — carrying ' + esc(hosts.join(', ')) : '') + '</p>' +
+          '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
+          '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
       } else {
-        html = '<p class="muted">Tap a card in your hand to play or cast it. Lands auto-tap to pay for spells.</p>';
+        html = '<p class="muted">Tap a card in your hand to play or cast it. Lands auto-tap to pay for spells. Tap your Equipment on the battlefield to equip it.</p>';
+      }
+      if (G.mode === 'commander' && you.commandZone) {
+        const cc = playCommanderCost(G, 'you');
+        const affordC = cc ? !!playTryPay(you, cc) : false;
+        html += '<div class="row wrap gap" style="margin-top:8px;">' +
+          '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-commander"' + (affordC ? '' : ' disabled') + '>' +
+          '★ Cast commander — ' + esc(you.commandZone.name) + ' (' + esc(you.commandZone.manaCost || 'no cost') + (you.commanderCasts ? ' + tax {' + (2 * you.commanderCasts) + '}' : '') + ')</button>' +
+          (affordC ? '' : '<span class="muted small">Not enough untapped lands yet.</span>') + '</div>';
       }
       html += '<div class="row wrap gap" style="margin-top:8px;">' +
         (G.step === 'main1' ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="go-combat">⚔ Go to combat</button>' : '') +
@@ -10322,7 +10816,7 @@ function playFinishHumanTurn() {
   if (!G || G.winner) { renderPlay(); return; }
   playCleanup(G);
   G.step = 'ai';
-  playUI.selHand = -1; playUI.pendingCast = null;
+  playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
@@ -10361,6 +10855,29 @@ function playZoom(card) {
   $('#play-zoom').hidden = false;
 }
 
+/* Finish a pending targeted cast (a spell, a permanent's ETB
+   trigger, or the commander) with the target that was just tapped. */
+function playResolvePendingCast(target) {
+  const G = playUI.game;
+  const pc = playUI.pendingCast;
+  if (!G || !pc) return;
+  playUI.pendingCast = null;
+  let res;
+  if (pc.commander) res = playCastCommander(G, 'you', target);
+  else res = playCast(G, 'you', pc.idx, target);
+  if (!res.ok) showNotice(res.reason === 'needs-target' ? 'That still needs a target.' : res.reason, 4000);
+  playUI.selHand = -1;
+  if (G.pendingLook) playUI.lookBottom = new Set();
+  renderPlay();
+}
+
+function playHandleZoneTap(side) {
+  const G = playUI.game;
+  if (!G) return;
+  const P = G.players[side];
+  if (P.commandZone) playZoom(P.commandZone);
+}
+
 function playHandlePermTap(side, pid) {
   const G = playUI.game;
   if (!G) return;
@@ -10368,13 +10885,19 @@ function playHandlePermTap(side, pid) {
   const pm = owner.battlefield.find(x => x.id === pid);
   if (playUI.pendingCast) {
     const eff = playUI.pendingCast.effect;
-    if (!pm || !pm.card.isCreature) { showNotice('That spell needs a creature target.'); return; }
-    if (eff.kind === 'pump' || eff.target === 'creature' || eff.target === 'any') {
-      const idx = playUI.pendingCast.idx;
-      playUI.pendingCast = null;
-      const res = playCast(G, 'you', idx, { kind: 'perm', player: side, permId: pid });
-      if (!res.ok) showNotice(res.reason, 4000);
-      playUI.selHand = -1;
+    if (!pm || !pm.card.isCreature) { showNotice('That needs a creature target.'); return; }
+    if (eff.kind === 'pump' || eff.kind === 'counters' || eff.target === 'creature' || eff.target === 'any') {
+      playResolvePendingCast({ kind: 'perm', player: side, permId: pid });
+    }
+    return;
+  }
+  if (playUI.pendingEquip != null && (G.step === 'main1' || G.step === 'main2')) {
+    if (side === 'you' && pm && pid === playUI.pendingEquip) { playUI.pendingEquip = null; renderPlay(); return; }
+    if (side === 'you' && pm && pm.card.isCreature) {
+      const res = playEquip(G, 'you', playUI.pendingEquip, pid);
+      if (!res.ok) showNotice(res.reason === 'no-equip-cost' ? 'That Equipment’s equip cost isn’t a plain mana cost — equip it by hand from the card text.' : res.reason, 4000);
+      playUI.pendingEquip = null;
+      playUI.selPerm = null;
       renderPlay();
     }
     return;
@@ -10400,6 +10923,12 @@ function playHandlePermTap(side, pid) {
       return;
     }
   }
+  if ((G.step === 'main1' || G.step === 'main2') && side === 'you' && pm && !G.pendingLook) {
+    playUI.selPerm = (playUI.selPerm === pid) ? null : pid;
+    playUI.selHand = -1;
+    renderPlay();
+    return;
+  }
   if (pm) playZoom(pm.card);
 }
 
@@ -10408,15 +10937,10 @@ function playHandlePlayerTap(side) {
   if (!G || !playUI.pendingCast) return;
   const eff = playUI.pendingCast.effect;
   if (eff.kind !== 'damage' || (eff.target !== 'any' && eff.target !== 'player')) {
-    showNotice('That spell can’t target a player.', 3500);
+    showNotice('That can’t target a player.', 3500);
     return;
   }
-  const idx = playUI.pendingCast.idx;
-  playUI.pendingCast = null;
-  const res = playCast(G, 'you', idx, { kind: 'player', player: side });
-  if (!res.ok) showNotice(res.reason, 4000);
-  playUI.selHand = -1;
-  renderPlay();
+  playResolvePendingCast({ kind: 'player', player: side });
 }
 
 function playHandleHandTap(idx) {
@@ -10430,6 +10954,7 @@ function playHandleHandTap(idx) {
   }
   if (G.step === 'main1' || G.step === 'main2') {
     playUI.selHand = (playUI.selHand === idx) ? -1 : idx;
+    if (playUI.selHand >= 0) playUI.selPerm = null;
     renderPlay();
     return;
   }
@@ -10456,15 +10981,61 @@ function playHandleButton(act) {
     const card = you.hand[idx];
     if (!card) return;
     const eff = playParseEffect(card);
+    const etbT = playEtbTargetEffect(card);
     if (eff.kind === 'damage' || eff.kind === 'destroy' || eff.kind === 'pump') {
       playUI.pendingCast = { idx: idx, card: card, effect: eff };
+      renderPlay();
+    } else if (etbT) {
+      playUI.pendingCast = { idx: idx, card: card, effect: etbT, etb: true };
       renderPlay();
     } else {
       const res = playCast(G, 'you', idx, null);
       if (!res.ok) showNotice(res.reason, 4000);
       playUI.selHand = -1;
+      if (G.pendingLook) playUI.lookBottom = new Set();
       renderPlay();
     }
+    return;
+  }
+  if (act === 'cast-commander') {
+    if (!you.commandZone) return;
+    const card = you.commandZone;
+    const etbT = playEtbTargetEffect(card);
+    if (etbT) {
+      playUI.pendingCast = { commander: true, card: card, effect: etbT, etb: true };
+      renderPlay();
+    } else {
+      const res = playCastCommander(G, 'you', null);
+      if (!res.ok) showNotice(res.reason, 4000);
+      if (G.pendingLook) playUI.lookBottom = new Set();
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'equip-start') {
+    if (playUI.selPerm != null) { playUI.pendingEquip = playUI.selPerm; renderPlay(); }
+    return;
+  }
+  if (act === 'unequip') {
+    if (playUI.selPerm != null) {
+      const res = playUnequip(G, 'you', playUI.selPerm);
+      if (!res.ok) showNotice(res.reason === 'no-equip-cost' ? 'That Equipment’s equip cost isn’t a plain mana cost — move it by hand from the card text.' : res.reason, 4000);
+      playUI.selPerm = null;
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'cancel-equip') { playUI.pendingEquip = null; renderPlay(); return; }
+  if (act === 'deselect-perm') { playUI.selPerm = null; renderPlay(); return; }
+  if (act === 'view-perm') {
+    const pm = you.battlefield.find(x => x.id === playUI.selPerm);
+    if (pm) playZoom(pm.card);
+    return;
+  }
+  if (act === 'look-done') {
+    playApplyLook(G, Array.from(playUI.lookBottom));
+    playUI.lookBottom = new Set();
+    renderPlay();
     return;
   }
   if (act === 'cancel-cast') { playUI.pendingCast = null; renderPlay(); return; }
@@ -10513,6 +11084,12 @@ function initPlay() {
     if (kind === 'perm') playHandlePermTap(el.getAttribute('data-side'), Number(el.getAttribute('data-pid')));
     else if (kind === 'hand') playHandleHandTap(Number(el.getAttribute('data-idx')));
     else if (kind === 'player') playHandlePlayerTap(el.getAttribute('data-side'));
+    else if (kind === 'zone') playHandleZoneTap(el.getAttribute('data-side'));
+    else if (kind === 'look') {
+      const i = Number(el.getAttribute('data-idx'));
+      if (playUI.lookBottom.has(i)) playUI.lookBottom.delete(i); else playUI.lookBottom.add(i);
+      renderPlay();
+    }
     else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'));
   });
   $('#play-start').addEventListener('click', playStartGame);
