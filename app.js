@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v84'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v85'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -9903,7 +9903,23 @@ const PLAY_KEYWORD_INFO = {
      DOES (poison to players, -1/-1 counters to creatures — see
      playDealDamageFrom / playCombatDamageStep); toxic rides
      alongside as a number (playParseKeywordInfo's toxicN). */
-  'infect': 'Infect', 'wither': 'Wither', 'toxic': 'Toxic'
+  'infect': 'Infect', 'wither': 'Wither', 'toxic': 'Toxic',
+  /* v85: landwalk — the five subtype walks plus legendary
+     landwalk (Ayumi, the Last Visitor). The blocking rule lives
+     in playCanBlock via PLAY_LANDWALK below. An UNQUALIFIED
+     "landwalk" is deliberately absent: it names no subtype, so
+     it stays detection-only (PLAY_KEYWORD_LINE_NAMES) and is
+     never claimed as a working keyword. */
+  'plainswalk': 'Plainswalk', 'islandwalk': 'Islandwalk', 'swampwalk': 'Swampwalk',
+  'mountainwalk': 'Mountainwalk', 'forestwalk': 'Forestwalk', 'legendary landwalk': 'Legendary landwalk'
+};
+
+/* v85: landwalk — canonical keyword -> the land subtype the
+   DEFENDING player must control for the walk to switch on
+   (null = legendary landwalk: any legendary land). */
+const PLAY_LANDWALK = {
+  'plainswalk': 'Plains', 'islandwalk': 'Island', 'swampwalk': 'Swamp',
+  'mountainwalk': 'Mountain', 'forestwalk': 'Forest', 'legendary landwalk': null
 };
 
 /* Keyword names recognised when deciding whether a line is a
@@ -10442,7 +10458,34 @@ function playParseSaga(card) {
   if (!maxChapter || !Object.keys(rawChapters).length) return null;
   const out = { maxChapter: maxChapter, chapters: {} };
   Object.keys(rawChapters).forEach(k => { out.chapters[k] = playParseSagaChapter(rawChapters[k], card); });
+  /* v85: read ahead — the printed line (Dominaria United /
+     Duskmourn) lets the caster choose which chapter the Saga
+     enters on. Detected on the raw text; the choice itself is
+     threaded through the cast (playPickReadAheadChapter). */
+  out.readAhead = /^\s*Read ahead\b/im.test(rawText);
   return out;
+}
+
+/* v85: the starting chapter for a read-ahead Saga cast. The
+   human's choice arrives in castOpts.readAhead (validated
+   against the printed chapters); the AI picks by its stated
+   heuristic — the chapter with the most effects the game can
+   actually run, ties going to the LATER chapter (a later start
+   also reaches the final chapter sooner). Anything else
+   starts at chapter I, the normal entry. */
+function playPickReadAheadChapter(card, who, castOpts) {
+  const max = (card.saga && card.saga.maxChapter) || 1;
+  if (castOpts && typeof castOpts.readAhead === 'number' && castOpts.readAhead >= 1 && castOpts.readAhead <= max) return castOpts.readAhead;
+  if (who === 'ai') {
+    let best = 1, bestN = -1;
+    for (let n = 1; n <= max; n++) {
+      const ch = card.saga.chapters[n];
+      const cnt = ch && !ch.partial ? (ch.effects || []).length : 0;
+      if (cnt >= bestN) { bestN = cnt; best = n; }
+    }
+    return best;
+  }
+  return 1;
 }
 
 /* "Crew N" — the printed crew cost of a Vehicle, or null. */
@@ -11542,6 +11585,20 @@ function playCanBlock(G, dWho, bPm, aWho, aPm) {
   if (playHasKw(aPm, 'fear') && !bPm.card.isArtifact && (bPm.card.colors || []).indexOf('B') < 0) return no(aPm.card.name + ' has fear — only an artifact creature or a black creature can block it.');
   if (playHasKw(aPm, 'intimidate') && !bPm.card.isArtifact && !(bPm.card.colors || []).some(c => (aPm.card.colors || []).indexOf(c) >= 0)) return no(aPm.card.name + ' has intimidate — only an artifact creature or one that shares a colour with it can block it.');
   if (playHasKw(aPm, 'skulk') && playEffPower(bPm) > playEffPower(aPm)) return no(aPm.card.name + ' has skulk — a creature with greater power can’t block it.');
+  /* v85: landwalk — a [type]walk attacker can't be blocked
+     while the DEFENDING player controls a land of that subtype
+     (legendary landwalk: any legendary land). The land check
+     reads the defending player's battlefield, never the
+     attacker's. */
+  for (const wk85 of Object.keys(PLAY_LANDWALK)) {
+    if (!playHasKw(aPm, wk85)) continue;
+    const sub85 = PLAY_LANDWALK[wk85];
+    const dP85 = G.players[dWho];
+    const hasLand85 = !!(dP85 && dP85.battlefield.some(lp => lp.card.isLand &&
+      (sub85 ? new RegExp('\\b' + sub85 + '\\b').test(lp.card.typeLine || '')
+             : /^Legendary\b/.test(lp.card.typeLine || ''))));
+    if (hasLand85) return no(aPm.card.name + ' has ' + (PLAY_KEYWORD_INFO[wk85] || wk85) + ' and ' + (dWho === 'you' ? 'you control' : 'the Practice AI controls') + ' a ' + (sub85 || 'legendary land') + ' — it can’t be blocked.');
+  }
   if (playHasProtFrom(aPm, bPm.card)) return no(aPm.card.name + ' has protection from that — a creature like ' + bPm.card.name + ' can’t block it.');
   return { ok: true };
 }
@@ -12176,6 +12233,23 @@ function playParseXClause(raw) {
     if (t === 'each opponent') return { kind: 'damage', amount: 1, xScale: 1, target: 'player', who: 'opponent' };
     return { kind: 'damage', amount: 1, xScale: 1, target: t === 'any target' ? 'any' : (t === 'target player' ? 'player' : 'creature') };
   }
+  /* v85: X-cost DIVIDED damage (Rolling Thunder, Conflagrate,
+     Aurelia's Fury) — the amount IS X, allocated at resolution
+     through the divide panel; stored as 1 per point of X and
+     materialised by playMatEffect like every X clause. The
+     where-clause X forms (Ravenous Gigantotherium — "where X
+     is its power") never reach here: their X is not the cost's,
+     so playParseXSpell's cost check keeps them manual. */
+  if ((m = s.match(/^.*?deals X damage divided as you choose among (.+)$/i))) {
+    const ph = playParseDividedPhrase(m[1]);
+    if (ph) return Object.assign({ kind: 'divided', amount: 1, xScale: 1 }, ph);
+  }
+  /* v85: X damage to each of up to N targets (Fall of the
+     Titans) — the eachdamage shape with the same scaling. */
+  if ((m = s.match(/^.*?deals X damage to each of (.+)$/i))) {
+    const ph = playParseEachDamagePhrase(m[1]);
+    if (ph) return Object.assign({ kind: 'eachdamage', amount: 1, xScale: 1 }, ph);
+  }
   if ((m = s.match(/^target creature gets ([+-])X\/\1X until end of turn$/i))) {
     const sg = m[1] === '-' ? -1 : 1;
     return { kind: 'pump', p: sg, t: sg, xScale: 1, target: 'creature' };
@@ -12378,7 +12452,7 @@ function playParseEffect(card) {
      rider treatment proliferate / investigate get. v80: a
      surveil clause can be a spell's whole job too (Consider),
      with the same draw rider ("Surveil 1. Draw a card."). */
-  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate' || clauseEff.kind === 'sacrifice-each' || clauseEff.kind === 'sacrifice-pick' || clauseEff.kind === 'discard')) {
+  if (clauseEff && (clauseEff.kind === 'fight' || clauseEff.kind === 'bite' || clauseEff.kind === 'connive' || clauseEff.kind === 'divided' || clauseEff.kind === 'eachdamage' || clauseEff.kind === 'grantkw' || clauseEff.kind === 'explore' || clauseEff.kind === 'amass' || clauseEff.kind === 'incubate' || clauseEff.kind === 'discover' || clauseEff.kind === 'surveil' || clauseEff.kind === 'manifest' || clauseEff.kind === 'cloak' || clauseEff.kind === 'manifestdread' || clauseEff.kind === 'regenerate' || clauseEff.kind === 'sacrifice-each' || clauseEff.kind === 'sacrifice-pick' || clauseEff.kind === 'discard')) {
     const restTxt = text.slice(first.length).trim();
     const drawM = (clauseEff.kind === 'divided' || clauseEff.kind === 'surveil') ? restTxt.match(/^draw (\d+|a|an|one|two|three) cards?\.?$/i) : null;
     if (drawM) clauseEff.after = [{ kind: 'draw', n: playNumWord(drawM[1]) || 1 }];
@@ -12661,6 +12735,10 @@ function playParseEtb(card) {
   if (m) { const v = m[1].toLowerCase(); effects.push({ kind: 'bite', self: true, victim: v === 'any target' ? 'any' : ((v.indexOf("don't control") >= 0 || v.indexOf('opponent controls') >= 0) ? 'opp' : 'creature'), victimWalker: v.indexOf('planeswalker') >= 0 }); }
   m = s.match(/\bdeals (\d+) damage divided as you choose among (.+?)\.?$/i);
   if (m) { const ph = playParseDividedPhrase(m[2]); if (ph) effects.push(Object.assign({ kind: 'divided', amount: parseInt(m[1], 10) }, ph)); }
+  /* v85: a fixed-per-target damage ETB, same shape as the
+     trigger vocabulary's eachdamage. */
+  m = s.match(/\bdeals (\d+) damage to each of (.+?)\.?$/i);
+  if (m) { const ph = playParseEachDamagePhrase(m[2]); if (ph) effects.push(Object.assign({ kind: 'eachdamage', amount: parseInt(m[1], 10) }, ph)); }
   m = s.match(/\b(?:this creature|it) connives\b(?: (\d+|X))?/i);
   if (m) effects.push({ kind: 'connive', n: m[1] && /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : 1, self: true });
   m = s.match(/\btarget (?:attacking )?creature(?: you control)? connives\b/i);
@@ -12844,11 +12922,14 @@ function playEtbTargetEffect(card) {
    players), 'creature', 'creatureWalker', or
    'attackingCreature'; min/max bound how many DISTINCT targets
    the printed text allows ("one or two" → 1–2, "any number" →
-   1–99, "up to five" → 0–5). X-divided shapes ("divided as you
-   choose among any number of targets" on an X spell), kicked
-   forms and fixed-per-target forms (Cone of Flame) never reach
-   here — their amounts are not a plain printed number, so the
-   caller's damage pattern does not match them. */
+   1–99, "up to five" → 0–5). v85: X-divided shapes ("divided
+   as you choose among any number of targets" on an X spell)
+   DO reach here now — playParseXClause hands the phrase over
+   with the amount carried as 1 × X. Kicked divided forms reach
+   here through the kicked-clause parser (v84). The
+   fixed-per-target forms live in playParseEachDamagePhrase
+   below; Cone of Flame (1, then 2, then 3 to successive
+   targets) stays out — its amounts differ per target. */
 function playParseDividedPhrase(raw) {
   let p = String(raw || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '').trim();
   if (!p) return null;
@@ -12866,6 +12947,36 @@ function playParseDividedPhrase(raw) {
   if (/^targets?$/.test(p)) return { target: 'any', min: min, max: max };
   if (/^target creatures?( and\/or| or) planeswalkers?$/.test(p)) return { target: 'creatureWalker', min: min, max: max };
   if (/^target attacking creatures?$/.test(p)) return { target: 'attackingCreature', min: min, max: max };
+  if (/^target creatures?$/.test(p)) return { target: 'creature', min: min, max: max };
+  return null;
+}
+
+/* v85: the target phrase of a FIXED-per-target damage effect —
+   what follows "deals N damage to each of …" (Shower of Coals,
+   Wrap in Flames, Dual Shot, Volcanic Salvo). Returns
+   { target, min, max } in the same vocabulary as
+   playParseDividedPhrase, or null. There is no allocation
+   choice in this shape: every chosen target takes the printed
+   amount. "Other targets" shapes (Drakuseth, Maw of Flames —
+   "each of up to two OTHER targets", on top of a first target
+   the sentence names separately) are refused: their full text
+   is not this shape, and claiming the tail alone would
+   over-claim the card. */
+function playParseEachDamagePhrase(raw) {
+  let p = String(raw || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '').trim();
+  if (!p) return null;
+  let min = 1, max = null, mm = null;
+  if ((mm = p.match(/^up to (one|two|three|four|five|six|\d+) /))) { min = 0; max = playNumWord(mm[1]); p = p.slice(mm[0].length); }
+  else if ((mm = p.match(/^((?:one|two|three|four|five|six|\d+)(?:,?\s*(?:or\s+)?(?:one|two|three|four|five|six|\d+))*)\s+/))) {
+    const nums = mm[1].split(/,|\s+or\s+|\s+/).map(x => playNumWord(x.trim())).filter(x => x != null);
+    if (!nums.length) return null;
+    min = Math.min.apply(null, nums); max = Math.max.apply(null, nums);
+    p = p.slice(mm[0].length);
+  } else return null;
+  p = p.trim();
+  if (max == null) return null;
+  if (/^targets?$/.test(p)) return { target: 'any', min: min, max: max };
+  if (/^target creatures?( and\/or| or) planeswalkers?$/.test(p)) return { target: 'creatureWalker', min: min, max: max };
   if (/^target creatures?$/.test(p)) return { target: 'creature', min: min, max: max };
   return null;
 }
@@ -13168,6 +13279,11 @@ function playParseTriggerEffectText(clause) {
   if (m) take(m, { kind: 'bite', self: false, linked: true, victim: m[1] ? 'opp' : 'any' });
   m = s.match(/deals (\d+) damage divided as you choose among (.+)$/i);
   if (m) { const ph = playParseDividedPhrase(m[2]); if (ph) take(m, Object.assign({ kind: 'divided', amount: parseInt(m[1], 10) }, ph)); }
+  /* v85: fixed-per-target damage — "deals N damage to each of
+     up to two targets" and kin. No allocation: each chosen
+     target takes the printed amount (playResolveEachDamage). */
+  m = s.match(/deals (\d+) damage to each of (.+)$/i);
+  if (m) { const ph = playParseEachDamagePhrase(m[2]); if (ph) take(m, Object.assign({ kind: 'eachdamage', amount: parseInt(m[1], 10) }, ph)); }
   m = s.match(/^target (attacking )?creature( you control)? connives X, where X is the number of attacking creatures/i);
   if (m) take(m, { kind: 'connive', n: 1, target: 'creature', xFrom: 'attackers' });
   m = s.match(/^target (attacking )?creature( you control)? connives\b(?: (\d+))?/i);
@@ -14340,6 +14456,7 @@ function playDescribeEffect(e) {
   if (e.kind === 'bite') return 'deal damage equal to its power to a target';
   if (e.kind === 'connive') return 'connive' + (e.n && e.n > 1 ? ' ' + e.n : '') + ' (draw, then discard — a +1/+1 counter per nonland card discarded)';
   if (e.kind === 'divided') return 'deal ' + e.amount + ' damage divided as you choose among targets';
+  if (e.kind === 'eachdamage') return 'deal ' + e.amount + ' damage to each of ' + (e.min === 0 ? 'up to ' : '') + e.max + ' target' + (e.max > 1 ? 's' : '');
   /* v79 kinds */
   if (e.kind === 'grantkw') return (e.self ? 'this creature gains ' : 'target ' + (e.subtype ? e.subtype + ' ' : '') + 'creature' + (e.ownOnly ? ' you control' : '') + ' gains ') + (e.kws || []).join(' and ') + ' until end of turn';
   if (e.kind === 'explore') return (e.self ? 'this creature explores' : 'a target creature explores') + ' (reveal the top card: a land goes to hand, otherwise a +1/+1 counter and the card stays on top or goes to the graveyard)';
@@ -14430,6 +14547,7 @@ function playTriggerHasLegalTarget(G, item) {
      it always has somewhere to go; a linked multi judges by
      its targeted half; fight / bite by their own scopes. */
   if (eff.kind === 'divided') return true;
+  if (eff.kind === 'eachdamage') return true; /* v85: fixed-per-target damage also chooses at resolution */
   if (eff.kind === 'multi') { const inner = (eff.effects || []).find(playEffectNeedsTarget); return inner ? playFightHasLegal(G, item, inner) : true; }
   if (eff.kind === 'fight' || eff.kind === 'bite') return playFightHasLegal(G, item, eff);
   /* v79: a keyword grant matches by subtype, not by the type
@@ -15372,6 +15490,10 @@ function playDivideAiPlan(G, who, e, srcCard) {
    printed "as you choose" (targets are technically chosen as
    the spell is cast) is stated in "How it plays". */
 function playResolveDivided(G, item, e) {
+  /* v85: an X-divided spell cast for X = 0 has nothing to
+     divide — say so and move on, rather than opening an
+     allocation panel that can never be completed. */
+  if (!(e.amount > 0)) { playLog(G, item.label + ': divided damage — the amount is 0, so no damage is divided.'); return; }
   if (item.who === 'ai') {
     const plan = playDivideAiPlan(G, 'ai', e, item.sourceCard);
     if (!plan.length) { playLog(G, item.label + ': divided damage — no legal target worth hitting; nothing happens.'); return; }
@@ -15407,6 +15529,22 @@ function playDivideTap(G, target) {
     if (!ok.ok) return ok;
     key = 'perm:' + target.permId; name = pm.card.name;
   }
+  /* v85: the panel's each-mode (fixed-per-target damage) — a
+     tap PICKS the target for the printed amount, a second tap
+     unpicks it; there are no points to allocate. */
+  if (pend.eachMode) {
+    if (pend.alloc[key]) {
+      delete pend.alloc[key]; delete pend.targets[key]; delete pend.names[key];
+      pend.order = pend.order.filter(k => k !== key);
+      return { ok: true };
+    }
+    if (Object.keys(pend.alloc).length >= pend.max) return { ok: false, reason: 'The printed text allows at most ' + pend.max + ' target' + (pend.max > 1 ? 's' : '') + ' — unpick one first.' };
+    pend.alloc[key] = pend.perAmount;
+    pend.targets[key] = target;
+    pend.names[key] = name;
+    pend.order.push(key);
+    return { ok: true };
+  }
   if (playDivideAssigned(pend) >= pend.amount) return { ok: false, reason: 'All ' + pend.amount + ' damage is already assigned — undo a point, or deal it.' };
   if (!pend.alloc[key] && Object.keys(pend.alloc).length >= pend.max) return { ok: false, reason: 'The printed text allows at most ' + pend.max + ' target' + (pend.max > 1 ? 's' : '') + ' — undo a point from another target first.' };
   pend.alloc[key] = (pend.alloc[key] || 0) + 1;
@@ -15420,6 +15558,7 @@ function playDivideUndo(G) {
   const pend = G.pendingDivide;
   if (!pend || !pend.order.length) return { ok: false, reason: 'Nothing to undo.' };
   const key = pend.order.pop();
+  if (pend.eachMode) { delete pend.alloc[key]; delete pend.targets[key]; delete pend.names[key]; return { ok: true }; } /* v85: an each-mode pick comes off whole */
   pend.alloc[key] -= 1;
   if (pend.alloc[key] <= 0) { delete pend.alloc[key]; delete pend.targets[key]; delete pend.names[key]; }
   return { ok: true };
@@ -15432,6 +15571,25 @@ function playDivideUndo(G) {
 function playApplyDivide(G) {
   const pend = G.pendingDivide;
   if (!pend) return { ok: false, reason: 'No divided damage is waiting.' };
+  /* v85: the each-mode deal — every picked target takes the
+     printed amount; the only count rule is the printed
+     minimum / maximum of distinct targets. */
+  if (pend.eachMode) {
+    const distinctE = Object.keys(pend.alloc).length;
+    if (distinctE < pend.min) return { ok: false, reason: 'This needs at least ' + pend.min + ' target' + (pend.min > 1 ? 's' : '') + ' — tap more targets first.' };
+    G.pendingDivide = null;
+    const entriesE = Object.keys(pend.alloc).map(k => ({ target: pend.targets[k], amount: pend.perAmount, name: pend.names[k] }));
+    if (entriesE.length) {
+      playLog(G, pend.label + ': ' + entriesE.map(x => x.name + ' takes ' + x.amount).join(', ') + '.');
+      entriesE.forEach(x => playApplyEffect(G, pend.who, pend.sourceCard, { kind: 'damage', amount: x.amount, target: x.target.kind === 'player' ? 'player' : 'any' }, x.target));
+    } else {
+      playLog(G, pend.label + ': no targets chosen — the damage is not dealt.');
+    }
+    playSweepDeaths(G);
+    playCheckEnd(G);
+    playResolveStack(G);
+    return { ok: true };
+  }
   const total = playDivideAssigned(pend);
   const distinct = Object.keys(pend.alloc).length;
   if (distinct < pend.min) return { ok: false, reason: 'This needs at least ' + pend.min + ' target' + (pend.min > 1 ? 's' : '') + ' — tap more targets first.' };
@@ -15448,6 +15606,60 @@ function playApplyDivide(G) {
   playCheckEnd(G);
   playResolveStack(G);
   return { ok: true };
+}
+
+/* v85: the AI's picks for a fixed-per-target damage effect —
+   kills first (biggest power among the killable), then the
+   biggest remaining creatures, then the defending player when
+   the shape allows players and a slot is left. Stated
+   heuristic, kept simple like the divide plan's. */
+function playEachAiPlan(G, who, e, srcCard) {
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  const foe = G.players[foeKey];
+  const perms = foe.battlefield.filter(pm => playDivideTargetOk(G, who, srcCard, e.target, foeKey, pm).ok);
+  const creatures = perms.filter(pm => pm.card.isCreature);
+  const dt = playCardHasKw(srcCard, 'deathtouch');
+  const kills = creatures.filter(pm => !playHasKw(pm, 'indestructible') && (dt || (playEffToughness(pm) - (pm.damage || 0)) <= e.amount))
+    .sort((a, b) => playEffPower(b) - playEffPower(a));
+  const rest = creatures.filter(pm => kills.indexOf(pm) < 0).sort((a, b) => playEffPower(b) - playEffPower(a));
+  const plan = [];
+  kills.concat(rest).forEach(pm => { if (plan.length < e.max) plan.push({ target: { kind: 'perm', player: foeKey, permId: pm.id }, name: pm.card.name, kill: kills.indexOf(pm) >= 0 }); });
+  if (!plan.length) {
+    const walkers = perms.filter(pm => pm.card.isPlaneswalker).sort((a, b) => (b.loyalty || 0) - (a.loyalty || 0));
+    walkers.forEach(pm => { if (plan.length < e.max) plan.push({ target: { kind: 'perm', player: foeKey, permId: pm.id }, name: pm.card.name, kill: (pm.loyalty || 0) <= e.amount }); });
+  }
+  if (e.target === 'any' && plan.length < e.max && (foe.life <= e.amount || !plan.length)) {
+    plan.push({ target: { kind: 'player', player: foeKey }, name: foe.name, kill: foe.life <= e.amount });
+  }
+  return plan.slice(0, Math.max(e.max, 0));
+}
+
+/* v85: fixed-per-target damage resolving ("deals N damage to
+   each of up to K targets"). The AI picks by its stated
+   heuristic at once. The human picks through the divide panel
+   in its each-mode (G.pendingDivide with eachMode set) — the
+   same choice-at-resolution pause divided damage uses, so all
+   the drain plumbing is shared. The damage itself flows
+   through playApplyEffect like all damage, so the engine's
+   only prevention — protection, inside playDealDamageFrom —
+   governs it exactly as it governs divided damage; no new
+   prevention engine is built (a "prevent the next N damage"
+   shield is not modelled anywhere in the game and stays
+   manual, named in "How it plays"). */
+function playResolveEachDamage(G, item, e) {
+  if (item.who === 'ai') {
+    const plan = playEachAiPlan(G, 'ai', e, item.sourceCard);
+    if (!plan.length) { playLog(G, item.label + ': ' + e.amount + ' damage to each target — no legal target worth hitting; nothing happens.'); return; }
+    playLog(G, item.label + ': ' + plan.map(p => p.name + ' takes ' + e.amount).join(', ') + '.');
+    plan.forEach(p => playApplyEffect(G, 'ai', item.sourceCard, { kind: 'damage', amount: e.amount, target: p.target.kind === 'player' ? 'player' : 'any' }, p.target));
+    return;
+  }
+  G.pendingDivide = {
+    who: item.who, label: item.label, sourceName: item.sourceName, sourceCard: item.sourceCard,
+    amount: e.amount, targetKind: e.target, min: e.min, max: e.max, alloc: {}, order: [], targets: {}, names: {},
+    eachMode: true, perAmount: e.amount
+  };
+  playLog(G, item.label + ': pick targets — each one takes ' + e.amount + ' damage. Tap targets to pick them, then deal it from the panel.');
 }
 
 function playResolveTriggerEffects(G, item) {
@@ -15945,6 +16157,11 @@ function playResolveTriggerEffects(G, item) {
          human's allocation panel (the drain pauses on
          G.pendingDivide). */
       playResolveDivided(G, item, e);
+    } else if (e.kind === 'eachdamage') {
+      /* v85: fixed-per-target damage — the AI's picks at once,
+         the human's picks through the divide panel in its
+         each-mode (the same G.pendingDivide pause). */
+      playResolveEachDamage(G, item, e);
     } else if (e.kind === 'grantkw') {
       /* v79: a keyword granted until end of turn — it lands on
          the permanent as tempKw (playKwOf reads it; playCleanup
@@ -16042,7 +16259,7 @@ function playResolveStackItem(G, item) {
     /* v84: the kick count rides along the same way — the
        kicked enters forms (per-kick counters, if-kicked
        counters, if-kicked enters triggers) read it there. */
-    const enteredPm = playEnterPermanent(G, who, card, item.target, item.xValue, item.kicks || 0);
+    const enteredPm = playEnterPermanent(G, who, card, item.target, item.xValue, item.kicks || 0, item.readAheadChapter || 0); /* v85: the read-ahead chapter rides along too */
     /* v70: a split permanent (a Duskmourn Room) enters as the
        chosen FACE; the physical card is the whole split card,
        which is what later leaves to the graveyard / exile /
@@ -16429,7 +16646,7 @@ function playResolveSpellEffect(G, who, card, item) {
     }
     return false;
   }
-  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate', 'sacrifice-each', 'sacrifice-pick'].indexOf(effect.kind) >= 0) {
+  if (['token', 'counters', 'counters-minus', 'pumpall', 'loselife', 'mill', 'discard', 'look', 'scry', 'surveil', 'rad', 'proliferate', 'investigate', 'basesetall', 'fight', 'bite', 'connive', 'divided', 'eachdamage', 'multi', 'grantkw', 'explore', 'amass', 'incubate', 'discover', 'manifest', 'cloak', 'manifestdread', 'regenerate', 'sacrifice-each', 'sacrifice-pick'].indexOf(effect.kind) >= 0) {
     /* v77: fight / bite / connive / divided resolve through the
        shared resolver like every other effect kind. A LINKED
        spell (multi) resolves its two halves in printed order
@@ -19683,7 +19900,7 @@ function playPlayLand(G, who, handIdx, faceIdx) {
    it. A look/scry effect for the human pauses the game in
    G.pendingLook until he orders the cards; the AI just keeps the
    order. Returns the new permanent. */
-function playEnterPermanent(G, who, card, target, xValue, kicks) {
+function playEnterPermanent(G, who, card, target, xValue, kicks, readAheadChapter) {
   const P = G.players[who];
   const pm = playNewPerm(G, card);
   P.battlefield.push(pm);
@@ -19704,9 +19921,17 @@ function playEnterPermanent(G, who, card, target, xValue, kicks) {
      +1/+1 counters); chapter I is queued at the END of this
      function, after its own ETB if it has one. */
   if (card.isSaga && card.saga) {
-    pm.lore = 1;
+    /* v85: a read-ahead Saga enters with lore counters equal
+       to the chapter its caster chose — the chapters before it
+       are skipped for good and never fire. */
+    let startCh85 = 1;
+    if (card.saga.readAhead && typeof readAheadChapter === 'number' && readAheadChapter >= 2 && readAheadChapter <= (card.saga.maxChapter || 1)) startCh85 = readAheadChapter;
+    pm.lore = startCh85;
+    pm.sagaStart = startCh85;
     pm.sagaMax = card.saga.maxChapter;
-    playLog(G, card.name + ' enters with a lore counter — chapter I begins.');
+    playLog(G, startCh85 > 1
+      ? card.name + ' enters with ' + startCh85 + ' lore counters — read ahead: chapter ' + playNumRoman(startCh85) + ' begins, and the chapters before it are skipped.'
+      : card.name + ' enters with a lore counter — chapter I begins.');
   }
   /* v78: a battle enters with defense counters equal to its
      printed defense — that number is its health. The printed
@@ -19851,7 +20076,7 @@ function playEnterPermanent(G, who, card, target, xValue, kicks) {
   /* v75: chapter I goes on the stack last — after the Saga's
      own ETB if it has one (the chapter IS the entry's main
      event on most Sagas). */
-  if (card.isSaga && card.saga) playQueueChapter(G, who, pm, 1);
+  if (card.isSaga && card.saga) playQueueChapter(G, who, pm, pm.sagaStart || 1); /* v85: a read-ahead Saga starts on its chosen chapter */
   playRefreshEquip(G);
   return pm;
 }
@@ -20122,6 +20347,10 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
      if any, is pushed by playEnterPermanent during resolution and
      resolves on top of the stack, after the spell itself. */
   if (!G.stack) G.stack = [];
+  /* v85: a read-ahead Saga's chosen starting chapter rides the
+     stack item into playEnterPermanent (the human's pick from
+     castOpts; the AI's from its stated heuristic). */
+  const readAheadChapter = (castCard.isSaga && castCard.saga && castCard.saga.readAhead) ? playPickReadAheadChapter(castCard, who, castOpts) : 0;
   const spellItem = {
     kind: 'spell', who: who, card: castCard, wholeCard: castCard !== card ? card : null, effect: effect, target: target || null,
     /* v77: the second target of a two-target fight / bite. */
@@ -20143,6 +20372,9 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
        above) for spells. Fuse rides its two face effects. */
     kicks: kicks,
     kickedEffects: kickedEffects,
+    /* v85: the read-ahead starting chapter (0 = not a
+       read-ahead cast). */
+    readAheadChapter: readAheadChapter,
     kickedReplace: kickedReplace,
     kickedManual: kickedManual,
     hadKickedClauses: hadKickedClauses,
@@ -21180,6 +21412,37 @@ function playAiBlockAssignments(G) {
     }
     picks.forEach(b => { blocks[b.id] = a.id; used.add(b.id); });
   });
+  /* v85: defensive crewing — after the normal assignments, an
+     uncrewed Vehicle the AI can still crew with its leftover
+     (non-blocking) creatures becomes a blocker when doing so
+     saves life or trades up (the stated heuristic): it blocks
+     an otherwise-unblocked attacker aimed at the AI's life
+     that the crewed Vehicle survives, kills, or — when the
+     unblocked hit would be lethal — simply stands in front
+     of. Menace attackers are skipped: the assignment loop
+     above only ever commits legal pairs, so a lone Vehicle
+     could never complete a menace block from here. */
+  D.battlefield.filter(pm => pm.card.isVehicle && !pm.crewed && !pm.card.isCreature && pm.card.crewN != null && !pm.tapped).forEach(veh => {
+    const derived = Object.assign({}, veh.card, { isCreature: true });
+    const vehPm = Object.assign({}, veh, { card: derived });
+    const target = attackers.find(a => {
+      if (Object.keys(blocks).some(bid => blocks[bid] === a.id)) return false;
+      if (pc.targets && pc.targets[a.id] != null) return false; /* aimed at a walker / battle — not the AI's life */
+      if (playHasKw(a, 'menace')) return false; /* one Vehicle alone can't legally block a menace attacker */
+      if (!playCanBlock(G, 'ai', vehPm, pc.attacker, a).ok) return false;
+      return survives(vehPm, a) || kills(vehPm, a) || D.life <= playEffPower(a);
+    });
+    if (!target) return;
+    const crewPool = free.filter(b => !used.has(b.id) && !b.tapped).sort((x, y) => playEffPower(x) - playEffPower(y));
+    const picked = [];
+    let sum = 0;
+    for (const b of crewPool) { if (sum >= veh.card.crewN) break; picked.push(b); sum += playEffPower(b); }
+    if (!picked.length || sum < veh.card.crewN) return;
+    const res = playCrewVehicle(G, 'ai', veh.id, picked.map(b => b.id));
+    if (!res.ok) return;
+    const live = D.battlefield.find(pm => pm.id === veh.id);
+    if (live && live.card.isCreature) { blocks[live.id] = target.id; used.add(live.id); picked.forEach(b => used.add(b.id)); }
+  });
   return blocks;
 }
 
@@ -21489,6 +21752,13 @@ function playAiMain(G, who) {
          amount can go to the defending player's face. */
       if (eff.kind === 'divided') {
         const plan = playDivideAiPlan(G, who, eff, sp.c);
+        if (plan.some(p => p.kill)) { playCast(G, who, sp.i, null); acted = true; break; }
+        continue;
+      }
+      /* v85: a fixed-per-target damage spell — cast it when the
+         AI's picks kill at least one creature. */
+      if (eff.kind === 'eachdamage') {
+        const plan = playEachAiPlan(G, who, eff, sp.c);
         if (plan.some(p => p.kill)) { playCast(G, who, sp.i, null); acted = true; break; }
         continue;
       }
@@ -21869,6 +22139,9 @@ const playUI = {
      count is chosen before X / modes / targets and rides
      playUI.xCast / modeCast / pendingCast into playCast. */
   kickCast: null,
+  /* v85: sagaCast = the read-ahead chapter chooser open for a
+     cast (the starting chapter rides the cast like kicks do). */
+  sagaCast: null,
   selPerm: null, pendingEquip: null, lookBottom: new Set(), deckCommanders: {}, deckCommanderCards: {},
   /* v66: what to do once a paused stack fully settles
      ('attackers' after begin-combat triggers, 'end-turn' after
@@ -22181,7 +22454,7 @@ async function playStartGame() {
       '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).' + modeNote;
     playUI.game.log.push(playUI.deckSizeNote);
     playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null; playUI.modeCast = null;
-    playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null;
+    playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null;
     playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
     $('#play-game').hidden = false;
@@ -22232,7 +22505,7 @@ function playLockScroll(on) {
 function playQuitGame() {
   playUI.game = null;
   playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null;
   playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
   const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
   const look = $('#play-look'); if (look) look.hidden = true;
@@ -22307,7 +22580,10 @@ const PLAY_KW_SHORT = {
   'lifelink': 'LIFE', 'deathtouch': 'DT', 'menace': 'MEN', 'defender': 'DEF',
   'indestructible': 'IND', 'first strike': 'FS', 'double strike': 'DS', 'fear': 'FEAR',
   'intimidate': 'INT', 'skulk': 'SKULK', 'shadow': 'SHDW', 'horsemanship': 'HORSE',
-  'hexproof': 'HEX', 'shroud': 'SHRD', 'protection': 'PROT', 'unblockable': 'UNBLK'
+  'hexproof': 'HEX', 'shroud': 'SHRD', 'protection': 'PROT', 'unblockable': 'UNBLK',
+  /* v85: landwalk badges */
+  'plainswalk': 'PLNS', 'islandwalk': 'ISLD', 'swampwalk': 'SWMP',
+  'mountainwalk': 'MTN', 'forestwalk': 'FRST', 'legendary landwalk': 'LGWK'
 };
 function playKwBadge(pm) {
   if (!pm.card.isCreature) return '';
@@ -22705,6 +22981,24 @@ function renderPlayProliferate(box) {
    the v71 rule. */
 function renderPlayDivide(box) {
   const G = playUI.game, pend = G.pendingDivide;
+  /* v85: the each-mode panel (fixed-per-target damage) — taps
+     pick targets, each takes the printed amount. */
+  if (pend.eachMode) {
+    const distinctE = Object.keys(pend.alloc).length;
+    const namesE = Object.keys(pend.alloc).map(k => esc(pend.names[k])).join(' · ');
+    const canDoneE = distinctE >= pend.min;
+    box.innerHTML = '<p><strong>' + esc(pend.label) + '</strong> — ' + pend.perAmount + ' damage to EACH target: tap ' +
+      (pend.targetKind === 'any' ? 'creatures or planeswalkers on either battlefield, or a name bar for a player' :
+        pend.targetKind === 'creatureWalker' ? 'creatures or planeswalkers on either battlefield' : 'creatures on either battlefield') +
+      ' to pick them (tap a picked target again to unpick it). Pick ' +
+      (pend.min === pend.max ? 'exactly ' + pend.max : (pend.min > 0 ? 'between ' + pend.min + ' and ' + pend.max : 'up to ' + pend.max)) +
+      '. <strong>' + distinctE + ' picked.</strong>' +
+      (namesE ? '<br>Picked: ' + namesE : '') + '</p>' +
+      '<div class="play-actions"><button type="button" class="btn" data-pact="btn" data-act="divide-undo"' + (pend.order.length ? '' : ' disabled') + '>Unpick last</button>' +
+      '<button type="button" class="btn btn-primary" data-pact="btn" data-act="divide-done"' + (canDoneE ? '' : ' disabled') + '>Deal the damage</button></div>';
+    box.hidden = false;
+    return;
+  }
   const assigned = playDivideAssigned(pend);
   const distinct = Object.keys(pend.alloc).length;
   const names = Object.keys(pend.alloc).map(k => esc(pend.names[k]) + ' × ' + pend.alloc[k]).join(' · ');
@@ -23038,6 +23332,30 @@ function renderPlayActions() {
     html = '<p>Your opening hand is above. Keep it, or take the one free mulligan to 6.</p>' +
       '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="keep">Keep hand</button>' +
       '<button type="button" class="btn" data-pact="btn" data-act="mulligan">Mulligan to 6 (free)</button></div>';
+  } else if (playUI.pendingCrew) {
+    /* v75: the crew flow — tap your untapped creatures to pick
+       the crew; the total must reach the crew cost. v85: the
+       panel renders here, ahead of the step branches, so it
+       shows in the BLOCKERS step as well as the main phases
+       (crewing to block was the v75 named deferral; the
+       blockers branch below offers the Crew buttons, and the
+       perm-tap picking is open in that step too). In the main
+       phases it previously sat inside the selected-permanent
+       chain; the move changes nothing there — it still
+       outranks the plain board panel. */
+    const pc = playUI.pendingCrew;
+    const veh = you.battlefield.find(pm => pm.id === pc.vehId);
+    const need = veh ? (veh.card.crewN || 0) : 0;
+    const pickedPms = pc.picked.map(id => you.battlefield.find(pm => pm.id === id)).filter(Boolean);
+    const total = pickedPms.reduce((s, pm) => s + playEffPower(pm), 0);
+    html = '<p><strong>Crewing ' + esc(veh ? veh.card.name : 'the Vehicle') + '</strong> — tap your untapped creatures to crew it. ' +
+      'Picked power: ' + total + ' / ' + need + ' needed.' +
+      (pickedPms.length ? ' (' + pickedPms.map(pm => pm.card.name).join(', ') + ')' : '') +
+      ' Summoning-sick creatures CAN crew — crewing is not a tap ability of theirs.' +
+      (G.step === 'blockers' ? ' A Vehicle crewed now can block this combat — crew it, then tap it and the attacker it blocks.' : '') + '</p>' +
+      '<div class="row wrap gap">' +
+      '<button type="button" class="btn btn-accent" data-pact="btn" data-act="crew-confirm"' + (total >= need && pickedPms.length ? '' : ' disabled') + '>🚗 Crew it</button>' +
+      '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="cancel-crew">Cancel</button></div>';
   } else if (G.step === 'attackers') {
     html = '<p>Tap your creatures to choose attackers (they tap to attack; a creature that just came in can’t attack yet).</p>';
     /* v74: planeswalker aim — say how, and show the current aim. */
@@ -23093,6 +23411,15 @@ function renderPlayActions() {
        while choosing blockers. */
     const blkAbils = you.battlefield.map(pm => playAbilityButtonsHtml(G, pm, 'combat')).filter(Boolean).join('');
     if (blkAbils) html += '<p class="muted small" style="margin-top:6px;">Abilities you can use right now:</p><div class="row wrap gap">' + blkAbils + '</div>';
+    /* v85: crewing in the blockers step — an uncrewed Vehicle
+       can be crewed NOW and declared as a blocker in this same
+       step (the v75 named deferral, closed). The buttons open
+       the same crew flow as the main phases; a tapped Vehicle
+       is not offered (crewing it would not make it able to
+       block). */
+    const blkCrew85 = you.battlefield.filter(pm => pm.card.isVehicle && !pm.crewed && !pm.card.isCreature && pm.card.crewN != null && !pm.tapped);
+    if (blkCrew85.length) html += '<p class="muted small" style="margin-top:6px;">You can also crew a Vehicle now — one crewed this step can block this combat:</p><div class="row wrap gap">' +
+      blkCrew85.map(pm => '<button type="button" class="btn btn-accent" data-pact="btn" data-act="crew-start" data-pid="' + pm.id + '">🚗 Crew ' + pm.card.crewN + ' — ' + esc(pm.card.name) + '</button>').join('') + '</div>';
   } else if (G.step === 'discard') {
     html = '<p>You have ' + you.hand.length + ' cards — tap ' + (you.hand.length - 7) + ' to discard down to 7.</p>';
   } else if (G.step === 'ai') {
@@ -23168,6 +23495,17 @@ function renderPlayActions() {
           '<button type="button" class="btn btn-accent" data-pact="btn" data-act="kick-one"' + (kc.max < 1 ? ' disabled' : '') + '>Cast it kicked (' + esc(kc.kick.costText) + ' extra)</button>' +
           (kc.max < 1 ? '<span class="muted small">You can’t pay the kicker cost right now.</span>' : '')) +
         '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
+    } else if (playUI.sagaCast) {
+      /* v85: the read-ahead chapter chooser — the Saga enters
+         with lore counters equal to the chosen chapter, that
+         chapter's ability triggers, and the chapters before it
+         never happen. Chapter I is the normal start. */
+      const sc85 = playUI.sagaCast;
+      const sg85 = sc85.card.saga;
+      html = '<p>Casting <strong>' + esc(sc85.card.name) + '</strong> — it has <strong>read ahead</strong>: choose the chapter it starts on. It enters with that many lore counters and that chapter happens; the chapters before it are skipped for good.</p><div class="row wrap gap">' +
+        Object.keys(sg85.chapters).map(k => Number(k)).sort((a, b) => a - b).map(n =>
+          '<button type="button" class="btn btn-accent" data-pact="btn" data-act="saga-chapter" data-midx="' + n + '">Chapter ' + playNumRoman(n) + (n === 1 ? ' (normal start)' : '') + ' — ' + esc(sg85.chapters[n].text) + '</button>').join('') +
+        '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.modeCast) {
       /* v69: the cast-time mode chooser for a "choose one —"
          spell. Resolvable modes are solid; manual modes are
@@ -23235,9 +23573,32 @@ function renderPlayActions() {
            affordable while the turn's land play is unused. */
         const afford = (sel.isSplit || sel.isMdfc || sel.isAdventure) ? sel.faces.some(f => f.isLand ? you.landsPlayed < 1 : !!playTryPayCard(G, 'you', f, f.cost, { kind: 'spell', card: f })) : !!playTryPayCard(G, 'you', sel, sel.cost, { kind: 'spell', card: sel }); /* v72: reducers count; v76: restrictions too */
         html = '<p><strong>' + esc(sel.name) + '</strong> — ' + esc(sel.typeLine) + (sel.manaCost ? ' · ' + esc(sel.manaCost) : '') + '</p><div class="row wrap gap">';
+        /* v85 (item 0): the Cycle button is computed for EVERY
+           selected hand card, lands included. In v84 it was
+           rendered only inside the non-land branch below, so a
+           cycling LAND — Ash Barrens (basic landcycling), Fetid
+           Pools (plain cycling on a land), every landcycling
+           land — showed Play land / View card / Put back and NO
+           Cycle button, though the engine could cycle it: the
+           v84 post-deploy live check caught exactly that, and
+           the v84 click-path suite had only ever cycled a
+           creature (Krosan Tusker). The label names the search
+           forms; an unpayable cost disables the button with
+           its reason beside it (the v71 rule). */
+        const cyc85 = playParseCycling(sel);
+        let cycHtml85 = '';
+        if (cyc85) {
+          const cycOk85 = !!playPlanPayment(you, cyc85.cost, { G: G, who: 'you', payFor: { kind: 'ability', card: sel } });
+          const cycNoun85 = cyc85.kind === 'search' ? playSearchFilterNoun(cyc85.filter) : '';
+          const cycLabel85 = cyc85.kind === 'draw' ? 'Cycle (' + esc(cyc85.costText) + ')'
+            : 'Cycle — search ' + (/^[aeiou]/i.test(cycNoun85) ? 'an ' : 'a ') + esc(cycNoun85) + ' (' + esc(cyc85.costText) + ')';
+          cycHtml85 = '<button type="button" class="btn" data-pact="btn" data-act="cycle"' + (cycOk85 ? '' : ' disabled') + '>' + cycLabel85 + '</button>' +
+            '<span class="muted small">' + (cyc85.kind === 'draw' ? 'Discard this card and draw a card. Cycling is an ability, not a spell.' : 'Discard this card and search your library for ' + (/^[aeiou]/i.test(cycNoun85) ? 'an ' : 'a ') + esc(cycNoun85) + ' to put into your hand.') + (cycOk85 ? '' : ' Not enough mana to pay the cycling cost right now.') + '</span>';
+        }
         if (sel.isLand) {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="play-land"' + (you.landsPlayed >= 1 ? ' disabled' : '') + '>Play land</button>';
           if (you.landsPlayed >= 1) html += '<span class="muted small">Already played a land this turn.</span>';
+          html += cycHtml85;
         } else {
           html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford && eff.kind !== 'counter' ? '' : ' disabled') + '>Cast</button>';
           if (!afford) {
@@ -23247,17 +23608,10 @@ function renderPlayActions() {
             const whyNot = (sel.isSplit || sel.isMdfc || sel.isAdventure) ? null : playUnpayableReason(G, 'you', sel, sel.cost, { kind: 'spell', card: sel });
             html += '<span class="muted small">' + esc(whyNot || 'Not enough mana yet.') + '</span>';
           }
-          /* v84: cycling — an ability FROM HAND: pay the cost,
-             discard the card, draw a card (or search, for the
-             landcycling / typecycling forms). The button is
-             disabled with its reason when the cost can't be
-             paid (the v71 rule). */
-          const cyc84 = playParseCycling(sel);
-          if (cyc84) {
-            const cycOk = !!playPlanPayment(you, cyc84.cost, { G: G, who: 'you', payFor: { kind: 'ability', card: sel } });
-            html += '<button type="button" class="btn" data-pact="btn" data-act="cycle"' + (cycOk ? '' : ' disabled') + '>Cycle (' + esc(cyc84.costText) + ')</button>';
-            html += '<span class="muted small">' + (cyc84.kind === 'draw' ? 'Discard this card and draw a card. Cycling is an ability, not a spell.' : 'Discard this card and search your library for ' + esc(playSearchFilterNoun(cyc84.filter)) + ' to put into your hand.') + (cycOk ? '' : ' Not enough mana to pay the cycling cost right now.') + '</span>';
-          }
+          /* v84: cycling — the button itself is built once,
+             above the land branch (v85: lands get it too);
+             this is where it lands for non-land cards. */
+          html += cycHtml85;
           /* v82: a morph / disguise card can be cast FACE DOWN
              for {3} instead — the note names the flip cost it
              will carry, and an unpayable {3} says why (the
@@ -23298,26 +23652,11 @@ function renderPlayActions() {
         html += playAbilityButtonsHtml(G, selPm, 'main') +
           '<button type="button" class="btn" data-pact="btn" data-act="view-perm">View card</button>' +
           '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect-perm">Put back</button></div>';
-      } else if (playUI.pendingCrew) {
-        /* v75: the crew flow — tap your untapped creatures to
-           pick the crew; the total must reach the crew cost. */
-        const pc = playUI.pendingCrew;
-        const veh = you.battlefield.find(pm => pm.id === pc.vehId);
-        const need = veh ? (veh.card.crewN || 0) : 0;
-        const pickedPms = pc.picked.map(id => you.battlefield.find(pm => pm.id === id)).filter(Boolean);
-        const total = pickedPms.reduce((s, pm) => s + playEffPower(pm), 0);
-        html = '<p><strong>Crewing ' + esc(veh ? veh.card.name : 'the Vehicle') + '</strong> — tap your untapped creatures to crew it. ' +
-          'Picked power: ' + total + ' / ' + need + ' needed.' +
-          (pickedPms.length ? ' (' + pickedPms.map(pm => pm.card.name).join(', ') + ')' : '') +
-          ' Summoning-sick creatures CAN crew — crewing is not a tap ability of theirs.</p>' +
-          '<div class="row wrap gap">' +
-          '<button type="button" class="btn btn-accent" data-pact="btn" data-act="crew-confirm"' + (total >= need && pickedPms.length ? '' : ' disabled') + '>🚗 Crew it</button>' +
-          '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="cancel-crew">Cancel</button></div>';
       } else if (selPm) {
         const hosts = you.battlefield.filter(pm => pm.attachedTo === selPm.id).map(pm => pm.card.name);
-        /* v75: an uncrewed Vehicle gets its Crew button here —
-           main phases only (the stated simplification: no
-           crewing in the blockers step). */
+        /* v75: an uncrewed Vehicle gets its Crew button here
+           (this panel is the main phases'; the blockers step
+           has its own Crew buttons since v85). */
         const crewBtn = (selPm.card.isVehicle && !selPm.crewed && !selPm.card.isCreature && selPm.card.crewN != null)
           ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="crew-start">🚗 Crew ' + selPm.card.crewN + '…</button>' : '';
         const crewNote = selPm.crewed ? '<span class="muted small">Crewed — it is a creature until end of turn.</span>' : '';
@@ -23424,7 +23763,7 @@ function playFinishHumanTurn() {
   if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
   playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
@@ -23587,6 +23926,35 @@ function playContinueCastWithKicks(kc) {
   renderPlay();
 }
 
+/* v85: continue a read-ahead Saga cast after the chapter
+   chooser — the chosen chapter rides the normal cast flow
+   (target collection included) into playCast's castOpts, the
+   same pattern as playContinueCastWithKicks. A read-ahead
+   Saga is never modal / a counterspell / an aura, so those
+   branches of the kicker continuation are not needed here. */
+function playContinueCastWithChapter(sc, n) {
+  const G = playUI.game;
+  const card = sc.card, idx = sc.idx;
+  playUI.sagaCast = null;
+  const eff = playParseEffect(card);
+  if (playSpellNeedsTarget(eff)) {
+    playUI.pendingCast = { idx: idx, card: card, effect: eff, readAhead: n };
+    renderPlay();
+    return;
+  }
+  const etbT = playEtbTargetEffect(card);
+  if (etbT) {
+    playUI.pendingCast = { idx: idx, card: card, effect: etbT, etb: true, readAhead: n };
+    renderPlay();
+    return;
+  }
+  const res = playCast(G, 'you', idx, null, null, undefined, undefined, null, { readAhead: n });
+  if (!res.ok) showNotice(res.reason, 4000);
+  playUI.selHand = -1;
+  if (G.pendingLook) playUI.lookBottom = new Set();
+  renderPlay();
+}
+
 function playResolvePendingCast(target) {
   const G = playUI.game;
   const pc = playUI.pendingCast;
@@ -23602,7 +23970,7 @@ function playResolvePendingCast(target) {
      options through as playCast's 9th argument. */
   const t1 = pc.fuse ? (pc.fuseT1 || null) : (pc.target1 || target);
   const t2 = pc.fuse ? (pc.fuseStage === 1 ? target : null) : (pc.target1 ? target : null);
-  const castOpts84 = pc.fuse ? { fuse: true } : (pc.entwine ? { entwine: true } : (typeof pc.kicks === 'number' ? { kicks: pc.kicks } : undefined));
+  const castOpts84 = pc.fuse ? { fuse: true } : (pc.entwine ? { entwine: true } : (typeof pc.kicks === 'number' ? { kicks: pc.kicks } : (typeof pc.readAhead === 'number' ? { readAhead: pc.readAhead } : undefined))); /* v85: a read-ahead chapter rides along too */
   if (pc.commander) res = playCastCommander(G, 'you', target, pc.xValue);
   else if (pc.adventureCard) res = playCastFromExile(G, 'you', pc.adventureCard, target); /* v75: a creature cast from exile, off an adventure */
   else res = playCast(G, 'you', pc.idx, t1, pc.modeEffect || null, pc.faceIdx, pc.xValue, t2, castOpts84); /* v69: a chosen modal mode rides along; v70: a chosen split half rides along too; v73: a chosen X rides along too; v77: a second target rides along; v84: fuse / entwine / kicks ride along */
@@ -23975,8 +24343,11 @@ function playHandlePermTap(side, pid) {
   }
   /* v75: picking the crew — taps on your creatures toggle them
      in the crew list (the panel shows the running power total);
-     "Crew it" in the panel confirms. Main phases only. */
-  if (playUI.pendingCrew && (G.step === 'main1' || G.step === 'main2')) {
+     "Crew it" in the panel confirms. v85: the blockers step is
+     open too — this check runs BEFORE blocker selection in
+     playHandlePermTap, so while a crew is being picked, taps
+     pick crew instead of blockers. */
+  if (playUI.pendingCrew && (G.step === 'main1' || G.step === 'main2' || G.step === 'blockers')) {
     if (side === 'you' && pm) {
       const pc = playUI.pendingCrew;
       if (pid === pc.vehId) { showNotice('That’s the Vehicle being crewed — tap your creatures to crew it, or Cancel.', 3500); return; }
@@ -24285,6 +24656,14 @@ function playHandleButton(act, midx, pid, aidx) {
     playContinueCastWithKicks(kc);
     return;
   }
+  /* v85: the read-ahead chooser's chapter buttons — the chosen
+     chapter rides the normal cast flow into playCast. */
+  if (act === 'saga-chapter') {
+    const sc = playUI.sagaCast;
+    if (!sc) return;
+    playContinueCastWithChapter(sc, Number(midx));
+    return;
+  }
   /* v84: entwine — cast the modal spell choosing ALL its
      modes. The one targeted mode (the claim allows at most
      one) collects its target first. */
@@ -24492,6 +24871,14 @@ function playHandleButton(act, midx, pid, aidx) {
       renderPlay();
       return;
     }
+    /* v85: a read-ahead Saga opens its chapter chooser — the
+       starting chapter is chosen at cast time, like kicker and
+       X, and rides the cast into playEnterPermanent. */
+    if (card.isSaga && card.saga && card.saga.readAhead) {
+      playUI.sagaCast = { idx: idx, card: card };
+      renderPlay();
+      return;
+    }
     /* v73: a spell with {X} in its cost opens the X picker
        first — X is chosen before modes and targets, as the
        rules have it (the pick then rides the normal flows). */
@@ -24568,9 +24955,12 @@ function playHandleButton(act, midx, pid, aidx) {
     return;
   }
   if (act === 'cancel-equip') { playUI.pendingEquip = null; renderPlay(); return; }
-  /* v75: the crew flow's buttons. */
+  /* v75: the crew flow's buttons. v85: the blockers-step Crew
+     button names its Vehicle in data-pid (pid); the main-phase
+     selected-permanent button keeps using the selection. */
   if (act === 'crew-start') {
-    if (playUI.selPerm != null) { playUI.pendingCrew = { vehId: playUI.selPerm, picked: [] }; playUI.selPerm = null; renderPlay(); }
+    const vehId85 = (pid != null && pid !== '') ? Number(pid) : playUI.selPerm;
+    if (vehId85 != null) { playUI.pendingCrew = { vehId: vehId85, picked: [] }; playUI.selPerm = null; renderPlay(); }
     return;
   }
   if (act === 'crew-confirm') {
@@ -24828,7 +25218,7 @@ function playHandleButton(act, midx, pid, aidx) {
     renderPlay();
     return;
   }
-  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; playUI.xCast = null; playUI.kickCast = null; renderPlay(); return; }
+  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; renderPlay(); return; }
   if (act === 'cancel-ability') { playUI.pendingAbility = null; renderPlay(); return; }
   if (act === 'deselect') { playUI.selHand = -1; renderPlay(); return; }
   if (act === 'view-sel') { const c = playSelectedCard(); if (c) playZoom(c); return; }
