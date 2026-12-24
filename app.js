@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v59'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v60'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -362,7 +362,7 @@ async function claimMigration() {
 
 /* ---------------- navigation ---------------- */
 function showPage(name) {
-  ['home', 'binder', 'members', 'member', 'profile', 'trades', 'compose', 'spares', 'decks', 'deck', 'lookup'].forEach(p => {
+  ['home', 'binder', 'members', 'member', 'profile', 'trades', 'compose', 'spares', 'decks', 'deck', 'lookup', 'play'].forEach(p => {
     $('#page-' + p).hidden = p !== name;
   });
   $$('.tab').forEach(t => {
@@ -371,7 +371,7 @@ function showPage(name) {
   });
   // The ⋯ More button lights up when one of its pages is showing.
   const moreBtn = $('#tab-more');
-  if (moreBtn) moreBtn.classList.toggle('active', ['spares', 'members', 'profile'].includes(name));
+  if (moreBtn) moreBtn.classList.toggle('active', ['spares', 'members', 'profile', 'play'].includes(name));
   window.scrollTo({ top: 0 });
 }
 
@@ -9411,6 +9411,1117 @@ async function onPhotoFile(file) {
   }
 }
 
+
+/* ================= Play — Phase 1 (Package v60) =================
+   A solo practice duel against a simple built-in AI, played with
+   decks built from the signed-in member's own collection. The game
+   is entirely in-memory: it READS decks / binder_cards and never
+   writes to Supabase. Phase 1 simplifications (also stated in the
+   Play tab itself): no responses during the opponent's turn, no
+   keyword abilities (flying / haste / trample / lifelink …),
+   planeswalkers enter but do nothing, lands auto-tap to pay costs,
+   X is paid as 0, and spells whose text is not mechanically simple
+   are cast for face value with a "resolve manually" log note — the
+   full oracle text is always one tap away on the zoom view. */
+
+/* PLAY-ENGINE-BEGIN — pure game logic: no DOM, no network, no
+   Supabase. The build harness extracts this block verbatim from
+   app.js and drives it headlessly, so nothing in here may touch
+   document / window / fetch / sb. */
+function playParseManaCost(costStr) {
+  const cost = { generic: 0, pips: [], x: 0 };
+  if (!costStr) return cost;
+  const tokens = String(costStr).match(/\{([^}]+)\}/g) || [];
+  tokens.forEach(tok => {
+    const t = tok.slice(1, -1).toUpperCase();
+    if (/^\d+$/.test(t)) cost.generic += parseInt(t, 10);
+    else if (t === 'X' || t === 'Y' || t === 'Z') cost.x += 1; // paid as 0 in Phase 1
+    else if (t === 'C') cost.pips.push(['C']);
+    else if (/^[WUBRG]$/.test(t)) cost.pips.push([t]);
+    else if (t.indexOf('/') >= 0) {
+      const parts = t.split('/').filter(p => /^[WUBRG]$/.test(p));
+      if (parts.length) cost.pips.push(parts); // hybrid / phyrexian: any listed colour pays
+      else cost.generic += 1; // snow and friends: any mana
+    } else cost.generic += 1;
+  });
+  return cost;
+}
+
+const PLAY_BASIC_MANA = { Plains: 'W', Island: 'U', Swamp: 'B', Mountain: 'R', Forest: 'G' };
+
+function playNormalizeCard(raw) {
+  let face = raw || {};
+  if (!face.image_uris && Array.isArray(raw.card_faces) && raw.card_faces.length) {
+    const f0 = raw.card_faces[0];
+    face = Object.assign({}, raw, f0, { image_uris: f0.image_uris || raw.image_uris });
+    face.name = raw.name; // keep the full card name, not just the front face's
+  }
+  const typeLine = face.type_line || '';
+  const oracle = face.oracle_text || '';
+  const isLand = /\bLand\b/.test(typeLine);
+  const isCreature = /\bCreature\b/.test(typeLine);
+  let produced = null;
+  if (isLand) {
+    if (Array.isArray(face.produced_mana) && face.produced_mana.length) {
+      produced = face.produced_mana.slice();
+    } else {
+      produced = [];
+      Object.keys(PLAY_BASIC_MANA).forEach(sub => {
+        if (typeLine.indexOf(sub) >= 0) produced.push(PLAY_BASIC_MANA[sub]);
+      });
+      if (!produced.length) {
+        const m = oracle.match(/\{T\}:\s*Add \{([WUBRGC])\}/i);
+        if (m) produced = [m[1].toUpperCase()];
+        else if (/add one mana of any color/i.test(oracle)) produced = ['W', 'U', 'B', 'R', 'G'];
+        else produced = ['C'];
+      }
+    }
+  }
+  const pw = parseInt(face.power, 10), tw = parseInt(face.toughness, 10);
+  return {
+    name: face.name || 'Unknown card',
+    manaCost: face.mana_cost || '',
+    cost: playParseManaCost(face.mana_cost || ''),
+    cmc: Number(face.cmc) || 0,
+    typeLine: typeLine,
+    oracleText: oracle,
+    power: isNaN(pw) ? null : pw,
+    toughness: isNaN(tw) ? null : tw,
+    image: (face.image_uris && (face.image_uris.small || face.image_uris.normal)) || '',
+    imageLarge: (face.image_uris && (face.image_uris.normal || face.image_uris.large)) || '',
+    colors: face.colors || [],
+    isLand: isLand,
+    isCreature: isCreature,
+    isArtifact: /\bArtifact\b/.test(typeLine),
+    isEnchantment: /\bEnchantment\b/.test(typeLine),
+    isInstant: /\bInstant\b/.test(typeLine),
+    isSorcery: /\bSorcery\b/.test(typeLine),
+    isPlaneswalker: /\bPlaneswalker\b/.test(typeLine),
+    producedMana: produced
+  };
+}
+
+/* Conservative spell-effect reader: only effects that are the
+   spell's plain first-order job are auto-resolved. Anything else
+   returns kind 'none' and the spell is cast for face value with a
+   manual-resolution note. */
+function playParseEffect(card) {
+  if (!card || card.isLand || card.isCreature) return { kind: 'none' };
+  const text = String(card.oracleText || '').replace(/\s+/g, ' ').trim();
+  if (!text) return { kind: 'none' };
+  const dot = text.indexOf('. ');
+  const first = dot >= 0 ? text.slice(0, dot + 1) : text;
+  let m = text.match(/deals (\d+) damage to (any target|target creature|target player)/i);
+  if (m) {
+    const tgt = m[2].toLowerCase();
+    return { kind: 'damage', amount: parseInt(m[1], 10), target: tgt === 'any target' ? 'any' : (tgt === 'target player' ? 'player' : 'creature') };
+  }
+  if (/^destroy target creature\.?$/i.test(first)) return { kind: 'destroy', target: 'creature' };
+  m = first.match(/^target creature gets \+(\d+)\/\+(\d+) until end of turn\.?$/i);
+  if (m) return { kind: 'pump', p: parseInt(m[1], 10), t: parseInt(m[2], 10), target: 'creature' };
+  m = first.match(/^(you )?gain (\d+) life\.?$/i);
+  if (m) return { kind: 'gainlife', amount: parseInt(m[2], 10) };
+  m = first.match(/^draw (\d+|a|two|three|four|five) cards?\.?$/i);
+  if (m) {
+    const wordNums = { a: 1, two: 2, three: 3, four: 4, five: 5 };
+    const w = m[1].toLowerCase();
+    return { kind: 'draw', n: wordNums[w] != null ? wordNums[w] : parseInt(w, 10) };
+  }
+  return { kind: 'none' };
+}
+
+/* Expand deck entries into a library, capped by how many copies of
+   each printing the member actually owns. entries: [{card: raw
+   Scryfall object, qty}]; ownedById: {scryfallId: totalOwned}. */
+function playBuildLibrary(entries, ownedById) {
+  const out = [];
+  (entries || []).forEach(e => {
+    if (!e || !e.card) return;
+    const id = e.card.id;
+    const cap = (ownedById && id) ? (ownedById[id] || 0) : (e.qty || 0);
+    const n = Math.max(0, Math.min(e.qty || 0, cap));
+    for (let i = 0; i < n; i++) out.push(playNormalizeCard(e.card));
+  });
+  return out;
+}
+
+function playLog(G, msg) { G.log.push(msg); }
+
+function playShuffleArr(a) {
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
+}
+
+function playNewPlayer(name, cards) {
+  return { name: name, life: 20, library: cards.slice(), hand: [], battlefield: [], graveyard: [], landsPlayed: 0, lost: false };
+}
+
+/* The library's TOP is its LAST element (draw = pop). */
+function playDraw(G, who, n) {
+  const P = G.players[who];
+  for (let i = 0; i < n; i++) {
+    if (!P.library.length) {
+      P.lost = true;
+      playLog(G, P.name + ' had to draw from an empty library and lose the game.');
+      playCheckEnd(G);
+      return;
+    }
+    P.hand.push(P.library.pop());
+  }
+}
+
+function playNewGame(youCards, aiCards, opts) {
+  opts = opts || {};
+  const G = {
+    turn: 1, active: 'you', step: 'mulligan', winner: null,
+    players: { you: playNewPlayer('You', youCards), ai: playNewPlayer('Practice AI', aiCards) },
+    log: [], seq: 1, mulliganUsed: false, pendingCombat: null
+  };
+  if (opts.shuffle !== false) { playShuffleArr(G.players.you.library); playShuffleArr(G.players.ai.library); }
+  playDraw(G, 'you', 7);
+  playDraw(G, 'ai', 7);
+  playLog(G, 'Game started — 20 life each. You go first, so no draw on your first turn (like a real game). Keep your hand or take the one free mulligan to 6.');
+  return G;
+}
+
+function playMulligan(G) {
+  if (G.step !== 'mulligan' || G.mulliganUsed) return false;
+  const P = G.players.you;
+  P.library = P.library.concat(P.hand);
+  P.hand = [];
+  playShuffleArr(P.library);
+  G.mulliganUsed = true;
+  playDraw(G, 'you', 6);
+  G.step = 'main1';
+  playLog(G, 'You took the free mulligan and drew 6. Your turn — main phase.');
+  return true;
+}
+
+function playKeepHand(G) {
+  if (G.step !== 'mulligan') return;
+  G.step = 'main1';
+  playLog(G, 'You keep your hand. Your turn — main phase.');
+}
+
+function playStartTurn(G, who) {
+  const P = G.players[who];
+  G.active = who;
+  P.battlefield.forEach(pm => { pm.tapped = false; pm.sick = false; });
+  P.landsPlayed = 0;
+  playLog(G, '— Turn ' + G.turn + ': ' + P.name + ' —');
+  const skipDraw = (who === 'you' && G.turn === 1); // first player skips the first draw
+  if (!skipDraw) playDraw(G, who, 1);
+  if (who === 'you') G.step = 'main1';
+}
+
+function playNewPerm(G, card) {
+  return { id: G.seq++, card: card, tapped: false, sick: true, damage: 0, pumpP: 0, pumpT: 0, attacking: false };
+}
+
+function playEffPower(pm) { return (pm.card.power || 0) + (pm.pumpP || 0); }
+function playEffToughness(pm) { return (pm.card.toughness || 0) + (pm.pumpT || 0); }
+
+/* Auto-tap payment: each untapped land yields ONE mana of one colour
+   from its producedMana list. Returns the perms to tap, or null. */
+function playTryPay(P, cost) {
+  const sources = P.battlefield
+    .filter(pm => pm.card.isLand && !pm.tapped)
+    .map(pm => ({ pm: pm, options: (pm.card.producedMana && pm.card.producedMana.length) ? pm.card.producedMana.slice() : ['C'] }));
+  const used = new Array(sources.length).fill(null);
+  function assignPip(i) {
+    if (i >= cost.pips.length) return true;
+    const opts = cost.pips[i];
+    for (let s = 0; s < sources.length; s++) {
+      if (used[s]) continue;
+      for (let k = 0; k < opts.length; k++) {
+        const col = opts[k];
+        if (sources[s].options.indexOf(col) >= 0) {
+          used[s] = col;
+          if (assignPip(i + 1)) return true;
+          used[s] = null;
+        }
+      }
+    }
+    return false;
+  }
+  if (!assignPip(0)) return null;
+  let genericLeft = cost.generic;
+  for (let s = 0; s < sources.length && genericLeft > 0; s++) {
+    if (used[s]) continue;
+    used[s] = sources[s].options[0];
+    genericLeft--;
+  }
+  if (genericLeft > 0) return null;
+  const taps = [];
+  sources.forEach((s, i) => { if (used[i]) taps.push(s.pm); });
+  return taps;
+}
+
+function playPlayLand(G, who, handIdx) {
+  const P = G.players[who];
+  const card = P.hand[handIdx];
+  if (!card || !card.isLand) return { ok: false, reason: 'That is not a land.' };
+  if (P.landsPlayed >= 1) return { ok: false, reason: 'Already played a land this turn.' };
+  P.hand.splice(handIdx, 1);
+  P.battlefield.push(playNewPerm(G, card));
+  P.landsPlayed++;
+  playLog(G, P.name + ' played ' + card.name + '.');
+  return { ok: true };
+}
+
+/* target: null, or {kind:'player', player:'you'|'ai'}, or
+   {kind:'perm', player:'you'|'ai', permId}. */
+function playCast(G, who, handIdx, target) {
+  const P = G.players[who];
+  const card = P.hand[handIdx];
+  if (!card) return { ok: false, reason: 'No card there.' };
+  if (card.isLand) return { ok: false, reason: 'Lands are played, not cast.' };
+  const effect = playParseEffect(card);
+  const needsTarget = effect.kind === 'damage' || effect.kind === 'destroy' || effect.kind === 'pump';
+  if (needsTarget && !target) return { ok: false, reason: 'needs-target' };
+  const taps = playTryPay(P, card.cost);
+  if (!taps) return { ok: false, reason: 'Not enough untapped lands to pay ' + (card.manaCost || 'its cost') + '.' };
+  taps.forEach(pm => { pm.tapped = true; });
+  P.hand.splice(handIdx, 1);
+  playLog(G, P.name + ' cast ' + card.name + (taps.length ? ' (tapped ' + taps.length + ' land' + (taps.length > 1 ? 's' : '') + ')' : '') + '.');
+  if (card.isCreature || card.isArtifact || card.isEnchantment || card.isPlaneswalker) {
+    P.battlefield.push(playNewPerm(G, card));
+    if (card.isPlaneswalker) playLog(G, 'Phase 1 note: planeswalkers just sit there for now — loyalty abilities are not in yet.');
+    if (effect.kind !== 'none' && !card.isCreature) playLog(G, 'Phase 1 note: ' + card.name + '’s ability is not auto-run yet — its text is on the card.');
+  } else {
+    if (effect.kind === 'none') {
+      playLog(G, card.name + ' has a complex effect — Phase 1 does not auto-resolve it, so it was cast for face value. Its text: ' + card.oracleText);
+    } else {
+      playApplyEffect(G, who, card, effect, target);
+    }
+    P.graveyard.push(card);
+  }
+  playSweepDeaths(G);
+  playCheckEnd(G);
+  return { ok: true, effect: effect };
+}
+
+function playApplyEffect(G, who, card, effect, target) {
+  const P = G.players[who];
+  if (effect.kind === 'gainlife') {
+    P.life += effect.amount;
+    playLog(G, P.name + ' gained ' + effect.amount + ' life (now ' + P.life + ').');
+    return;
+  }
+  if (effect.kind === 'draw') {
+    playLog(G, P.name + ' drew ' + effect.n + ' card' + (effect.n > 1 ? 's' : '') + '.');
+    playDraw(G, who, effect.n);
+    return;
+  }
+  if (!target) return;
+  if (target.kind === 'player') {
+    const T = G.players[target.player];
+    if (effect.kind === 'damage') {
+      T.life -= effect.amount;
+      playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + T.name + ' (' + T.life + ' life left).');
+    }
+    return;
+  }
+  const owner = G.players[target.player];
+  const pm = owner.battlefield.find(x => x.id === target.permId);
+  if (!pm) { playLog(G, card.name + ' fizzled — its target was already gone.'); return; }
+  if (effect.kind === 'damage') {
+    pm.damage += effect.amount;
+    playLog(G, card.name + ' dealt ' + effect.amount + ' damage to ' + pm.card.name + '.');
+  } else if (effect.kind === 'destroy') {
+    owner.battlefield = owner.battlefield.filter(x => x !== pm);
+    owner.graveyard.push(pm.card);
+    playLog(G, pm.card.name + ' was destroyed.');
+  } else if (effect.kind === 'pump') {
+    pm.pumpP += effect.p; pm.pumpT += effect.t;
+    playLog(G, pm.card.name + ' gets +' + effect.p + '/+' + effect.t + ' until end of turn.');
+  }
+}
+
+function playSweepDeaths(G) {
+  ['you', 'ai'].forEach(who => {
+    const P = G.players[who];
+    P.battlefield.filter(pm => pm.card.isCreature && pm.damage >= playEffToughness(pm))
+      .forEach(pm => {
+        P.battlefield = P.battlefield.filter(x => x !== pm);
+        P.graveyard.push(pm.card);
+        playLog(G, pm.card.name + ' died (' + pm.damage + ' damage marked).');
+      });
+  });
+}
+
+function playCanAttack(pm) { return pm.card.isCreature && !pm.tapped && !pm.sick; }
+
+function playDeclareAttackers(G, who, permIds) {
+  const P = G.players[who];
+  const chosen = [];
+  for (let i = 0; i < permIds.length; i++) {
+    const pm = P.battlefield.find(x => x.id === permIds[i]);
+    if (!pm || !playCanAttack(pm)) return { ok: false, reason: 'A chosen attacker cannot attack (tapped or summoning sick).' };
+    chosen.push(pm);
+  }
+  chosen.forEach(pm => { pm.tapped = true; pm.attacking = true; });
+  G.pendingCombat = { attacker: who, defender: who === 'you' ? 'ai' : 'you', attackers: chosen.map(pm => pm.id) };
+  playLog(G, P.name + ' attack with ' + (chosen.length ? chosen.map(pm => pm.card.name).join(', ') : 'nothing') + '.');
+  return { ok: true };
+}
+
+/* blocks: {blockerPermId: attackerPermId}. One blocker per attacker
+   is honoured in Phase 1; extra blockers on the same attacker watch
+   (all damage still goes to the first blocker). */
+function playResolveCombat(G, blocks) {
+  const pc = G.pendingCombat;
+  if (!pc) return { ok: false, reason: 'No combat to resolve.' };
+  blocks = blocks || {};
+  const A = G.players[pc.attacker], D = G.players[pc.defender];
+  const attackers = pc.attackers.map(id => A.battlefield.find(pm => pm.id === id)).filter(Boolean);
+  const blockerByAttacker = {};
+  Object.keys(blocks).forEach(bid => {
+    const b = D.battlefield.find(pm => pm.id === Number(bid));
+    const a = attackers.find(pm => pm.id === Number(blocks[bid]));
+    if (b && a && b.card.isCreature && !b.tapped && !blockerByAttacker[a.id]) blockerByAttacker[a.id] = b;
+  });
+  attackers.forEach(a => {
+    const b = blockerByAttacker[a.id];
+    if (!b) {
+      D.life -= playEffPower(a);
+      playLog(G, a.card.name + ' hit ' + D.name + ' for ' + playEffPower(a) + ' (' + D.life + ' life left).');
+    } else {
+      b.damage += playEffPower(a);
+      a.damage += playEffPower(b);
+      playLog(G, b.card.name + ' blocked ' + a.card.name + '.');
+    }
+    a.attacking = false;
+  });
+  G.pendingCombat = null;
+  playSweepDeaths(G);
+  playCheckEnd(G);
+  return { ok: true };
+}
+
+/* The AI's blocking: protect its life when behind, take free blocks
+   that survive, and trade up when it is behind. */
+function playAiBlockAssignments(G) {
+  const pc = G.pendingCombat;
+  if (!pc || pc.defender !== 'ai') return {};
+  const A = G.players[pc.attacker], D = G.players.ai;
+  const attackers = pc.attackers.map(id => A.battlefield.find(pm => pm.id === id)).filter(Boolean)
+    .sort((x, y) => playEffPower(y) - playEffPower(x));
+  const free = D.battlefield.filter(pm => pm.card.isCreature && !pm.tapped);
+  const blocks = {};
+  const behind = D.life <= 12;
+  attackers.forEach(a => {
+    const cands = free.filter(b => !blocks[b.id]).sort((x, y) => playEffPower(x) - playEffPower(y));
+    if (!cands.length) return;
+    const survives = cands.find(b => playEffToughness(b) > playEffPower(a));
+    const trades = cands.find(b => playEffPower(b) >= playEffToughness(a));
+    let pick = null;
+    if (survives && (behind || playEffPower(a) >= 3)) pick = survives;
+    else if (trades && (behind || playEffPower(a) >= 2)) pick = trades;
+    else if (D.life <= playEffPower(a)) pick = cands[0]; // chump-block to stay alive
+    if (pick) blocks[pick.id] = a.id;
+  });
+  return blocks;
+}
+
+function playCleanup(G) {
+  ['you', 'ai'].forEach(who => {
+    G.players[who].battlefield.forEach(pm => { pm.damage = 0; pm.pumpP = 0; pm.pumpT = 0; pm.attacking = false; });
+  });
+}
+
+function playDiscard(G, who, handIdx) {
+  const P = G.players[who];
+  const c = P.hand.splice(handIdx, 1)[0];
+  if (c) { P.graveyard.push(c); playLog(G, P.name + ' discarded ' + c.name + '.'); }
+}
+
+function playCheckEnd(G) {
+  if (G.winner) return;
+  const y = G.players.you, a = G.players.ai;
+  if (y.life <= 0 || y.lost) { G.winner = 'ai'; playLog(G, 'You lose this one — the Practice AI wins. Rematch any time.'); }
+  else if (a.life <= 0 || a.lost) { G.winner = 'you'; playLog(G, 'You win! The Practice AI is beaten.'); }
+  if (G.winner) G.step = 'over';
+}
+
+/* The AI's main phase: a land if it has one, then the most expensive
+   castable creatures, then a simple spell only with a good target
+   (or a targetless draw / life spell). */
+function playAiMain(G, who) {
+  const P = G.players[who];
+  const foeKey = who === 'you' ? 'ai' : 'you';
+  const li = P.hand.findIndex(c => c.isLand);
+  if (li >= 0 && P.landsPlayed < 1) playPlayLand(G, who, li);
+  let guard = 0;
+  while (guard++ < 24 && !G.winner) {
+    const creatures = P.hand.map((c, i) => ({ c: c, i: i }))
+      .filter(x => x.c.isCreature && playTryPay(P, x.c.cost))
+      .sort((a, b) => b.c.cmc - a.c.cmc);
+    if (creatures.length) { playCast(G, who, creatures[0].i, null); continue; }
+    const perms = P.hand.map((c, i) => ({ c: c, i: i }))
+      .filter(x => (x.c.isArtifact || x.c.isEnchantment || x.c.isPlaneswalker) && playTryPay(P, x.c.cost))
+      .sort((a, b) => b.c.cmc - a.c.cmc);
+    if (perms.length) { playCast(G, who, perms[0].i, null); continue; }
+    let acted = false;
+    const spells = P.hand.map((c, i) => ({ c: c, i: i, eff: playParseEffect(c) }))
+      .filter(x => (x.c.isInstant || x.c.isSorcery) && playTryPay(P, x.c.cost));
+    for (let s = 0; s < spells.length && !acted; s++) {
+      const sp = spells[s];
+      if (sp.eff.kind === 'gainlife' || sp.eff.kind === 'draw') { playCast(G, who, sp.i, null); acted = true; break; }
+      if (sp.eff.kind === 'damage' || sp.eff.kind === 'destroy') {
+        const victims = G.players[foeKey].battlefield.filter(pm => pm.card.isCreature)
+          .sort((a, b) => playEffPower(b) - playEffPower(a));
+        const v = victims[0];
+        if (v && (sp.eff.kind === 'destroy' || playEffToughness(v) <= sp.eff.amount)) {
+          playCast(G, who, sp.i, { kind: 'perm', player: foeKey, permId: v.id });
+          acted = true;
+        }
+      }
+    }
+    if (!acted) break;
+  }
+}
+
+/* The AI attacks with everything that is not clearly suicidal:
+   a blocker that kills it AND survives stops it, unless it trades
+   or the hit would be lethal. */
+function playAiChooseAttackers(G) {
+  const P = G.players.ai, D = G.players.you;
+  const defs = D.battlefield.filter(pm => pm.card.isCreature && !pm.tapped);
+  return P.battlefield.filter(pm => playCanAttack(pm)).filter(a => {
+    if (!defs.length) return true;
+    const suicidal = defs.some(b => playEffPower(b) >= playEffToughness(a) && playEffToughness(b) > playEffPower(a));
+    if (!suicidal) return true;
+    const trades = defs.some(b => playEffPower(a) >= playEffToughness(b));
+    return trades || D.life <= playEffPower(a);
+  }).map(pm => pm.id);
+}
+
+/* Runs the AI's untap/draw, first main and attack declaration.
+   Returns 'blockers' when the human must assign blockers (state.step
+   is 'blockers'), otherwise 'done'. */
+function playAiBeginTurn(G) {
+  playStartTurn(G, 'ai');
+  if (G.winner) return 'done';
+  playAiMain(G, 'ai');
+  if (G.winner) return 'done';
+  const atk = playAiChooseAttackers(G);
+  if (atk.length) {
+    playDeclareAttackers(G, 'ai', atk);
+    G.step = 'blockers';
+    return 'blockers';
+  }
+  return 'done';
+}
+
+/* After combat (or when there was none): the AI's second main,
+   discard down to 7, cleanup, and the human's next turn begins. */
+function playAiFinishTurn(G) {
+  if (!G.winner) {
+    playAiMain(G, 'ai');
+    const P = G.players.ai;
+    while (P.hand.length > 7) {
+      let idx = P.hand.findIndex(c => c.isLand);
+      if (idx < 0) idx = P.hand.reduce((bi, c, i) => (c.cmc > P.hand[bi].cmc ? i : bi), 0);
+      playDiscard(G, 'ai', idx);
+    }
+  }
+  playCleanup(G);
+  if (!G.winner) {
+    G.turn++;
+    playStartTurn(G, 'you');
+  }
+}
+/* PLAY-ENGINE-END */
+
+/* PLAY-UI-BEGIN — deck building (reads only) + rendering + input.
+   Nothing in here writes to Supabase; the only reads are the
+   member's own decks, deck_cards and binder_cards, plus Scryfall
+   card data fetched the same way the rest of the app fetches it. */
+const playUI = {
+  game: null, selHand: -1, attackers: new Set(), blocks: {},
+  selBlocker: null, pendingCast: null, deckSizeNote: '', busy: false
+};
+
+/* The practice opponent: real, simple cards fetched from Scryfall by
+   name. Basic lands + vanilla-ish creatures; it is NOT built from
+   Jakson's collection and is labelled as the practice deck in the UI. */
+const PLAY_AI_CREATURES = [
+  ['Runeclaw Bear', 3], ['Grizzly Bears', 3], ['Hill Giant', 3], ['Centaur Courser', 3],
+  ['Elite Vanguard', 3], ['Savannah Lions', 3], ["Mons's Goblin Raiders", 3], ['Giant Spider', 3],
+  ['Air Elemental', 3], ['Serra Angel', 3], ['Bog Imp', 3], ['Craw Wurm', 3]
+];
+const PLAY_AI_LANDS = [['Plains', 6], ['Island', 4], ['Swamp', 3], ['Mountain', 4], ['Forest', 7]];
+
+async function playFetchByIds(ids) {
+  const map = {};
+  const unique = Array.from(new Set((ids || []).filter(Boolean)));
+  for (let i = 0; i < unique.length; i += 75) {
+    const chunk = unique.slice(i, i + 75);
+    try {
+      const res = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ identifiers: chunk.map(id => ({ id: id })) })
+      });
+      if (!res.ok) continue;
+      const json = await res.json();
+      (json.data || []).forEach(c => { map[c.id] = c; });
+    } catch (e) { /* missing ids just don't resolve */ }
+  }
+  return map;
+}
+
+async function playFetchByNames(names) {
+  const map = {};
+  const unique = Array.from(new Set((names || []).filter(Boolean)));
+  for (let i = 0; i < unique.length; i += 75) {
+    const chunk = unique.slice(i, i + 75);
+    try {
+      const res = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ identifiers: chunk.map(name => ({ name: name })) })
+      });
+      if (!res.ok) continue;
+      const json = await res.json();
+      (json.data || []).forEach(c => { map[c.name] = c; });
+    } catch (e) { /* unresolved names are skipped by the builder */ }
+  }
+  return map;
+}
+
+async function playOwnedById() {
+  const { data } = await sb.from('binder_cards')
+    .select('scryfall_id, quantity').eq('owner_id', state.user.id);
+  const map = {};
+  (data || []).forEach(c => { if (c.scryfall_id) map[c.scryfall_id] = (map[c.scryfall_id] || 0) + (c.quantity || 1); });
+  return map;
+}
+
+/* One of his saved decks: main + commander boards, quantities capped
+   by the copies he actually owns (per printing). */
+async function playBuildSavedDeck(deckId) {
+  const { data: rows, error } = await sb.from('deck_cards')
+    .select('scryfall_id, quantity, board').eq('deck_id', deckId);
+  if (error) throw error;
+  const wanted = {};
+  (rows || []).filter(r => r.board === 'main' || r.board === 'commander')
+    .forEach(r => { if (r.scryfall_id) wanted[r.scryfall_id] = (wanted[r.scryfall_id] || 0) + (r.quantity || 1); });
+  const ids = Object.keys(wanted);
+  const byId = await playFetchByIds(ids);
+  const owned = await playOwnedById();
+  const entries = ids.filter(id => byId[id]).map(id => ({ card: byId[id], qty: wanted[id] }));
+  const cards = playBuildLibrary(entries, owned);
+  const wantedTotal = ids.reduce((s, id) => s + wanted[id], 0);
+  return { cards: cards, wantedTotal: wantedTotal };
+}
+
+/* Auto-built test deck from the Main Collection: basics and other
+   lands for the mana base, creatures and mechanically simple spells
+   for the rest, never more copies than he owns (max 4 of a name,
+   basics exempt). */
+async function playBuildAutoDeck() {
+  let binders = state.binders || [];
+  if (!binders.length) {
+    const { data } = await sb.from('binders').select('*').eq('owner_id', state.user.id);
+    binders = data || [];
+  }
+  const main = binders.find(b => b.is_main);
+  if (!main) throw new Error('No Main Collection found.');
+  const { data: rows, error } = await sb.from('binder_cards')
+    .select('scryfall_id, quantity').eq('binder_id', main.id);
+  if (error) throw error;
+  const ownedQty = {};
+  (rows || []).forEach(r => { if (r.scryfall_id) ownedQty[r.scryfall_id] = (ownedQty[r.scryfall_id] || 0) + (r.quantity || 1); });
+  const ids = Object.keys(ownedQty);
+  const byId = await playFetchByIds(ids);
+  const TARGET = 40, LAND_TARGET = 16;
+  const picked = {}; // scryfall_id -> qty picked
+  const nameCount = {};
+  function take(id, maxQty) {
+    const raw = byId[id];
+    if (!raw) return 0;
+    const norm = playNormalizeCard(raw);
+    const isBasic = /\bBasic\b/.test(norm.typeLine);
+    const room = isBasic ? Infinity : Math.max(0, 4 - (nameCount[norm.name] || 0));
+    const n = Math.max(0, Math.min(ownedQty[id] || 0, maxQty, room));
+    if (n > 0) { picked[id] = (picked[id] || 0) + n; nameCount[norm.name] = (nameCount[norm.name] || 0) + n; }
+    return n;
+  }
+  const lands = ids.filter(id => byId[id] && playNormalizeCard(byId[id]).isLand)
+    .sort((a, b) => (/\bBasic\b/.test(byId[b].type_line || '') ? 1 : 0) - (/\bBasic\b/.test(byId[a].type_line || '') ? 1 : 0));
+  let landCount = 0;
+  for (let i = 0; i < lands.length && landCount < LAND_TARGET; i++) landCount += take(lands[i], LAND_TARGET - landCount);
+  const creatures = ids.filter(id => byId[id] && !picked[id])
+    .map(id => playNormalizeCard(byId[id]))
+    .filter(n => n.isCreature)
+    .sort((a, b) => a.cmc - b.cmc)
+    .map(n => ids.find(id => byId[id] && byId[id].name === n.name));
+  let total = Object.keys(picked).reduce((s, id) => s + picked[id], 0);
+  for (let i = 0; i < creatures.length && total < TARGET; i++) {
+    if (creatures[i]) total += take(creatures[i], TARGET - total);
+  }
+  if (total < TARGET) { // top up with simple spells, then anything nonland
+    const spells = ids.filter(id => byId[id] && !picked[id])
+      .map(id => playNormalizeCard(byId[id]))
+      .filter(n => !n.isLand && (n.isInstant || n.isSorcery) && playParseEffect(n).kind !== 'none')
+      .map(n => ids.find(id => byId[id] && byId[id].name === n.name));
+    for (let i = 0; i < spells.length && total < TARGET; i++) {
+      if (spells[i]) total += take(spells[i], TARGET - total);
+    }
+  }
+  const entries = Object.keys(picked).map(id => ({ card: byId[id], qty: picked[id] }));
+  const cards = playBuildLibrary(entries, ownedQty);
+  return { cards: cards, wantedTotal: cards.length };
+}
+
+async function playBuildAiDeck() {
+  const names = PLAY_AI_CREATURES.concat(PLAY_AI_LANDS).map(x => x[0]);
+  const byName = await playFetchByNames(names);
+  const out = [];
+  PLAY_AI_CREATURES.concat(PLAY_AI_LANDS).forEach(([name, qty]) => {
+    const raw = byName[name];
+    if (!raw) return;
+    for (let i = 0; i < qty; i++) out.push(playNormalizeCard(raw));
+  });
+  return out;
+}
+
+async function loadPlaySetup() {
+  if (playUI.game) { renderPlay(); return; }
+  const box = $('#play-deck-options');
+  const status = $('#play-setup-status');
+  if (!box) return;
+  box.innerHTML = '<p class="muted">Loading your decks…</p>';
+  try {
+    const { data: decks, error } = await sb.from('decks')
+      .select('*').eq('owner_id', state.user.id).order('created_at', { ascending: true });
+    if (error) throw error;
+    const counts = {};
+    if ((decks || []).length) {
+      const { data: dc } = await sb.from('deck_cards')
+        .select('deck_id, quantity, board').eq('owner_id', state.user.id);
+      (dc || []).forEach(c => {
+        if (c.board === 'main' || c.board === 'commander') counts[c.deck_id] = (counts[c.deck_id] || 0) + (c.quantity || 1);
+      });
+    }
+    let html = '';
+    (decks || []).forEach((d, i) => {
+      const n = counts[d.id] || 0;
+      html += '<label class="play-deck-row">' +
+        '<input type="radio" name="play-deck-choice" value="' + esc(d.id) + '"' + (i === 0 ? ' checked' : '') + '>' +
+        '<span><strong>' + esc(d.name) + '</strong> — ' + n + ' cards' +
+        (n < 20 ? ' <span class="muted">(too small to play — a game needs at least 20)</span>' : '') +
+        (n > 0 && n < 60 ? ' <span class="muted">(plays as a ' + n + '-card deck)</span>' : '') +
+        '</span></label>';
+    });
+    html += '<label class="play-deck-row">' +
+      '<input type="radio" name="play-deck-choice" value="auto"' + ((decks || []).length ? '' : ' checked') + '>' +
+      '<span><strong>Auto-build a test deck</strong> from my Main Collection (40 cards — lands, creatures and simple spells I own)</span></label>';
+    box.innerHTML = html || '<p class="empty">No decks yet — the auto-build option still works.</p>';
+    if (status) status.textContent = '';
+  } catch (err) {
+    box.innerHTML = '';
+    if (status) status.textContent = 'Could not load your decks: ' + friendlyError(err);
+  }
+}
+
+async function playStartGame() {
+  if (playUI.busy) return;
+  const status = $('#play-setup-status');
+  const choice = document.querySelector('input[name="play-deck-choice"]:checked');
+  if (!choice) { if (status) status.textContent = 'Pick a deck first.'; return; }
+  playUI.busy = true;
+  if (status) status.textContent = 'Building the decks — fetching card data from Scryfall…';
+  try {
+    let built, label;
+    if (choice.value === 'auto') {
+      built = await playBuildAutoDeck();
+      label = 'Auto-built test deck from your Main Collection';
+    } else {
+      built = await playBuildSavedDeck(choice.value);
+      const deck = (state.decks || []).find(d => String(d.id) === String(choice.value));
+      label = deck ? deck.name : 'Your deck';
+    }
+    if (built.cards.length < 20) {
+      if (status) status.textContent = 'That deck only gives ' + built.cards.length + ' playable cards from your collection (a game needs at least 20). Cards the deck lists but you don’t own copies of are left out.';
+      return;
+    }
+    const aiCards = await playBuildAiDeck();
+    if (aiCards.length < 20) {
+      if (status) status.textContent = 'Could not build the practice opponent’s deck — Scryfall did not answer. Check your connection and try again.';
+      return;
+    }
+    playUI.game = playNewGame(built.cards, aiCards, {});
+    playUI.deckSizeNote = label + ' — ' + built.cards.length + ' cards' +
+      (built.wantedTotal > built.cards.length ? ' (' + (built.wantedTotal - built.cards.length) + ' listed copies left out — you don’t own them)' : '') +
+      '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).';
+    playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null;
+    $('#play-setup').hidden = true;
+    $('#play-game').hidden = false;
+    renderPlay();
+  } catch (err) {
+    if (status) status.textContent = 'Could not start the game: ' + friendlyError(err);
+  } finally {
+    playUI.busy = false;
+  }
+}
+
+function playQuitGame() {
+  playUI.game = null;
+  playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null;
+  const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
+  $('#play-game').hidden = true;
+  $('#play-setup').hidden = false;
+  loadPlaySetup();
+}
+
+/* ---------- rendering ---------- */
+function playTileLabel(pm) {
+  const c = pm.card;
+  let s = c.name;
+  if (c.isCreature) s += ' · ' + playEffPower(pm) + '/' + playEffToughness(pm);
+  if (pm.tapped) s += ' · tapped';
+  if (pm.damage) s += ' · ' + pm.damage + ' dmg';
+  if (pm.sick && c.isCreature) s += ' · sick';
+  return s;
+}
+
+function playPermTile(pm, side, extraClass) {
+  const c = pm.card;
+  return '<button type="button" class="play-tile' + (pm.tapped ? ' tapped' : '') + (extraClass ? ' ' + extraClass : '') +
+    '" data-pact="perm" data-side="' + side + '" data-pid="' + pm.id + '">' +
+    (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
+    '<span class="play-tile-label">' + esc(playTileLabel(pm)) + '</span></button>';
+}
+
+function playFieldHtml(P, side) {
+  const lands = P.battlefield.filter(pm => pm.card.isLand);
+  const others = P.battlefield.filter(pm => !pm.card.isLand);
+  let html = '';
+  if (others.length) html += '<div class="play-row">' + others.map(pm => {
+    let cls = '';
+    const G = playUI.game;
+    if (G && G.step === 'attackers' && side === 'you' && playUI.attackers.has(pm.id)) cls = 'sel';
+    if (G && G.step === 'blockers' && side === 'you' && playUI.selBlocker === pm.id) cls = 'sel';
+    if (G && G.step === 'blockers' && side === 'you' && playUI.blocks[pm.id]) cls = 'blocking';
+    if (G && G.step === 'blockers' && side === 'ai' && Object.keys(playUI.blocks).some(bid => playUI.blocks[bid] === pm.id)) cls = 'blocked';
+    return playPermTile(pm, side, cls);
+  }).join('') + '</div>';
+  if (lands.length) html += '<div class="play-row play-lands">' + lands.map(pm => playPermTile(pm, side, '')).join('') + '</div>';
+  return html || '<p class="muted small play-none">Nothing on the battlefield yet.</p>';
+}
+
+function playBarHtml(P, side) {
+  return '<button type="button" class="play-bar-main" data-pact="player" data-side="' + side + '">' +
+    '<span class="play-bar-name">' + esc(P.name) + '</span>' +
+    '<span class="play-life">' + P.life + ' life</span>' +
+    '<span class="muted small">Library ' + P.library.length + ' · Hand ' + P.hand.length + ' · Graveyard ' + P.graveyard.length + '</span></button>';
+}
+
+function renderPlay() {
+  const G = playUI.game;
+  if (!G) return;
+  const you = G.players.you, ai = G.players.ai;
+  $('#play-ai-bar').innerHTML = playBarHtml(ai, 'ai');
+  $('#play-you-bar').innerHTML = playBarHtml(you, 'you');
+  $('#play-ai-field').innerHTML = playFieldHtml(ai, 'ai');
+  $('#play-you-field').innerHTML = playFieldHtml(you, 'you');
+  $('#play-mid').innerHTML = '<span>' + esc(playUI.deckSizeNote) + '</span>' +
+    '<span class="play-turn">Turn ' + G.turn + ' — ' + (G.step === 'over' ? 'game over' : (G.active === 'you' ? 'your turn' : 'Practice AI’s turn')) + '</span>';
+  const hand = $('#play-hand');
+  hand.innerHTML = you.hand.map((c, i) => {
+    const cls = (i === playUI.selHand) ? 'sel' : '';
+    return '<button type="button" class="play-tile play-hand-tile ' + cls + '" data-pact="hand" data-idx="' + i + '">' +
+      (c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '" loading="lazy">' : '<span class="play-tile-name">' + esc(c.name) + '</span>') +
+      '<span class="play-tile-label">' + esc(c.name) + (c.manaCost ? ' · ' + esc(c.manaCost) : '') + '</span></button>';
+  }).join('') || '<p class="muted small play-none">Your hand is empty.</p>';
+  renderPlayActions();
+  const log = $('#play-log');
+  log.innerHTML = G.log.slice(-60).map(m => '<div>' + esc(m) + '</div>').join('');
+  log.scrollTop = log.scrollHeight;
+}
+
+function playSelectedCard() {
+  const G = playUI.game;
+  if (!G || playUI.selHand < 0) return null;
+  return G.players.you.hand[playUI.selHand] || null;
+}
+
+function renderPlayActions() {
+  const G = playUI.game;
+  const box = $('#play-actions');
+  if (!G || !box) return;
+  const you = G.players.you;
+  let html = '';
+  if (G.step === 'over') {
+    html = '<p class="play-result">' + (G.winner === 'you' ? '🏆 You win!' : 'The Practice AI wins this one.') + '</p>' +
+      '<button type="button" class="btn btn-accent" data-pact="btn" data-act="again">Back to deck choice</button>';
+  } else if (G.step === 'mulligan') {
+    html = '<p>Your opening hand is above. Keep it, or take the one free mulligan to 6.</p>' +
+      '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="keep">Keep hand</button>' +
+      '<button type="button" class="btn" data-pact="btn" data-act="mulligan">Mulligan to 6 (free)</button></div>';
+  } else if (G.step === 'attackers') {
+    html = '<p>Tap your creatures to choose attackers (they tap to attack; a creature that just came in can’t attack yet).</p>' +
+      '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="confirm-attack">Attack with ' + playUI.attackers.size + ' chosen</button>' +
+      '<button type="button" class="btn" data-pact="btn" data-act="no-attack">No attacks</button></div>';
+  } else if (G.step === 'blockers') {
+    const names = Object.keys(playUI.blocks).map(bid => {
+      const b = you.battlefield.find(pm => pm.id === Number(bid));
+      const a = G.players.ai.battlefield.find(pm => pm.id === playUI.blocks[bid]);
+      return b && a ? b.card.name + ' blocks ' + a.card.name : '';
+    }).filter(Boolean);
+    html = '<p>The Practice AI is attacking. Tap one of your untapped creatures, then tap the attacker it blocks.' +
+      (names.length ? '<br>' + esc(names.join(' · ')) : '') + '</p>' +
+      '<div class="row wrap gap"><button type="button" class="btn btn-accent" data-pact="btn" data-act="done-block">Done — resolve combat</button>' +
+      '<button type="button" class="btn" data-pact="btn" data-act="clear-block">Clear blocks</button></div>';
+  } else if (G.step === 'discard') {
+    html = '<p>You have ' + you.hand.length + ' cards — tap ' + (you.hand.length - 7) + ' to discard down to 7.</p>';
+  } else if (G.step === 'ai') {
+    html = '<p>The Practice AI is playing…</p>';
+  } else { // main1 / main2
+    if (playUI.pendingCast) {
+      const c = playUI.pendingCast.card;
+      html = '<p>Casting <strong>' + esc(c.name) + '</strong> — tap its target: ' +
+        (playUI.pendingCast.effect.target === 'creature' ? 'a creature on either battlefield.' : 'a creature or a player’s life total (tap a name bar).') + '</p>' +
+        '<div class="row wrap gap"><button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
+    } else {
+      const sel = playSelectedCard();
+      if (sel) {
+        const eff = playParseEffect(sel);
+        const afford = !!playTryPay(you, sel.cost);
+        html = '<p><strong>' + esc(sel.name) + '</strong> — ' + esc(sel.typeLine) + (sel.manaCost ? ' · ' + esc(sel.manaCost) : '') + '</p><div class="row wrap gap">';
+        if (sel.isLand) {
+          html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="play-land"' + (you.landsPlayed >= 1 ? ' disabled' : '') + '>Play land</button>';
+          if (you.landsPlayed >= 1) html += '<span class="muted small">Already played a land this turn.</span>';
+        } else {
+          html += '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast"' + (afford ? '' : ' disabled') + '>Cast</button>';
+          if (!afford) html += '<span class="muted small">Not enough untapped lands yet.</span>';
+          if (!sel.isCreature && eff.kind === 'none') html += '<span class="muted small">Complex effect — Phase 1 casts it for face value and notes it in the log.</span>';
+        }
+        html += '<button type="button" class="btn" data-pact="btn" data-act="view-sel">View card</button>' +
+          '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="deselect">Put back</button></div>';
+      } else {
+        html = '<p class="muted">Tap a card in your hand to play or cast it. Lands auto-tap to pay for spells.</p>';
+      }
+      html += '<div class="row wrap gap" style="margin-top:8px;">' +
+        (G.step === 'main1' ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="go-combat">⚔ Go to combat</button>' : '') +
+        '<button type="button" class="btn" data-pact="btn" data-act="end-turn">End turn →</button></div>';
+    }
+  }
+  box.innerHTML = html;
+}
+
+/* ---------- game flow (UI side) ---------- */
+function playFinishHumanTurn() {
+  const G = playUI.game;
+  if (!G || G.winner) { renderPlay(); return; }
+  playCleanup(G);
+  G.step = 'ai';
+  playUI.selHand = -1; playUI.pendingCast = null;
+  renderPlay();
+  setTimeout(() => {
+    if (playUI.game !== G) return; // quit mid-wait
+    const r = playAiBeginTurn(G);
+    if (G.winner) { renderPlay(); return; }
+    if (r === 'blockers') {
+      playUI.blocks = {}; playUI.selBlocker = null;
+      renderPlay();
+    } else {
+      playAiFinishTurn(G);
+      renderPlay();
+    }
+  }, 650);
+}
+
+function playAfterBlocks() {
+  const G = playUI.game;
+  if (!G) return;
+  G.step = 'ai';
+  renderPlay();
+  setTimeout(() => {
+    if (playUI.game !== G) return;
+    playAiFinishTurn(G);
+    renderPlay();
+  }, 650);
+}
+
+function playZoom(card) {
+  if (!card) return;
+  $('#play-zoom-img').src = card.imageLarge || card.image || '';
+  $('#play-zoom-img').hidden = !(card.imageLarge || card.image);
+  $('#play-zoom-name').textContent = card.name;
+  $('#play-zoom-type').textContent = card.typeLine + (card.manaCost ? ' · ' + card.manaCost : '');
+  $('#play-zoom-oracle').textContent = card.oracleText || '';
+  $('#play-zoom-pt').textContent = card.isCreature ? 'Power ' + card.power + ' · Toughness ' + card.toughness : '';
+  $('#play-zoom').hidden = false;
+}
+
+function playHandlePermTap(side, pid) {
+  const G = playUI.game;
+  if (!G) return;
+  const owner = G.players[side];
+  const pm = owner.battlefield.find(x => x.id === pid);
+  if (playUI.pendingCast) {
+    const eff = playUI.pendingCast.effect;
+    if (!pm || !pm.card.isCreature) { showNotice('That spell needs a creature target.'); return; }
+    if (eff.kind === 'pump' || eff.target === 'creature' || eff.target === 'any') {
+      const idx = playUI.pendingCast.idx;
+      playUI.pendingCast = null;
+      const res = playCast(G, 'you', idx, { kind: 'perm', player: side, permId: pid });
+      if (!res.ok) showNotice(res.reason, 4000);
+      playUI.selHand = -1;
+      renderPlay();
+    }
+    return;
+  }
+  if (G.step === 'attackers' && side === 'you' && pm) {
+    if (!playCanAttack(pm)) { showNotice(pm.tapped ? 'That creature is tapped.' : 'Summoning sick — it can attack next turn.', 3500); return; }
+    if (playUI.attackers.has(pid)) playUI.attackers.delete(pid); else playUI.attackers.add(pid);
+    renderPlay();
+    return;
+  }
+  if (G.step === 'blockers') {
+    if (side === 'you' && pm) {
+      if (playUI.blocks[pid]) { delete playUI.blocks[pid]; playUI.selBlocker = null; renderPlay(); return; }
+      if (pm.tapped || !pm.card.isCreature) { showNotice('Only an untapped creature can block.', 3500); return; }
+      playUI.selBlocker = pid;
+      renderPlay();
+      return;
+    }
+    if (side === 'ai' && pm && playUI.selBlocker != null) {
+      playUI.blocks[playUI.selBlocker] = pid;
+      playUI.selBlocker = null;
+      renderPlay();
+      return;
+    }
+  }
+  if (pm) playZoom(pm.card);
+}
+
+function playHandlePlayerTap(side) {
+  const G = playUI.game;
+  if (!G || !playUI.pendingCast) return;
+  const eff = playUI.pendingCast.effect;
+  if (eff.kind !== 'damage' || (eff.target !== 'any' && eff.target !== 'player')) {
+    showNotice('That spell can’t target a player.', 3500);
+    return;
+  }
+  const idx = playUI.pendingCast.idx;
+  playUI.pendingCast = null;
+  const res = playCast(G, 'you', idx, { kind: 'player', player: side });
+  if (!res.ok) showNotice(res.reason, 4000);
+  playUI.selHand = -1;
+  renderPlay();
+}
+
+function playHandleHandTap(idx) {
+  const G = playUI.game;
+  if (!G) return;
+  const you = G.players.you;
+  if (G.step === 'discard') {
+    playDiscard(G, 'you', idx);
+    if (you.hand.length <= 7) playFinishHumanTurn(); else renderPlay();
+    return;
+  }
+  if (G.step === 'main1' || G.step === 'main2') {
+    playUI.selHand = (playUI.selHand === idx) ? -1 : idx;
+    renderPlay();
+    return;
+  }
+  const c = you.hand[idx];
+  if (c) playZoom(c);
+}
+
+function playHandleButton(act) {
+  const G = playUI.game;
+  if (!G) return;
+  const you = G.players.you;
+  if (act === 'again' || act === 'quit') { playQuitGame(); return; }
+  if (act === 'keep') { playKeepHand(G); renderPlay(); return; }
+  if (act === 'mulligan') { playMulligan(G); renderPlay(); return; }
+  if (act === 'play-land') {
+    const res = playPlayLand(G, 'you', playUI.selHand);
+    if (!res.ok) showNotice(res.reason, 4000);
+    playUI.selHand = -1;
+    renderPlay();
+    return;
+  }
+  if (act === 'cast') {
+    const idx = playUI.selHand;
+    const card = you.hand[idx];
+    if (!card) return;
+    const eff = playParseEffect(card);
+    if (eff.kind === 'damage' || eff.kind === 'destroy' || eff.kind === 'pump') {
+      playUI.pendingCast = { idx: idx, card: card, effect: eff };
+      renderPlay();
+    } else {
+      const res = playCast(G, 'you', idx, null);
+      if (!res.ok) showNotice(res.reason, 4000);
+      playUI.selHand = -1;
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'cancel-cast') { playUI.pendingCast = null; renderPlay(); return; }
+  if (act === 'deselect') { playUI.selHand = -1; renderPlay(); return; }
+  if (act === 'view-sel') { const c = playSelectedCard(); if (c) playZoom(c); return; }
+  if (act === 'go-combat') { G.step = 'attackers'; playUI.attackers = new Set(); playUI.selHand = -1; renderPlay(); return; }
+  if (act === 'no-attack') { G.step = 'main2'; renderPlay(); return; }
+  if (act === 'confirm-attack') {
+    const res = playDeclareAttackers(G, 'you', Array.from(playUI.attackers));
+    if (!res.ok) { showNotice(res.reason, 4000); return; }
+    const blocks = playAiBlockAssignments(G);
+    Object.keys(blocks).forEach(bid => {
+      const b = G.players.ai.battlefield.find(pm => pm.id === Number(bid));
+      const a = you.battlefield.find(pm => pm.id === blocks[bid]);
+      if (b && a) playLog(G, 'Practice AI: ' + b.card.name + ' blocks ' + a.card.name + '.');
+    });
+    playResolveCombat(G, blocks);
+    playUI.attackers = new Set();
+    if (!G.winner) G.step = 'main2';
+    renderPlay();
+    return;
+  }
+  if (act === 'done-block') {
+    playResolveCombat(G, playUI.blocks);
+    playUI.blocks = {}; playUI.selBlocker = null;
+    if (G.winner) { renderPlay(); return; }
+    playAfterBlocks();
+    return;
+  }
+  if (act === 'clear-block') { playUI.blocks = {}; playUI.selBlocker = null; renderPlay(); return; }
+  if (act === 'end-turn') {
+    playUI.selHand = -1; playUI.pendingCast = null;
+    if (you.hand.length > 7) { G.step = 'discard'; renderPlay(); return; }
+    playFinishHumanTurn();
+    return;
+  }
+}
+
+function initPlay() {
+  const page = $('#page-play');
+  if (!page) return;
+  page.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-pact]');
+    if (!el) return;
+    const kind = el.getAttribute('data-pact');
+    if (kind === 'perm') playHandlePermTap(el.getAttribute('data-side'), Number(el.getAttribute('data-pid')));
+    else if (kind === 'hand') playHandleHandTap(Number(el.getAttribute('data-idx')));
+    else if (kind === 'player') playHandlePlayerTap(el.getAttribute('data-side'));
+    else if (kind === 'btn') playHandleButton(el.getAttribute('data-act'));
+  });
+  $('#play-start').addEventListener('click', playStartGame);
+  $('#play-quit').addEventListener('click', playQuitGame);
+  $('#play-zoom-close').addEventListener('click', () => { $('#play-zoom').hidden = true; });
+  $('#play-zoom').addEventListener('click', (e) => { if (e.target === e.currentTarget) e.currentTarget.hidden = true; });
+}
+/* PLAY-UI-END */
+
 document.addEventListener('DOMContentLoaded', () => {
   $('#btn-google').addEventListener('click', signInWithGoogle);
   $('#notify-toggle').addEventListener('click', () => { if (pushSub) disablePush(); else enablePush(); });
@@ -9427,6 +10538,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (nav === 'members') { loadMembers(); showPage('members'); }
     if (nav === 'trades') { loadTrades(); paintPushState(); showPage('trades'); }
     if (nav === 'decks') { loadDecks(); showPage('decks'); }
+    if (nav === 'play') { showPage('play'); loadPlaySetup(); }
     if (nav === 'lookup') { showPage('lookup'); }
     if (nav === 'spares') { loadSpares(); showPage('spares'); }
     if (nav === 'profile') { paintProfileForm(); showPage('profile'); }
@@ -9569,6 +10681,8 @@ document.addEventListener('DOMContentLoaded', () => {
   bindHex('#theme-text-hex', 'text');
   bindHex('#theme-accent-hex', 'accent');
   $('#theme-reset').addEventListener('click', resetThemeDraft);
+
+  initPlay();
 
   boot();
 });

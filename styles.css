@@ -574,3 +574,37 @@ input[type="color"] { width: 44px; height: 34px; border: 1px solid var(--border)
 }
 .fp-same-rows { max-height: 46dvh; overflow-y: auto; display: grid; gap: .4rem; }
 .fp-same-row { width: 100%; box-sizing: border-box; min-height: 64px; text-align: left; }
+
+/* Package v60 — Play (Phase 1): practice-duel layout. Everything
+   wraps; nothing forces sideways scrolling at phone width. Colours
+   come from the member theme variables like the rest of the app
+   (Trans Pastel included). */
+.play-deck-row { display: flex; gap: .6rem; align-items: flex-start; padding: .55rem .7rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: .5rem; }
+.play-bar { margin: .6rem 0 .3rem; }
+.play-bar-main { display: flex; flex-wrap: wrap; gap: .4rem .8rem; align-items: baseline; width: 100%; text-align: left; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .5rem .7rem; color: var(--text); }
+.play-bar-name { font-weight: 700; }
+.play-life { font-size: 1.25rem; font-weight: 800; color: var(--accent); }
+.play-field { margin-bottom: .4rem; }
+.play-row { display: flex; flex-wrap: wrap; gap: .45rem; margin-bottom: .45rem; }
+.play-tile { width: 76px; padding: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; color: var(--text); }
+.play-lands .play-tile { width: 56px; }
+.play-tile img { display: block; width: 100%; height: auto; }
+.play-tile.tapped img { transform: rotate(10deg); opacity: .5; }
+.play-tile.sel { outline: 3px solid var(--accent); outline-offset: 1px; }
+.play-tile.blocking { outline: 3px solid var(--ok); outline-offset: 1px; }
+.play-tile.blocked { outline: 3px solid var(--danger); outline-offset: 1px; }
+.play-tile-label { display: block; font-size: .6rem; line-height: 1.2; padding: .2rem .25rem; overflow-wrap: anywhere; }
+.play-tile-name { display: block; padding: .6rem .3rem; font-size: .7rem; }
+.play-hand-tile { width: 88px; }
+.play-none { padding: .3rem 0; }
+.play-mid { display: flex; flex-wrap: wrap; gap: .3rem .8rem; justify-content: space-between; font-size: .8rem; color: var(--muted); border-top: 1px dashed var(--border); border-bottom: 1px dashed var(--border); padding: .35rem 0; margin: .4rem 0; }
+.play-turn { color: var(--text); font-weight: 700; }
+.play-actions { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .6rem .7rem; margin: .6rem 0; }
+.play-actions p { margin-bottom: .45rem; }
+.play-result { font-size: 1.2rem; font-weight: 800; }
+.play-log { max-height: 190px; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: .5rem .7rem; font-size: .85rem; }
+.play-log div { padding: .08rem 0; border-bottom: 1px dotted var(--border); }
+.play-log div:last-child { border-bottom: 0; }
+.play-zoom { position: fixed; inset: 0; background: rgba(0, 0, 0, .72); display: flex; align-items: center; justify-content: center; z-index: 60; padding: 1rem; }
+.play-zoom-card { background: var(--surface); color: var(--text); border-radius: var(--radius); padding: 1rem; max-width: 340px; width: 100%; max-height: 92vh; overflow-y: auto; text-align: center; }
+.play-zoom-card img { max-height: 52vh; width: auto; max-width: 100%; border-radius: 10px; }

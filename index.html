@@ -74,6 +74,7 @@
     <span class="tab-menu-wrap">
       <button type="button" class="tab" id="tab-more" aria-haspopup="true">⋯ More</button>
       <span class="tab-menu" id="tab-menu" hidden>
+        <button type="button" data-nav="play" class="tab tab-menu-item">Play</button>
         <button type="button" data-nav="spares" class="tab tab-menu-item">Spares &amp; wants</button>
         <button type="button" data-nav="members" class="tab tab-menu-item">Members</button>
         <button type="button" data-nav="profile" class="tab tab-menu-item">Profile</button>
@@ -369,7 +370,7 @@
           <p id="live-status" class="muted small"></p>
           <p id="live-ai-timing" class="muted small" hidden></p>
           <p id="live-ai-debug" class="muted small" hidden></p>
-          <p class="muted small">Spellbinder <span id="app-version-scanner">v59</span></p>
+          <p class="muted small">Spellbinder <span id="app-version-scanner">v60</span></p>
           <div id="live-stage" class="live-stage" hidden>
             <video id="live-video" playsinline muted></video>
             <div id="live-guide" class="live-guide"></div>
@@ -400,6 +401,59 @@
         <img id="photo-preview" alt="" hidden style="display:block;max-width:260px;max-height:40vh;width:auto;object-fit:contain;border-radius:12px;margin:10px 0;">
         <div id="photo-candidates" class="search-results"></div>
         <div id="photo-present" hidden></div>
+      </div>
+    </section>
+
+
+    <!-- Play (Package v60, Phase 1): a solo practice duel against a
+         simple built-in AI, with decks built from your own
+         collection. The game runs entirely in memory — it reads your
+         decks and Main Collection and writes nothing back. -->
+    <section id="page-play" class="page" hidden>
+      <div class="page-head"><h2>Play</h2></div>
+      <div id="play-setup">
+        <p class="muted small">A practice duel against a simple built-in opponent. Pick one of your decks —
+          only cards you actually own copies of are used — or let Spellbinder auto-build a test deck from
+          your Main Collection. The Practice AI plays a plain 60-card practice deck (basic lands and simple
+          creatures); it is <strong>not</strong> built from your collection.</p>
+        <div id="play-deck-options"></div>
+        <p id="play-setup-status" class="muted"></p>
+        <button id="play-start" class="btn btn-accent" type="button">Start game</button>
+        <h3 class="family-title">How Phase 1 plays</h3>
+        <p class="muted small">20 life each, draw 7, one free mulligan to 6. Turn order: untap, draw, main
+          phase, combat, second main phase, end. Lands tap automatically to pay for spells — one mana each,
+          of the colours that land can make. Creatures can’t attack the turn they arrive. Simple spells
+          resolve for real (direct damage, “destroy target creature”, small pumps, life gain, card draw).</p>
+        <p class="muted small"><strong>Simplified for now:</strong> no casting spells during the AI’s turn, no
+          keyword abilities (flying, haste, trample, lifelink…), planeswalkers just sit there, X costs count
+          as 0, and a spell with complicated text is cast for its face value with a note in the game log —
+          its full text is always one tap away. Nothing here changes your binders or decks; quitting throws
+          the game away.</p>
+      </div>
+      <div id="play-game" hidden>
+        <div id="play-ai-bar" class="play-bar"></div>
+        <div id="play-ai-field" class="play-field"></div>
+        <div id="play-mid" class="play-mid"></div>
+        <div id="play-you-field" class="play-field"></div>
+        <div id="play-you-bar" class="play-bar"></div>
+        <h3 class="family-title">Your hand</h3>
+        <div id="play-hand" class="play-field"></div>
+        <div id="play-actions" class="play-actions"></div>
+        <h3 class="family-title">Game log</h3>
+        <div id="play-log" class="play-log"></div>
+        <div class="row wrap gap" style="margin-top:10px;">
+          <button id="play-quit" class="btn btn-ghost" type="button">Quit game</button>
+        </div>
+      </div>
+      <div id="play-zoom" class="play-zoom" hidden>
+        <div class="play-zoom-card">
+          <img id="play-zoom-img" alt="">
+          <h3 id="play-zoom-name"></h3>
+          <p id="play-zoom-type" class="muted small"></p>
+          <p id="play-zoom-oracle" class="small"></p>
+          <p id="play-zoom-pt" class="small"></p>
+          <button id="play-zoom-close" class="btn" type="button">Close</button>
+        </div>
       </div>
     </section>
 
@@ -527,7 +581,7 @@
 
         <button class="btn btn-accent" type="submit">Save profile</button>
         <p id="profile-status" class="muted"></p>
-        <p class="muted small">Spellbinder <span id="app-version-profile">v59</span></p>
+        <p class="muted small">Spellbinder <span id="app-version-profile">v60</span></p>
         <p id="profile-error" class="error" hidden></p>
       </form>
     </section>
