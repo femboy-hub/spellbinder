@@ -2,7 +2,7 @@
    Vanilla JS + Supabase JS v2. All data access goes through the anon key and
    the signed-in user's session; Postgres RLS enforces who can see what. */
 'use strict';
-const APP_VERSION = 'v89'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
+const APP_VERSION = 'v90'; // shown in Profile + scanner status; keep in sync with sw.js CACHE
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -10327,6 +10327,47 @@ function playRegenSave(G, who, pm) {
   return true;
 }
 
+/* v90: SHIELD counters — the other counter replacement
+   (deferred at v88, when shield counters were only stored
+   and counted). If a permanent with a shield counter would
+   be destroyed or dealt damage, instead that destruction /
+   damage is prevented and ONE shield counter is removed —
+   one counter per EVENT, however large the event. Consulted
+   at the same chokepoints as regeneration (the destroy
+   effect, the death sweep's damage deaths, and every damage
+   application: effect damage, ability damage, combat), and
+   spent AHEAD of totem armor by stated choice (the counter
+   is the permanent's own defence; the aura is another card).
+   Prevented damage is not dealt: no lifelink from it, no
+   dealt-damage event. A 0-toughness death is not destruction
+   and never reaches here. Returns true when a counter was
+   spent. */
+function playShieldConsume(G, who, pm, what) {
+  if (!pm || !(pm.namedCounters && pm.namedCounters.shield > 0)) return false;
+  pm.namedCounters.shield -= 1;
+  if (pm.namedCounters.shield <= 0) delete pm.namedCounters.shield;
+  playLog(G, pm.card.name + '’s shield counter prevented ' + what + ' — the shield counter is removed (' + playGetNamedCounters(pm, 'shield') + ' left).');
+  playRefreshStatics(G);
+  playRefreshEquip(G);
+  return true;
+}
+
+/* v90: STUN counters — if a permanent with a stun counter
+   would become untapped, instead remove a stun counter and
+   it stays tapped (deferred at v88 with shield). Consulted
+   by the untap step (playStartTurn) and by tap/untap effects
+   (playResolveTriggerEffects). Returns true when a counter
+   was spent — the permanent stays tapped. */
+function playStunUntap(G, who, pm) {
+  if (!pm || !pm.tapped || !(pm.namedCounters && pm.namedCounters.stun > 0)) return false;
+  pm.namedCounters.stun -= 1;
+  if (pm.namedCounters.stun <= 0) delete pm.namedCounters.stun;
+  playLog(G, pm.card.name + ' would untap, but it has a stun counter — the stun counter is removed instead and it stays tapped (' + playGetNamedCounters(pm, 'stun') + ' left).');
+  playRefreshStatics(G);
+  playRefreshEquip(G);
+  return true;
+}
+
 /* ================= v75 (Play abilities batch 10): SAGAS,
    VEHICLES + CREW, and ADVENTURE cards =================
    The three remaining card structures Jakson's precons run:
@@ -10534,6 +10575,16 @@ function playPickReadAheadChapter(card, who, castOpts) {
     return best;
   }
   return 1;
+}
+
+/* v90: does `who` currently have a READ AHEAD grant on the
+   battlefield (a permanent whose statics carry the readahead
+   descriptor — Barbara Wright's "Sagas you control have read
+   ahead")? Read live from the board, so the grant applies
+   exactly while the grant source is in play, and only then. */
+function playHasReadAheadGrant(G, who) {
+  if (!G || !G.players || !G.players[who]) return false;
+  return G.players[who].battlefield.some(pm => (pm.card.statics || []).some(d => d.kind === 'readahead'));
 }
 
 /* "Crew N" — the printed crew cost of a Vehicle, or null. */
@@ -11465,6 +11516,18 @@ function playParseStatics(card) {
         return;
       }
     }
+    /* v90: a READ AHEAD grant — "Sagas you control have read
+       ahead" (Barbara Wright, the corpus's only such card;
+       deferred at v85). The ability-word prefix ("History
+       Teacher — ") is part of the printed sentence and is
+       allowed for. The grant rides the static layer as its
+       own kind; playCast and the cast panel consult
+       playHasReadAheadGrant, which reads the board live, so
+       the grant exists exactly while its source does. */
+    if (/^(?:[a-z][a-z' ]{0,30}?\s+—\s+)?sagas you control have read ahead$/i.test(body)) {
+      if (!condBad) out.push({ kind: 'readahead', sentence: sRaw });
+      return;
+    }
     m = body.match(/^(.+?)\s+(?:have|has)\s+(.+)$/i);
     if (m) {
       if (condBad) return;
@@ -11977,6 +12040,11 @@ function playNormalizeCard(raw) {
   const fadM89 = norm.isSplit ? null : oracle.match(/^fading (\d+)\b/im);
   norm.fading = fadM89 ? parseInt(fadM89[1], 10) : 0;
   norm.compleated = !norm.isSplit && /^compleated\b/im.test(oracle);
+  /* v90: SUSPEND — the printed suspend cost, read once here
+     (playParseSuspend); the exile-with-counters model itself
+     lives in playSuspendCard / playTickSuspended below. A
+     split card claims none (no split face prints suspend). */
+  norm.suspend = norm.isSplit ? null : playParseSuspend(norm);
   /* v75: Adventure cards (and Omens — the same layout). The
      whole card PLAYS as its creature face; norm.faces carries
      both faces for the cast chooser. Scryfall prints a
@@ -12285,6 +12353,18 @@ function playParseSearchSentence(sentence) {
 }
 function playSearchFilterMatches(card, filter) {
   if (!card || !filter) return false;
+  /* v90: the Invasion of Ikoria filter — any creature card,
+     minus a named subtype, capped at a mana value the
+     resolver pre-resolved into filter.maxCmc from the cast's
+     X (an unresolved maxCmcFromX reads as X = 0 — the honest
+     default for a cast that never chose an X). */
+  if (filter.creatureAny) {
+    if (!card.isCreature) return false;
+    if (filter.excludeSubtype && (card.typeLine || '').indexOf(filter.excludeSubtype) >= 0) return false;
+    const cap90 = filter.maxCmc != null ? filter.maxCmc : (filter.maxCmcFromX ? 0 : null);
+    if (cap90 != null && (card.cmc || 0) > cap90) return false;
+    return true;
+  }
   /* v84: a TYPECYCLING filter ("Wizardcycling — search for a
      Wizard card") matches any card whose type line carries the
      subtype, land or not — the land-only gate below belongs to
@@ -12300,6 +12380,7 @@ function playSearchFilterMatches(card, filter) {
 }
 function playSearchFilterNoun(filter) {
   if (!filter) return 'land';
+  if (filter.label) return filter.label; /* v90: a filter that names itself (the Ikoria hunt) */
   if (filter.subtype) return filter.subtype + ' card';
   if (filter.basicOrSubtype) return 'basic land or ' + filter.basicOrSubtype + ' card'; /* v88 */
   if (filter.basic) return 'basic land';
@@ -12751,6 +12832,17 @@ function playParseEffect(card) {
       .replace(/^(?:multi)?kicker\s*—[^.]*\.\s*/i, '')
       .replace(/^(?:multi)?kicker\s+(?:\{[^}]*\}\s*(?:and\/or\s*)?)+/i, '');
     if (stripped89 && stripped89 !== text) text = stripped89;
+  }
+  /* v90: a LEADING suspend line is a casting option, not an
+     effect — playParseSuspend reads it, and the suspend-first
+     templating ("Suspend 4—{U}" ahead of the body) left the
+     body unreadable whole, exactly as the kicker-first shape
+     did before v89. Strip the line — but only when the
+     suspend reader claims the card, so an unclaimed suspend
+     shape keeps the old read exactly. */
+  if (playParseSuspend(card) && /^suspend\b/i.test(text)) {
+    const stripped90 = text.replace(/^suspend\s+(?:\d+|x)\s*—\s*(?:\{[^}]*\}\s*)+/i, '');
+    if (stripped90 && stripped90 !== text) text = stripped90;
   }
   const modal = playParseModal(card);
   if (modal) return { kind: 'modal', modes: modal.modes, partial: modal.partial, entwine: modal.entwine || null }; /* v84: the entwine cost rides along */
@@ -13405,6 +13497,30 @@ function playParseEtb(card) {
     const spec = playParseTargetSpec(m[1]);
     if (spec) effects.push({ kind: 'exile-linked', spec: spec, target: (spec.types && spec.types.length === 1 && spec.types[0] === 'creature') ? 'creature' : 'perm', oppOnly: true });
   }
+  /* v90: a SEARCH enters effect — the battle ETBs deferred
+     since v78 (Invasion of Zendikar's basic-land hunt), and
+     the identical shape on creatures (the Wood Elves class).
+     The search sentence reader claims the whole sentence; the
+     effect routes through the v69 search machinery at
+     resolution like any other search. Invasion of Ikoria's
+     wider hunt (library AND/OR graveyard, a non-Human
+     creature at mana value X-or-less, where X is the X the
+     battle itself was cast with) is its own exact shape
+     beside it — the cap is resolved at resolution from the
+     ETB item's xValue. Claimed here, before the clause
+     fallback — and the fallback is told the sentence is
+     owned, so no clause of it half-runs when the claim
+     fails. */
+  {
+    const effPart90 = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
+    const ik90 = effPart90.match(/^search your library and\/or graveyard for an? (.+?) creature card with mana value X or less and put it onto the battlefield\.?$/i);
+    if (ik90 && /^non-human$/i.test(ik90[1].trim())) {
+      effects.push({ kind: 'search', filter: { creatureAny: true, excludeSubtype: 'Human', maxCmcFromX: true, label: 'non-Human creature card with mana value X or less (X = the X this battle was cast with)' }, count: 1, upTo: true, dests: [{ to: 'battlefield', tapped: false }], graveToo: true });
+    } else if (/^search your library for /i.test(effPart90)) {
+      const srch90 = playParseSearchSentence(effPart90);
+      if (srch90) effects.push(Object.assign({ kind: 'search' }, srch90));
+    }
+  }
   /* v72 (ETB round 2): a clause-by-clause fallback through the
      shared trigger vocabulary for the parts of the sentence the
      patterns above did not claim — each-player / each-opponent
@@ -13416,9 +13532,14 @@ function playParseEtb(card) {
      A "choose one" sentence is the modal reader's, untouched. */
   if (!/choose one/i.test(s)) {
     const effPart = s.replace(/^when [^,]+ enters[^,]*,?\s*/i, '');
+    /* v90: a search-shaped sentence belongs to the search
+       claim above or to nobody — the fallback never runs a
+       piece of it. */
+    const searchOwned90 = /^search your library/i.test(effPart);
     const clauses = effPart.split(/\s*,\s*|\s+and\s+/).map(x => x.trim()).filter(Boolean);
     const OWNED = /(look at the top|scry \d|surveil \d|draw (\d|a|an|one|two|three|four|five) cards?|gain \d+ life|deals \d+ damage to (any target|target creature|target player|target opponent)|create (\d|a|an|one|two|three|four|five)|put .*counters? on (target creature|this creature|it|each )|destroy target|exile target|return target|target player gets (\d|a|an|one|two|three|four|five) rad counters?|fights|connives?|deals \d+ damage divided|deals damage equal to its power|explores|amass|incubate|discover|manifest|cloak|you get (\{E\}|.*energy counters?))/i; /* v73: the targeted rad ETB is owned by the pattern above; v77: fight / bite / connive / divided are owned by the v77 patterns above; v79: explore / amass / incubate / discover are owned by the v79 patterns above; v80: surveil is owned by the ETB pattern above; v81: manifest / cloak are owned by the v81 patterns above; v83: the energy gain is owned by the ETB pattern above */
     clauses.forEach(cl => {
+      if (searchOwned90) return;
       if (OWNED.test(cl)) return;
       if (/^(if|unless|where|as long as)\b/i.test(cl)) return;
       if (/you may/i.test(cl)) return;
@@ -15936,6 +16057,12 @@ function playDealDamageFrom(G, who, srcPm, srcCard, target, amount, label) {
     playLog(G, pm.card.name + ' has protection — the damage from ' + srcName + ' is prevented.');
     return 0;
   }
+  /* v90: a shield counter prevents damage dealt to a creature
+     or planeswalker — one counter for the whole event, and
+     the prevented damage is not dealt (no lifelink, no
+     dealt-damage event). A battle takes defense loss, not
+     damage, so it is not shielded here. */
+  if ((pm.card.isCreature || pm.card.isPlaneswalker) && playShieldConsume(G, target.player, pm, 'the damage from ' + srcName)) return 0;
   const dt = srcPm ? playHasKw(srcPm, 'deathtouch') : playCardHasKw(srcCard, 'deathtouch');
   const ll = srcPm ? playHasKw(srcPm, 'lifelink') : playCardHasKw(srcCard, 'lifelink');
   if (pm.card.isPlaneswalker) {
@@ -16478,6 +16605,196 @@ function playCastDiscovered(G, who, card, label) {
   playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: card }, playEventWatchers(G)));
 }
 
+/* ================= v90 (Play abilities batch 25): SUSPEND =================
+   Named OUT at v89 for want of an exile-with-counters model;
+   this is that model. A card with "Suspend N — {cost}" (or
+   "Suspend X — {cost}") may, instead of being cast, be paid
+   for with its suspend cost and exiled with N time counters
+   (the card sits in its owner's exile; a G.suspended entry
+   carries the count). At the beginning of the OWNER's upkeep
+   one counter comes off (playTickSuspended, called at the top
+   of the upkeep step-trigger firing, so the free cast sits at
+   the bottom of the stack and the step's own triggers resolve
+   first); when the last is removed the owner casts the card
+   without paying its mana cost, through the same stack path
+   as a discovered card. If it has no legal target at that
+   moment it is NOT cast — it stays exiled (the real rule),
+   logged. A creature cast this way has haste until end of
+   turn (the printed suspend rider, carried as tempKw like
+   every until-end-of-turn keyword grant). Cards with no mana
+   cost at all (Ancestral Vision class) can only ever arrive
+   this way — playCast refuses them outright. "Whenever a
+   time counter is removed from this card while it's exiled…"
+   triggers (Aeon Chronicler class) are NOT claimed — the
+   source is exiled, not a permanent — and stay manual. The
+   Practice AI never suspends in v90 (a stated simplification:
+   it casts its suspend cards for their mana cost as before,
+   or not at all when they have none). */
+function playParseSuspend(card) {
+  if (!card || !card.oracleText || card.isSplit) return null;
+  const lines = String(card.oracleText).replace(/\([^)]*\)/g, ' ').split('\n');
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li].replace(/\s+/g, ' ').trim();
+    /* the Suspend X cards print a second sentence on the same
+       line — "Suspend X—{X}{W}{W}. X can't be 0." — and it is
+       part of the suspend line, allowed for here (the X >= 1
+       rule itself is enforced in playSuspendCard). */
+    const m = line.match(/^suspend (\d+|x)—((?:\{[^}]+\})+)\.?(?:\s+x can'?t be 0\.?)?$/i);
+    if (!m) continue;
+    const costText = m[2].replace(/\s+/g, '');
+    const toks = costText.match(/\{[^}]*\}/g) || [];
+    const cost = playParseManaCost(costText);
+    if (!cost || !toks.length) return null;
+    /* strict symbol check, with digit tokens counted
+       separately: a {0} cost (Lotus Bloom) has generic 0, so
+       the kicker parser's (generic>0 ? 1 : 0) formula would
+       undercount it. At most one digit token is printed. */
+    const digitToks = toks.filter(t => /^\{\d+\}$/.test(t)).length;
+    if (digitToks > 1) return null;
+    if (digitToks + cost.pips.length + (cost.x > 0 ? 1 : 0) !== toks.length) return null;
+    const isX = /^x$/i.test(m[1]);
+    if (isX && cost.x !== 1) return null;
+    if (!isX && cost.x !== 0) return null;
+    return { n: isX ? 0 : parseInt(m[1], 10), x: isX, cost: cost, costText: costText };
+  }
+  return null;
+}
+
+/* Suspend a card from hand: pay the suspend cost (no cost
+   reducers — suspend is not a spell cast, and restricted mana
+   can never pay it, the same discipline as turning a card
+   face up), exile the card, and register its time counters. */
+function playSuspendCard(G, who, handIdx, opts) {
+  const P = G.players[who];
+  const card = P.hand[handIdx];
+  if (!card) return { ok: false, reason: 'No card there.' };
+  const susp = card.suspend || playParseSuspend(card);
+  if (!susp) return { ok: false, reason: card.name + ' has no suspend cost the game can read.' };
+  if (card.isLand) return { ok: false, reason: 'Lands cannot be suspended.' };
+  let xv = 0;
+  if (susp.x) {
+    xv = (opts && typeof opts.xValue === 'number') ? Math.floor(opts.xValue) : 0;
+    if (!(xv >= 1)) return { ok: false, reason: 'Suspend X needs X of at least 1 — X can’t be 0.' };
+  }
+  const cost = susp.x
+    ? { generic: (susp.cost.generic || 0) + xv * susp.cost.x, pips: (susp.cost.pips || []).slice(), x: 0 }
+    : susp.cost;
+  const pay = playPayCost(G, who, cost, { payFor: { kind: 'other', card: card } });
+  if (!pay) return { ok: false, reason: 'Not enough mana to suspend ' + card.name + ' — its suspend cost is ' + susp.costText + '.' };
+  P.hand.splice(handIdx, 1);
+  P.exile.push(card);
+  if (!G.suspended) G.suspended = [];
+  const counters = susp.x ? xv : susp.n;
+  G.suspended.push({ who: who, card: card, counters: counters });
+  playLog(G, P.name + ' suspended ' + card.name + ' — it is exiled with ' + counters + ' time counter' + (counters === 1 ? '' : 's') +
+    ' on it' + pay.desc + '. At the beginning of ' + P.name + '’s upkeep one comes off; when the last is removed, it is cast for free.');
+  return { ok: true };
+}
+
+/* The biggest Suspend X a player can pay for right now
+   (playMaxKick's downward search over the planner). */
+function playMaxSuspendX(G, who, card, susp) {
+  if (!susp || !susp.x) return 0;
+  const P = G.players[who];
+  let cap = 0;
+  playManaSources(P).forEach(s => { cap += Math.max.apply(null, s.options.map(o => o.mana.length).concat([1])); });
+  cap = Math.min(cap, 20);
+  for (let x = cap; x >= 1; x--) {
+    const cost = { generic: (susp.cost.generic || 0) + x * (susp.cost.x || 0), pips: (susp.cost.pips || []).slice(), x: 0 };
+    if (playPlanPayment(P, cost, { G: G, who: who, payFor: { kind: 'other', card: card } })) return x;
+  }
+  return 0;
+}
+
+/* Cast a suspended card whose last time counter just came
+   off, without paying its mana cost (playCastDiscovered is
+   the model: X is 0, a modal spell uses its first runnable
+   mode and says so, a targeted spell rides the drain's target
+   machinery). Returns false when the spell has NO legal
+   target at this moment — the real rule is that it is then
+   not cast at all and stays exiled. */
+function playCastSuspended(G, who, card) {
+  const P = G.players[who];
+  const isPerm = !!(card.isCreature || card.isArtifact || card.isEnchantment || card.isPlaneswalker || card.isBattle);
+  const item = {
+    kind: 'spell', who: who, card: card, wholeCard: null, sourceCard: card,
+    label: card.name + ' (suspended)', isPerm: isPerm, commander: false,
+    effect: playParseEffect(card), freeCast: true, target: null, xValue: 0, suspendCast: true
+  };
+  if (item.effect.kind === 'modal') {
+    const mi = item.effect.modes.findIndex(mm => mm.effect);
+    if (mi >= 0) {
+      item.chosenMode = mi;
+      item.modeText = item.effect.modes[mi].text;
+      item.effect = item.effect.modes[mi].effect;
+      playLog(G, card.name + ' is modal — the free cast from suspend uses its first runnable mode (“' + item.effect.modes[mi].text + '”).');
+    }
+  }
+  if (!isPerm && playSpellNeedsTarget(item.effect)) {
+    /* legal-target scan: a player target is always available;
+       a permanent target must exist and be legal (protection /
+       hexproof / shroud and any printed qualifier all count). */
+    let anyLegal = false;
+    if (item.effect.target === 'any' || item.effect.target === 'player' || item.effect.target === 'opponent') {
+      anyLegal = true;
+    } else {
+      ['you', 'ai'].forEach(w => {
+        G.players[w].battlefield.forEach(pm => {
+          if (anyLegal) return;
+          if (item.effect.spec && !playSpecMatchesPm(item.effect.spec, pm)) return;
+          if (item.effect.target === 'creature' && !pm.card.isCreature) return;
+          if (playTargetLegal(G, who, card, w, pm).ok) anyLegal = true;
+        });
+      });
+    }
+    if (!anyLegal) return false;
+    item.needsTarget = true;
+    item.effects = [item.effect];
+  }
+  const ix = P.exile.indexOf(card);
+  if (ix >= 0) P.exile.splice(ix, 1);
+  if (!G.stack) G.stack = [];
+  playNoteSpellCast(G, who); /* v83: a cast is a cast, for the day/night + werewolf counts */
+  G.stack.push(item);
+  playFireEventItems(G, playCollectEventItems(G, { type: 'cast', who: who, card: card }, playEventWatchers(G)));
+  return true;
+}
+
+/* The upkeep tick: the ACTIVE player's suspended cards each
+   lose a time counter; a card whose last counter comes off is
+   cast for free at once (its item sits under the step's own
+   triggers, which playFireStepTriggers pushes after this
+   runs). An entry whose card is no longer in that player's
+   exile is dead and dropped; an entry stuck at zero counters
+   (no legal target when the last came off) stays exiled, as
+   the rules have it — the trigger does not retry. */
+function playTickSuspended(G) {
+  if (!G.suspended || !G.suspended.length) return;
+  const who = G.active;
+  const P = G.players[who];
+  if (!P) return;
+  G.suspended.filter(e => e.who === who).slice().forEach(entry => {
+    if (P.exile.indexOf(entry.card) < 0) {
+      const di = G.suspended.indexOf(entry);
+      if (di >= 0) G.suspended.splice(di, 1);
+      return;
+    }
+    if (!(entry.counters > 0)) return;
+    entry.counters -= 1;
+    if (entry.counters > 0) {
+      playLog(G, 'Suspend: a time counter was removed from ' + entry.card.name + ' in exile (' + entry.counters + ' left).');
+      return;
+    }
+    playLog(G, 'Suspend: the last time counter was removed from ' + entry.card.name + ' — ' + P.name + ' cast' + (who === 'you' ? '' : 's') + ' it without paying its mana cost.');
+    if (playCastSuspended(G, who, entry.card)) {
+      const di = G.suspended.indexOf(entry);
+      if (di >= 0) G.suspended.splice(di, 1);
+    } else {
+      playLog(G, entry.card.name + ' has no legal target right now, so it is not cast — it stays exiled (the real rule for suspend).');
+    }
+  });
+}
+
 /* Is this permanent a legal divided-damage target under the
    printed phrase (and a legal target of the source at all)?
    Shared by the human's taps and the AI's plan. */
@@ -16820,6 +17137,18 @@ function playResolveTriggerEffects(G, item) {
         const foe = item.who === 'you' ? 'ai' : 'you';
         (e.target === 'eachPlayer' ? [item.who, foe] : [foe]).forEach(v =>
           playApplyEffect(G, item.who, item.sourceCard, { kind: 'damage', amount: e.amount, target: 'player' }, { kind: 'player', player: v }));
+      } else if (e.target === 'targetController') {
+        /* v90: "that creature's controller" (Illuminate's
+           {2}{R} clause) — the controller of the spell's own
+           target, which rides the item from cast time. With
+           no permanent target there is no controller to hit:
+           the clause is noted, never guessed. The amount was
+           materialised from X by playMatEffect above. */
+        if (item.target && item.target.kind === 'perm') {
+          playApplyEffect(G, item.who, item.sourceCard, { kind: 'damage', amount: e.amount, target: 'player' }, { kind: 'player', player: item.target.player });
+        } else {
+          playLog(G, item.label + ': the kicked clause names “that creature’s controller”, but the spell had no creature target — resolve that part by hand.');
+        }
       } else {
         playApplyEffect(G, item.who, item.sourceCard, e, item.target);
       }
@@ -16837,8 +17166,14 @@ function playResolveTriggerEffects(G, item) {
         if (!legal.ok) { playLog(G, item.label + ' fizzled — ' + legal.reason); return; }
       }
       if (tgt) {
-        tgt.tapped = (e.kind === 'tap');
-        playLog(G, item.label + ': ' + tgt.card.name + (e.kind === 'tap' ? ' was tapped.' : ' was untapped.'));
+        /* v90: a STUN counter replaces an untap — the counter
+           is removed instead and the permanent stays tapped
+           (playStunUntap logs it). */
+        if (e.kind === 'untap' && playStunUntap(G, item.who, tgt)) { /* the untap was replaced */ }
+        else {
+          tgt.tapped = (e.kind === 'tap');
+          playLog(G, item.label + ': ' + tgt.card.name + (e.kind === 'tap' ? ' was tapped.' : ' was untapped.'));
+        }
       } else {
         playLog(G, item.label + ' fizzled — its target was already gone.');
       }
@@ -16846,7 +17181,12 @@ function playResolveTriggerEffects(G, item) {
       /* v69: a search effect inside a trigger or a chosen mode —
          the human picks from their library (the drain pauses);
          the AI takes its heuristic picks at once. */
-      playBeginSearch(G, item.who, e, item.sourceName, null);
+      /* v90: a search whose mana-value cap is the item's X
+         (Invasion of Ikoria's hunt) gets its plain cap here,
+         where the item is known. */
+      let se90 = e;
+      if (e.filter && e.filter.maxCmcFromX) se90 = Object.assign({}, e, { filter: Object.assign({}, e.filter, { maxCmc: Math.max(0, item.xValue || 0) }) });
+      playBeginSearch(G, item.who, se90, item.sourceName, null);
     } else if (e.kind === 'token') {
       const watchers = playEventWatchers(G);
       for (let i = 0; i < e.n; i++) {
@@ -17492,6 +17832,15 @@ function playResolveStackItem(G, item) {
        kicked enters forms (per-kick counters, if-kicked
        counters, if-kicked enters triggers) read it there. */
     const enteredPm = playEnterPermanent(G, who, card, item.target, item.xValue, item.kicks || 0, item.readAheadChapter || 0, item.kickFlags || null, item.phyrexianLife || 0); /* v85: the read-ahead chapter rides along too; v88: so do the dual-kicker flags; v89: so does the compleated life-paid count */
+    /* v90: a creature cast off SUSPEND has haste until end of
+       turn (the printed suspend rider) — tempKw is the same
+       slot until-end-of-turn keyword grants use, cleared at
+       cleanup like them. */
+    if (item.suspendCast && enteredPm.card.isCreature) {
+      enteredPm.tempKw = (enteredPm.tempKw || []).slice();
+      if (enteredPm.tempKw.indexOf('haste') < 0) enteredPm.tempKw.push('haste');
+      playLog(G, card.name + ' has haste this turn (it was cast by suspend).');
+    }
     /* v70: a split permanent (a Duskmourn Room) enters as the
        chosen FACE; the physical card is the whole split card,
        which is what later leaves to the graveyard / exile /
@@ -17620,14 +17969,21 @@ function playResolveStackItem(G, item) {
    any rider the parser flagged partial is logged as manual. */
 function playBeginSearch(G, who, effect, sourceName, spellCard) {
   const P = G.players[who];
-  const choices = P.library.filter(c => playSearchFilterMatches(c, effect.filter));
+  /* v90: a search that may also dig in the GRAVEYARD
+     (Invasion of Ikoria's "library and/or graveyard") —
+     choices come from both zones. (Its mana-value cap was
+     resolved from the cast's X by the resolver before this
+     was called; see playResolveTriggerEffects.) */
+  const eff90 = effect;
+  let choices = P.library.filter(c => playSearchFilterMatches(c, eff90.filter));
+  if (eff90.graveToo) choices = choices.concat(P.graveyard.filter(c => playSearchFilterMatches(c, eff90.filter)));
   if (who === 'you' && choices.length) {
-    G.pendingSearch = { player: who, effect: effect, sourceName: sourceName, choices: choices, picks: [], spellCard: spellCard || null };
-    playLog(G, sourceName + ': search your library for ' + (effect.upTo ? 'up to ' : '') + effect.count + ' ' + playSearchFilterNoun(effect.filter) + ' card' + (effect.count > 1 ? 's' : '') + ' — pick from the list.');
+    G.pendingSearch = { player: who, effect: eff90, sourceName: sourceName, choices: choices, picks: [], spellCard: spellCard || null };
+    playLog(G, sourceName + ': search your library' + (eff90.graveToo ? ' and/or graveyard' : '') + ' for ' + (eff90.upTo ? 'up to ' : '') + eff90.count + ' ' + playSearchFilterNoun(eff90.filter) + ' card' + (eff90.count > 1 ? 's' : '') + ' — pick from the list.');
     return true;
   }
-  const picks = who === 'ai' ? choices.slice(0, effect.count) : [];
-  playFinishSearch(G, who, effect, picks, spellCard, sourceName);
+  const picks = who === 'ai' ? choices.slice(0, eff90.count) : [];
+  playFinishSearch(G, who, eff90, picks, spellCard, sourceName);
   return false;
 }
 function playFinishSearch(G, who, effect, picks, spellCard, sourceName) {
@@ -17636,12 +17992,27 @@ function playFinishSearch(G, who, effect, picks, spellCard, sourceName) {
   const foundNames = [];
   picks.forEach((c, i) => {
     const ix = P.library.indexOf(c);
-    if (ix < 0) return;
-    P.library.splice(ix, 1);
+    /* v90: a pick may come from the graveyard (a graveToo
+       search) — it leaves whichever zone actually holds it. */
+    if (ix >= 0) P.library.splice(ix, 1);
+    else if (effect.graveToo) {
+      const gx90 = P.graveyard.indexOf(c);
+      if (gx90 < 0) return;
+      P.graveyard.splice(gx90, 1);
+    } else return;
     foundNames.push(c.name);
     const dest = effect.dests[Math.min(i, effect.dests.length - 1)];
     if (dest.to === 'hand') {
       P.hand.push(c);
+    } else if (effect.graveToo && !c.isLand) {
+      /* v90: a non-land card found by a graveToo search ENTERS
+         through the real entry path, so its own enters trigger
+         runs — Ikoria's hunt delivers a creature, not a land.
+         (A found LAND keeps the long-standing direct placement
+         below: a land's own ETB is not read, as with every
+         land search since v69.) */
+      const pm = playEnterPermanent(G, who, c, null, 0, 0, 0, null, 0);
+      if (dest.tapped) pm.tapped = true;
     } else {
       const pm = playNewPerm(G, c);
       if (dest.tapped) pm.tapped = true;
@@ -18094,6 +18465,11 @@ function playCollectStepTriggers(G, when) {
    Triggers the engine cannot run (unparsed or optional) get a
    manual-resolution note at the moment they would fire. */
 function playFireStepTriggers(G, when) {
+  /* v90: SUSPEND ticks at the top of the active player's
+     upkeep, before the step's own triggers are collected —
+     the free cast goes on the stack first, so the step
+     triggers (pushed after) resolve before it. */
+  if (when === 'upkeep') playTickSuspended(G);
   const found = playCollectStepTriggers(G, when);
   found.forEach(f => {
     if (!f.tr.effect) {
@@ -18958,6 +19334,47 @@ function playParseKickedClauses(card) {
   });
   const isModal = !!playParseModal(card);
   sentences.forEach(s => {
+    /* v90: the DUAL-kicker form — "If this spell was kicked
+       with its {2}{R} kicker, …" (Illuminate, the shape named
+       manual since v88). The clause answers to ONE named
+       kicker of the and/or pair and is gated on that kicker's
+       own flag (eff.kickFlag) through the cast settlement and
+       resolution — the same discipline as the dual ETB
+       clauses. A named cost that matches no side of the pair
+       leaves the clause manual. Two printed sub-shapes are
+       read directly: "it deals X damage to that creature's
+       controller" (the controller of the spell's own target —
+       resolved in playResolveTriggerEffects) and "you draw
+       X cards"; anything else goes through the shared clause
+       reader under the usual full-consumption standard. */
+    const dm90 = s.match(/^if (?:this spell|it) was kicked with its (\{[^}]*\}(?:\{[^}]*\})*) kicker,?\s+(.+?)\.?$/i);
+    if (dm90) {
+      found = true;
+      if (isModal) { out.manual = true; return; }
+      const kick90 = playParseKicker(card);
+      const idx90 = (kick90 && kick90.dual) ? kick90.dual.findIndex(d => d.costText === dm90[1].replace(/\s+/g, '')) : -1;
+      if (idx90 < 0) { out.manual = true; return; }
+      let clause90 = dm90[2].trim();
+      if (/for each time it was kicked/i.test(clause90)) { out.manual = true; return; }
+      let replace90 = false;
+      if (/\binstead$/i.test(clause90)) { replace90 = true; clause90 = clause90.replace(/\s+instead$/i, '').trim(); }
+      let eff90 = null;
+      const tc90 = clause90.match(/^(?:it|this spell) deals (\d+|x) damage to that creature's controller$/i);
+      if (tc90) {
+        eff90 = /^x$/i.test(tc90[1])
+          ? { kind: 'damage', amount: 1, xScale: 1, target: 'targetController', kickedInherit: true }
+          : { kind: 'damage', amount: parseInt(tc90[1], 10), target: 'targetController', kickedInherit: true };
+      } else if (/^you draw x cards?$/i.test(clause90)) {
+        eff90 = { kind: 'draw', n: 1, xScale: 1 };
+      } else {
+        eff90 = playParseClauseEffect(clause90, card.name);
+      }
+      if (eff90) {
+        out.effects.push(Object.assign({}, eff90, { kickFlag: idx90 }));
+        if (replace90) out.replace = true;
+      } else out.manual = true;
+      return;
+    }
     const m = s.match(/^if (?:this spell|it) was kicked,?\s+(.+?)\.?$/i);
     if (!m) return;
     found = true;
@@ -19005,11 +19422,16 @@ function playKickMatters(card) {
 /* v88: does kicker `idx` of a DUAL-kicker card verifiably DO
    something? A claimed enters clause or enters-with counters
    gated on that kicker's own flag. (Dual-kicker SPELL clauses
-   are not claimed in v88 — playParseKickedClauses reads only
+   were not claimed in v88 — playParseKickedClauses read only
    the plain "was kicked" forms — so a dual spell's kickers
-   never "matter" here and the AI never pays them.) */
+   never "mattered" here and the AI never paid them.) */
 function playDualKickMatters(card, idx) {
-  return playParseEtb(card).some(e => e.kickFlag === idx);
+  if (playParseEtb(card).some(e => e.kickFlag === idx)) return true;
+  /* v90: a dual-kicker SPELL's kicked clauses count too —
+     Illuminate's kickers buy real clauses now, so the AI pays
+     them under the same verifiably-does-something rule. */
+  const kc90 = playParseKickedClauses(card);
+  return !!(kc90 && kc90.effects.some(e => e.kickFlag === idx));
 }
 
 /* v88: the AI's DUAL-kicker decision (stated heuristic): try
@@ -19397,9 +19819,15 @@ function playEtbTargetForKicks(card, kicks) {
    silently aimed). */
 function playResolveKickedEffects(G, who, card, item) {
   if (!item.kickedEffects || !item.kickedEffects.length) return;
+  /* v90 backstop: a dual-kicker clause answers to its own
+     flag at resolution too — an item whose flags were settled
+     by any cast path (hand, commander, graveyard) never runs
+     a clause whose kicker went unpaid. */
+  const effs90 = item.kickFlags ? item.kickedEffects.filter(e => e.kickFlag == null || item.kickFlags[e.kickFlag]) : item.kickedEffects;
+  if (!effs90.length) return;
   playLog(G, card.name + ' was kicked' + (item.kicks > 1 ? ' ' + item.kicks + ' times' : '') + ' — its kicked effect happens:');
   playResolveTriggerEffects(G, { kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: null,
-    label: card.name + ' (kicked)', effects: item.kickedEffects, target: item.target || null, target2: item.target2 || null, partial: false });
+    label: card.name + ' (kicked)', effects: effs90, target: item.target || null, target2: item.target2 || null, xValue: item.xValue || 0, partial: false });
 }
 
 /* Resolve a FUSED split cast: the left half, then the right
@@ -21800,7 +22228,12 @@ function playNewGame(youCards, aiCards, opts) {
     pendingSacrifice: null,
     /* v75: Adventure cards waiting in exile — { who, card }
        entries; the card itself sits in that player's exile. */
-    adventures: []
+    adventures: [],
+    /* v90: SUSPENDED cards waiting in exile — { who, card,
+       counters } entries; the card itself sits in that
+       player's exile, and the counters tick down at the
+       owner's upkeep (playTickSuspended). */
+    suspended: []
   };
   if (commander) {
     if (opts.youCommander) G.players.you.commandZone = opts.youCommander;
@@ -21868,7 +22301,10 @@ function playStartTurn(G, who) {
   G.active = who;
   playLog(G, '— Turn ' + G.turn + ': ' + P.name + ' —');
   G.step = 'untap';
-  P.battlefield.forEach(pm => { pm.tapped = false; pm.sick = false; });
+  /* v90: a STUN counter replaces the untap — the counter is
+     removed instead and the permanent stays tapped
+     (playStunUntap). Summoning sickness still ends as usual. */
+  P.battlefield.forEach(pm => { pm.sick = false; if (pm.tapped && !playStunUntap(G, who, pm)) pm.tapped = false; });
   P.landsPlayed = 0;
   playLog(G, 'Beginning phase · untap step — ' + P.name + ' ' + playVerb(who, 'untap', 'untaps') + ' everything.');
   /* v72: "as long as it's your turn" statics flip with the turn */
@@ -22722,9 +23158,13 @@ function playEnterPermanent(G, who, card, target, xValue, kicks, readAheadChapte
   if (card.isSaga && card.saga) {
     /* v85: a read-ahead Saga enters with lore counters equal
        to the chapter its caster chose — the chapters before it
-       are skipped for good and never fire. */
+       are skipped for good and never fire. v90: the chapter
+       value is honoured whenever it arrives in range — it is
+       only ever computed by playCast for a read-ahead cast,
+       printed (v85) or granted (v90); every other entry path
+       passes 0 and starts at chapter I as before. */
     let startCh85 = 1;
-    if (card.saga.readAhead && typeof readAheadChapter === 'number' && readAheadChapter >= 2 && readAheadChapter <= (card.saga.maxChapter || 1)) startCh85 = readAheadChapter;
+    if (typeof readAheadChapter === 'number' && readAheadChapter >= 2 && readAheadChapter <= (card.saga.maxChapter || 1)) startCh85 = readAheadChapter;
     pm.lore = startCh85;
     pm.sagaStart = startCh85;
     pm.sagaMax = card.saga.maxChapter;
@@ -22924,7 +23364,12 @@ function playEnterPermanent(G, who, card, target, xValue, kicks, readAheadChapte
     const item = {
       kind: 'trigger', who: who, sourceName: card.name, sourceCard: card, sourcePermId: pm.id,
       label: card.name + '’s enter-the-battlefield trigger',
-      effects: triggerEffects, target: target || null, partial: false
+      effects: triggerEffects, target: target || null, partial: false,
+      /* v90: the cast's chosen X rides the ETB item — an
+         enters effect that scales with the X the spell was
+         cast with (Invasion of Ikoria's hunt) reads it at
+         resolution, like every X consumer. */
+      xValue: xValue || 0
     };
     item.needsTarget = !item.target && item.effects.some(playEffectNeedsTarget);
     if (!G.stack) G.stack = [];
@@ -23046,6 +23491,14 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
      MDFC can still cast its spell back face, and a land face
      itself is never cast (it is played, via playPlayLand). */
   if (castCard.isLand) return { ok: false, reason: 'Lands are played, not cast.' };
+  /* v90: a card with NO mana cost (the Ancestral Vision class)
+     can never be cast for a cost that does not exist — it is
+     cast another way: suspended, or by a free-cast effect
+     (those paths never come through here). Refusing here keeps
+     the planner from ever charging {0} for it. */
+  if (!fuseMode && !(castCard.manaCost && String(castCard.manaCost).trim())) {
+    return { ok: false, reason: castCard.name + ' has no mana cost — it can only be cast another way (for example, by suspending it).' };
+  }
   /* v69: a modal spell resolves the mode its caster CHOSE
      (modeEffect, from the UI chooser or the AI's first-resolvable
      rule). With no choice supplied — the headless/AI path — the
@@ -23359,6 +23812,16 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
     (entwineInfo ? ' — entwined (' + entwineInfo.costText + '): all modes' : '') + pay.desc + '.');
   if (effCost.reducedBy) playLog(G, 'Its cost was reduced by {' + effCost.reducedBy + '} (' + effCost.reducedNames.join(', ') + ').');
   if (modeText) playLog(G, P.name + ' chose the mode: "' + modeText + '".');
+  /* v90: a dual-kicker SPELL clause gated on its own kicker
+     (eff.kickFlag, the Illuminate shape) rides the stack item
+     only when that kicker was actually paid — the settled
+     flags are known here, so an unpaid clause never reaches
+     resolution (the same flag-aware settlement the commander
+     and graveyard paths run in playSettleCastExtras89). */
+  if (kickedEffects && kickFlags) {
+    kickedEffects = kickedEffects.filter(e => e.kickFlag == null || kickFlags[e.kickFlag]);
+    if (!kickedEffects.length) kickedEffects = null;
+  }
   /* v66: the spell goes on the stack and resolves from there
      (immediately, when nothing else is pending). Its ETB trigger,
      if any, is pushed by playEnterPermanent during resolution and
@@ -23367,7 +23830,11 @@ function playCast(G, who, handIdx, target, modeEffect, faceIdx, xValue, target2,
   /* v85: a read-ahead Saga's chosen starting chapter rides the
      stack item into playEnterPermanent (the human's pick from
      castOpts; the AI's from its stated heuristic). */
-  const readAheadChapter = (castCard.isSaga && castCard.saga && castCard.saga.readAhead) ? playPickReadAheadChapter(castCard, who, castOpts) : 0;
+  /* v90: a Saga cast under a read-ahead GRANT (Barbara
+     Wright) picks its starting chapter the same way — the
+     grant is consulted live, so it applies exactly while the
+     grant source is on the caster's battlefield. */
+  const readAheadChapter = (castCard.isSaga && castCard.saga && (castCard.saga.readAhead || playHasReadAheadGrant(G, who))) ? playPickReadAheadChapter(castCard, who, castOpts) : 0;
   const spellItem = {
     kind: 'spell', who: who, card: castCard, wholeCard: castCard !== card ? card : null, effect: effect, target: target || null,
     /* v77: the second target of a two-target fight / bite. */
@@ -23469,6 +23936,11 @@ function playApplyEffect(G, who, card, effect, target) {
           playLog(G, pm.card.name + ' has protection — the damage from ' + card.name + ' is prevented.');
           return;
         }
+        /* v90: a shield counter prevents this creature's share
+           of the sweep — one counter for the event; prevented
+           damage is not dealt, so it adds nothing to the
+           lifelink total either. */
+        if (playShieldConsume(G, w, pm, 'the damage from ' + card.name)) return;
         pm.damage = (pm.damage || 0) + effect.amount;
         if (playCardHasKw(card, 'deathtouch')) pm.dtDamage = (pm.dtDamage || 0) + effect.amount;
         dealtTotal += effect.amount;
@@ -23526,6 +23998,10 @@ function playApplyEffect(G, who, card, effect, target) {
     }
   }
   if (effect.kind === 'damage') {
+    /* v90: a shield counter prevents this damage event on a
+       creature or planeswalker — one counter, however big
+       the hit; the damage is not dealt, so no lifelink. */
+    if ((pm.card.isCreature || pm.card.isPlaneswalker) && playShieldConsume(G, target.player, pm, 'the damage from ' + card.name)) return;
     /* v74: damage to a PLANESWALKER removes loyalty counters —
        it never marks damage and never touches life. Lifelink on
        the source still gains its controller life equal to the
@@ -23567,6 +24043,9 @@ function playApplyEffect(G, who, card, effect, target) {
       playLog(G, pm.card.name + ' is indestructible — the destroy effect doesn’t kill it.');
       return;
     }
+    /* v90: a shield counter replaces the destruction of ANY
+       permanent — spent ahead of totem armor by stated choice. */
+    if (playShieldConsume(G, target.player, pm, 'its destruction')) return;
     /* v74: totem armor — the aura is destroyed instead. */
     if (pm.card.isCreature && playTotemSave(G, target.player, pm)) return;
     /* v81: regeneration — a shield replaces the destruction. */
@@ -23730,6 +24209,11 @@ function playSweepDeaths(G) {
             }
             return;
           }
+          /* v90: a shield counter prevents destruction by
+             damage — the marked damage is removed and one
+             counter is spent (ahead of totem armor, by stated
+             choice). */
+          if (tough > 0 && playShieldConsume(G, who, pm, 'the lethal damage')) { pm.damage = 0; pm.dtDamage = 0; removedAny = true; return; }
           /* v74: totem armor — destruction by DAMAGE destroys an
              attached totem aura instead and clears the damage
              (a 0-toughness death is not destruction and never
@@ -24263,6 +24747,18 @@ function playDealsStrikePm(pm, firstStep) {
 function playCombatDamageStep(G, pc, firstStep) {
   const A = G.players[pc.attacker], D = G.players[pc.defender];
   playRefreshEquip(G);
+  /* v90: SHIELD counters in combat — one counter prevents ONE
+     damage event for its permanent in this step (the first-
+     strike step and the regular step are separate events, so
+     the spent set is per-step). Prevented damage is not
+     dealt: no lifelink from it and no dealt-damage event;
+     the attacker's assignment is still consumed. */
+  const shieldSpent90 = new Set();
+  const shieldBlock90 = pm => {
+    if (!pm || shieldSpent90.has(pm.id)) return false;
+    if (playShieldConsume(G, null, pm, 'the combat damage')) { shieldSpent90.add(pm.id); return true; }
+    return false;
+  };
   const attackers = pc.attackers.map(id => A.battlefield.find(pm => pm.id === id)).filter(Boolean);
   attackers.forEach(a => {
     const declared = pc.blockersByAttacker[a.id] || [];
@@ -24303,7 +24799,14 @@ function playCombatDamageStep(G, pc, firstStep) {
         let assign = Math.min(remaining, lethal);
         if (i === alive.length - 1 && !playHasKw(a, 'trample')) assign = remaining;
         if (assign > 0) {
-          if (playHasKw(a, 'infect') || playHasKw(a, 'wither')) {
+          /* v90: the blocker's shield counter prevents this
+             assignment's event — the assignment is consumed
+             (the attacker did assign it) but nothing is dealt:
+             no counters, no marked damage, no event below. */
+          const shielded90 = shieldBlock90(b);
+          if (shielded90) {
+            remaining -= assign;
+          } else if (playHasKw(a, 'infect') || playHasKw(a, 'wither')) {
             b.minusCounters = (b.minusCounters || 0) + assign;
             if (playHasKw(a, 'deathtouch')) b.dtDamage = (b.dtDamage || 0) + assign;
             dealt += assign; remaining -= assign;
@@ -24318,8 +24821,10 @@ function playCombatDamageStep(G, pc, firstStep) {
              dealt-damage event for that creature's watchers
              (the enrage family) — queued with the watchers as
              they stand mid-step, processed at the step's
-             closing sweep like every combat event. */
-          playQueueEventItems(G, playCollectEventItems(G, { type: 'dealtDamage', who: pc.defender, pm: b, card: b.card, amount: assign }, playEventWatchers(G)));
+             closing sweep like every combat event. v90:
+             shield-prevented damage was never dealt, so it
+             queues no event. */
+          if (!shielded90) playQueueEventItems(G, playCollectEventItems(G, { type: 'dealtDamage', who: pc.defender, pm: b, card: b.card, amount: assign }, playEventWatchers(G)));
         }
       });
       if (remaining > 0 && playHasKw(a, 'trample')) {
@@ -24334,9 +24839,13 @@ function playCombatDamageStep(G, pc, firstStep) {
          damage. Lifelink (below) still counts it as damage the
          creature dealt. */
       if (aimWalker) {
-        aimWalker.loyalty = Math.max(0, (aimWalker.loyalty || 0) - toPlayer);
-        dealt += toPlayer;
-        playLog(G, a.card.name + ' hit ' + aimWalker.card.name + ' for ' + toPlayer + ' — the planeswalker loses that much loyalty (' + aimWalker.loyalty + ' left).');
+        /* v90: a shield counter on the walker prevents the
+           whole hit — not dealt, so no lifelink credit. */
+        if (!shieldBlock90(aimWalker)) {
+          aimWalker.loyalty = Math.max(0, (aimWalker.loyalty || 0) - toPlayer);
+          dealt += toPlayer;
+          playLog(G, a.card.name + ' hit ' + aimWalker.card.name + ' for ' + toPlayer + ' — the planeswalker loses that much loyalty (' + aimWalker.loyalty + ' left).');
+        }
       } else if (aimBattle) {
         /* v78: the damage lands on the battle — defense
            counters, not life. Exactly the walker's bookkeeping:
@@ -24398,7 +24907,13 @@ function playCombatDamageStep(G, pc, firstStep) {
         playLog(G, a.card.name + ' has protection — ' + b.card.name + '’s damage to it is prevented.');
         return;
       }
-      if (playHasKw(b, 'infect') || playHasKw(b, 'wither')) {
+      /* v90: the ATTACKER's shield counter prevents the
+         blocker's damage back — one counter for the event,
+         and no dealt-damage event for the attacker either. */
+      const shieldedA90 = shieldBlock90(a);
+      if (shieldedA90) {
+        /* prevented — nothing is dealt back */
+      } else if (playHasKw(b, 'infect') || playHasKw(b, 'wither')) {
         a.minusCounters = (a.minusCounters || 0) + pw;
         if (playHasKw(b, 'deathtouch')) a.dtDamage = (a.dtDamage || 0) + pw;
         playLog(G, b.card.name + ' dealt ' + pw + ' damage back to ' + a.card.name + ' as -1/-1 counters (' + (playHasKw(b, 'infect') ? 'infect' : 'wither') + ') — it is now a ' + playEffPower(a) + '/' + playEffToughness(a) + '.');
@@ -24408,8 +24923,9 @@ function playCombatDamageStep(G, pc, firstStep) {
         playLog(G, b.card.name + ' dealt ' + pw + ' damage back to ' + a.card.name + (playHasKw(b, 'deathtouch') ? ' (deathtouch — any amount is lethal)' : '') + '.');
       }
       /* v86: the blocker's damage back is likewise a
-         dealt-damage event for the ATTACKER's watchers. */
-      playQueueEventItems(G, playCollectEventItems(G, { type: 'dealtDamage', who: pc.attacker, pm: a, card: a.card, amount: pw }, playEventWatchers(G)));
+         dealt-damage event for the ATTACKER's watchers. v90:
+         shield-prevented damage was never dealt — no event. */
+      if (!shieldedA90) playQueueEventItems(G, playCollectEventItems(G, { type: 'dealtDamage', who: pc.attacker, pm: a, card: a.card, amount: pw }, playEventWatchers(G)));
       if (playHasKw(b, 'lifelink')) {
         playGainLife(G, pc.defender, pw);
         playLog(G, b.card.name + ' has lifelink — ' + D.name + ' gained ' + pw + ' life (now ' + D.life + ').');
@@ -25284,6 +25800,10 @@ const playUI = {
   /* v85: sagaCast = the read-ahead chapter chooser open for a
      cast (the starting chapter rides the cast like kicks do). */
   sagaCast: null,
+  /* v90: suspendCast = the Suspend X stepper open for a card
+     in hand ({ idx, card, susp, x, max }) — X is chosen before
+     the exile, like the cast X picker. */
+  suspendCast: null,
   /* v87: the extra-cost collection panels — a dash cycling /
      kicker / flashback cost with a sacrifice, discard or
      forage component collects its picks BEFORE anything is
@@ -25608,7 +26128,7 @@ async function playStartGame() {
       '. Practice AI — 60-card practice deck (basic lands + simple creatures, not from your collection).' + modeNote;
     playUI.game.log.push(playUI.deckSizeNote);
     playUI.selHand = -1; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.pendingCast = null; playUI.modeCast = null;
-    playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
+    playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.suspendCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
     playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
     $('#play-setup').hidden = true;
     $('#play-game').hidden = false;
@@ -25659,7 +26179,7 @@ function playLockScroll(on) {
 function playQuitGame() {
   playUI.game = null;
   playUI.selHand = -1; playUI.pendingCast = null; playUI.attackers = new Set(); playUI.blocks = {}; playUI.selBlocker = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.suspendCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
   playUI.selPerm = null; playUI.pendingEquip = null; playUI.pendingCrew = null; playUI.lookBottom = new Set();
   const zoom = $('#play-zoom'); if (zoom) zoom.hidden = true;
   const look = $('#play-look'); if (look) look.hidden = true;
@@ -25805,7 +26325,13 @@ function playFieldHtml(P, side) {
     const creature = a.card.faces ? a.card.faces[0] : a.card;
     return '<span class="play-tile play-zone-tile">' + playTileArt(a.card) + '<span class="play-tile-label">' + esc(creature.name) + ' · in exile</span></span>';
   }).join('') + '</div>' : '';
-  return (html || '<p class="muted small play-none">Nothing on the battlefield yet.</p>') + advRow;
+  /* v90: SUSPENDED cards get the same visible strip — the
+     card's name and the time counters it is still waiting
+     with. */
+  const suspEntries90 = G2 && G2.suspended ? G2.suspended.filter(e => e.who === side && P.exile.indexOf(e.card) >= 0) : [];
+  const suspRow90 = suspEntries90.length ? '<div class="play-row play-adv-row"><span class="play-zone-label">Suspended:</span>' + suspEntries90.map(e =>
+    '<span class="play-tile play-zone-tile">' + playTileArt(e.card) + '<span class="play-tile-label">' + esc(e.card.name) + ' · ' + e.counters + ' time counter' + (e.counters === 1 ? '' : 's') + '</span></span>').join('') + '</div>' : '';
+  return (html || '<p class="muted small play-none">Nothing on the battlefield yet.</p>') + advRow + suspRow90;
 }
 
 /* The command zone strip for one player (Commander mode only):
@@ -26847,6 +27373,20 @@ function renderPlayActions() {
           : '<button type="button" class="btn btn-ghost" data-pact="btn" data-act="cast-mode" data-midx="' + mi + '">' + esc(mm.text) + ' <span class="muted">(manual)</span></button>').join('') +
         (mcEntClaim ? '<button type="button" class="btn btn-accent" data-pact="btn" data-act="cast-entwine"' + (mcEntAfford ? '' : ' disabled') + '>Entwine — ALL modes (' + esc(mcEnt.costText) + ' extra)</button>' + (mcEntAfford ? '' : '<span class="muted small">Not enough mana to entwine right now.</span>') : '') +
         '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
+    } else if (playUI.suspendCast) {
+      /* v90: the Suspend X stepper — X is both the number of
+         time counters and the X in the suspend cost, and X
+         can't be 0. The stepper is capped at the biggest
+         payable X (playMaxSuspendX), so a shown X is always
+         a payable X. */
+      const sx90 = playUI.suspendCast;
+      html = '<p>Suspending <strong>' + esc(sx90.card.name) + '</strong> — pick X (the time counters it waits with, and the X in its suspend cost ' + esc(sx90.susp.costText) + '). ' +
+        'Biggest X you can pay right now: <strong>' + sx90.max + '</strong>.</p><div class="row wrap gap">' +
+        '<button type="button" class="btn" data-pact="btn" data-act="suspend-x-minus"' + (sx90.x <= 1 ? ' disabled' : '') + '>−</button>' +
+        '<span><strong>X = ' + sx90.x + '</strong></span>' +
+        '<button type="button" class="btn" data-pact="btn" data-act="suspend-x-plus"' + (sx90.x >= sx90.max ? ' disabled' : '') + '>+</button>' +
+        '<button type="button" class="btn btn-accent" data-pact="btn" data-act="suspend-x-confirm">Suspend with X = ' + sx90.x + '</button>' +
+        '<button type="button" class="btn" data-pact="btn" data-act="cancel-cast">Cancel</button></div>';
     } else if (playUI.xCast) {
       /* v73: the X picker — X is chosen before modes and
          targets. The stepper is capped at the biggest X the
@@ -26942,6 +27482,22 @@ function renderPlayActions() {
             html += '<span class="muted small">' + (affordFd ?
               'It enters as a face-down 2/2 with no name' + (morphInfo.disguise ? ' and ward {2}' : '') + '; turn it face up later for its ' + (morphInfo.disguise ? 'disguise' : morphInfo.mega ? 'megamorph' : 'morph') + ' cost ' + esc(morphInfo.costText) + '.' :
               'Not enough mana to cast it face down — that costs {3}.') + '</span>';
+          }
+          /* v90: SUSPEND — pay the suspend cost instead of the
+             mana cost and exile the card with time counters;
+             it casts itself for free when the last comes off.
+             The button names the cost; an unpayable one is
+             disabled with the reason beside it (the v71 rule).
+             Suspend X opens the X stepper instead. */
+          const susp90 = sel.suspend || playParseSuspend(sel);
+          if (susp90) {
+            const suspOk90 = susp90.x
+              ? playMaxSuspendX(G, 'you', sel, susp90) >= 1
+              : !!playPlanPayment(you, susp90.cost, { G: G, who: 'you', payFor: { kind: 'other', card: sel } });
+            html += '<button type="button" class="btn" data-pact="btn" data-act="suspend"' + (suspOk90 ? '' : ' disabled') + '>Suspend (' + esc(susp90.costText) + ')</button>';
+            html += '<span class="muted small">' + (suspOk90 ?
+              'Exile it with ' + (susp90.x ? 'X' : susp90.n) + ' time counter' + ((susp90.x || susp90.n > 1) ? 's' : '') + ' instead of casting it — one comes off at each of your upkeeps, and when the last is removed you cast it for free' + (sel.isCreature ? '; a creature cast this way has haste that turn' : '') + '.' :
+              'Not enough mana to pay the suspend cost right now.') + '</span>';
           }
           if (sel.isSplit) html += '<span class="muted small">A split card — you cast ONE half at that half’s own cost; the other half does not happen.</span>';
           if (sel.isMdfc) html += '<span class="muted small">A modal double-faced card — you play ONE face at that face’s own cost (a land face is played as a land); the other face does not happen.</span>';
@@ -27082,7 +27638,7 @@ function playFinishHumanTurn() {
   if (G.winner) { renderPlay(); return; }
   G.step = 'ai';
   playUI.selHand = -1; playUI.pendingCast = null; playUI.selPerm = null; playUI.pendingEquip = null; playUI.modeCast = null;
-  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
+  playUI.splitCast = null; playUI.pendingAbility = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.suspendCast = null; playUI.cycleCost = null; playUI.kickCost = null; playUI.graveCost = null; playUI.forageCast = null; playUI.pendingGraveExtra = null;
   renderPlay();
   setTimeout(() => {
     if (playUI.game !== G) return; // quit mid-wait
@@ -28768,8 +29324,10 @@ function playHandleButton(act, midx, pid, aidx) {
     }
     /* v85: a read-ahead Saga opens its chapter chooser — the
        starting chapter is chosen at cast time, like kicker and
-       X, and rides the cast into playEnterPermanent. */
-    if (card.isSaga && card.saga && card.saga.readAhead) {
+       X, and rides the cast into playEnterPermanent. v90: a
+       Saga under a read-ahead GRANT (Barbara Wright in play)
+       opens the same chooser — and only while she is. */
+    if (card.isSaga && card.saga && (card.saga.readAhead || playHasReadAheadGrant(G, 'you'))) {
       playUI.sagaCast = { idx: idx, card: card };
       renderPlay();
       return;
@@ -29095,6 +29653,47 @@ function playHandleButton(act, midx, pid, aidx) {
     playAfterStack();
     return;
   }
+  /* v90: SUSPEND — the hand panel's Suspend button exiles the
+     card with its time counters (a fixed cost suspends at
+     once; Suspend X opens the stepper first, X at least 1).
+     A refusal says why on screen. */
+  if (act === 'suspend') {
+    const idx = playUI.selHand;
+    const card = G.players.you.hand[idx];
+    if (!card) return;
+    const susp = card.suspend || playParseSuspend(card);
+    if (!susp) { showNotice(card.name + ' has no suspend cost the game can read.', 4000); return; }
+    if (susp.x) {
+      const max = playMaxSuspendX(G, 'you', card, susp);
+      if (max < 1) { showNotice('Not enough mana to suspend ' + card.name + ' — Suspend X needs X of at least 1.', 4000); return; }
+      playUI.suspendCast = { idx: idx, card: card, susp: susp, x: 1, max: max };
+      renderPlay();
+      return;
+    }
+    const res = playSuspendCard(G, 'you', idx, null);
+    if (!res.ok) showNotice(res.reason, 4000);
+    playUI.selHand = -1;
+    renderPlay();
+    return;
+  }
+  if (act === 'suspend-x-minus' || act === 'suspend-x-plus') {
+    const sx = playUI.suspendCast;
+    if (sx) {
+      sx.x = Math.max(1, Math.min(sx.max, sx.x + (act === 'suspend-x-plus' ? 1 : -1)));
+      renderPlay();
+    }
+    return;
+  }
+  if (act === 'suspend-x-confirm') {
+    const sx = playUI.suspendCast;
+    if (!sx) return;
+    playUI.suspendCast = null;
+    const res = playSuspendCard(G, 'you', sx.idx, { xValue: sx.x });
+    if (!res.ok) showNotice(res.reason, 4000);
+    playUI.selHand = -1;
+    renderPlay();
+    return;
+  }
   /* v73: the X picker — step X within what can be paid, then
      confirm into the normal target / mode flows (the pick rides
      pendingCast / modeCast into playCast). */
@@ -29155,7 +29754,7 @@ function playHandleButton(act, midx, pid, aidx) {
     renderPlay();
     return;
   }
-  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; renderPlay(); return; }
+  if (act === 'cancel-cast') { playUI.pendingCast = null; playUI.modeCast = null; playUI.splitCast = null; playUI.xCast = null; playUI.kickCast = null; playUI.sagaCast = null; playUI.suspendCast = null; renderPlay(); return; }
   if (act === 'cancel-ability') { playUI.pendingAbility = null; renderPlay(); return; }
   if (act === 'deselect') { playUI.selHand = -1; renderPlay(); return; }
   if (act === 'view-sel') { const c = playSelectedCard(); if (c) playZoom(c); return; }
